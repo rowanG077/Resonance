@@ -32,7 +32,7 @@ impl Snapshot {
             reader.merge_reader_path(path, &source, 0);
             reader
         };
-        // ZIP inflation, slow storage and injected I/O delays must not hold
+        // Slow storage and injected I/O delays must not hold
         // the namespace mutex. One path lock still serializes its first capture.
         let result = operation(&mut reader)?;
         let disk_bytes = reader.captured.disk_bytes;
@@ -65,7 +65,6 @@ impl Capture {
     pub fn view(&self) -> Snapshot {
         let source = self.0.lock().unwrap();
         let mut snapshot = source.library.snapshot();
-        snapshot.captured.scenarios = source.captured.scenarios.clone();
         snapshot.captured.common = source.captured.common.clone();
         if let Some(common) = &snapshot.captured.common {
             snapshot

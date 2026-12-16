@@ -97,9 +97,9 @@ fn fixture() -> Result<tempfile::TempDir> {
 }
 fn prepare(library: &Library, diagnostics: Diagnostics) -> Result<Files> {
     let mut snapshot = library.snapshot();
-    resonance_game::screen_resources::capture(
+    resonance_game::screen_resources::capture_program(
         &mut snapshot,
-        ["fields/ending/scenario.sym"],
+        "fields/ending/scenario.sym",
         &diagnostics,
         &|| false,
     )?;
@@ -212,49 +212,40 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
 }
 
 #[test]
-fn prepared_programs_reuse_only_the_captured_script_bytes() -> Result<()> {
+fn reentry_rechecks_screen_dependencies_with_the_edited_program() -> Result<()> {
     let root = fixture()?;
     let library = Library::open(root.path(), &[])?;
     let path = "fields/ending/scenario.sym";
     let diagnostics = Diagnostics::new(true);
+    let load = |snapshot: &mut resonance_content::library::Snapshot| {
+        resonance_game::screen_resources::capture_program(snapshot, path, &diagnostics, &|| false)
+    };
     let mut snapshot = library.snapshot();
-    let programs =
-        resonance_game::screen_resources::capture(&mut snapshot, [path], &diagnostics, &|| false)?;
-    let original = Files::from_snapshot(snapshot, || false, diagnostics)?;
-    let program = programs.program(&original, path)?;
-    assert!(Arc::ptr_eq(&program, &programs.program(&original, path)?));
-    // A worker reusing this captured generation shares its compiled code.
-    let mut retained = library.snapshot();
-    retained.reuse(Arc::new(original.clone()))?;
-    resonance_game::screen_resources::capture(
-        &mut retained,
-        [path],
-        &Diagnostics::new(true),
-        &|| false,
+    let original = load(&mut snapshot)?;
+    let files = Arc::new(Files::from_snapshot(
+        snapshot,
+        || false,
+        diagnostics.clone(),
+    )?);
+    assert!(Manifest::captured(&files));
+    write(
+        root.path(),
+        path,
+        &script("native::configure_session(scenario::SessionCommand::ReturnToTitle, 0);")?,
     )?;
-    let same = Files::from_snapshot(retained, || false, Diagnostics::new(true))?;
-    assert!(Arc::ptr_eq(&program, &programs.program(&same, path)?));
-    let edited = script("native::configure_session(scenario::SessionCommand::ReturnToTitle, 0);")?;
-    write(root.path(), path, &edited)?;
-    let changed = prepare(&library, Diagnostics::new(true))?;
-    let replacement = programs.program(&changed, path)?;
-    let expected = symphonia_script::Op::Push(13);
-    assert!(!Arc::ptr_eq(&program, &replacement));
-    assert_eq!(
-        replacement
-            .instruction(replacement.entry())
-            .map(|(op, _)| op),
-        Some(expected)
-    );
+    let mut next = library.snapshot();
+    next.reuse(files.clone())?;
+    let replacement = load(&mut next)?;
+    let changed = Files::from_snapshot(next, || false, diagnostics.clone())?;
+    assert!(!Manifest::captured(&changed));
     assert_ne!(
         replacement.instruction(replacement.entry()),
-        program.instruction(program.entry())
+        original.instruction(original.entry())
     );
     write(root.path(), path, b"invalid scenario source")?;
-    let mut snapshot = library.snapshot();
-    snapshot.read(path, 1024)?;
-    let invalid = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
-    assert!(programs.program(&invalid, path).is_err());
+    let mut invalid = library.snapshot();
+    invalid.reuse(files)?;
+    assert!(load(&mut invalid).is_err());
     Ok(())
 }
 
@@ -319,9 +310,9 @@ fn screen_capture_rejects_invalid_media_and_preserves_optional_background_policy
     assert!(resonance_game::game_over::Assets::from_prepared(tolerant).is_ok());
     let calls = std::cell::Cell::new(0);
     assert!(
-        resonance_game::screen_resources::capture(
+        resonance_game::screen_resources::capture_program(
             &mut library.snapshot(),
-            ["fields/ending/scenario.sym"],
+            "fields/ending/scenario.sym",
             &Diagnostics::new(false),
             &|| {
                 calls.set(calls.get() + 1);
@@ -345,9 +336,9 @@ fn original_ending_route_captures_credits_and_game_over_content() -> Result<()> 
     let ending: resonance_content::field::document::Definition =
         snapshot.json(&entry, 1024 * 1024)?;
     let diagnostics = Diagnostics::new(true);
-    resonance_game::screen_resources::capture(
+    resonance_game::screen_resources::capture_program(
         &mut snapshot,
-        [ending.script.as_str()],
+        &ending.script,
         &diagnostics,
         &|| false,
     )?;

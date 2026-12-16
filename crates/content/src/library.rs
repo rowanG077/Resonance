@@ -27,7 +27,7 @@ pub fn decode<T: de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     Ok(serde_json::from_value(decode_value(bytes)?)?)
 }
 
-pub const VERSION: u32 = 142;
+pub const VERSION: u32 = 144;
 /// The game contract, independent of the release used to import its content.
 pub const GAME: &str = "tales-of-symphonia";
 pub const DESCRIPTOR: &str = "content.jsonc";
@@ -541,7 +541,7 @@ impl Library {
         &self,
         reference: &symphonia_script::authored::AssetReference,
     ) -> Result<()> {
-        self.selected_family(reference).map(drop)
+        self.validate_asset_type(&reference.family, reference)
     }
     pub fn native_asset(
         &self,
@@ -803,7 +803,6 @@ impl Snapshot {
                 .is_some_and(|library| self.uses_library(library)),
             "reused inputs belong to a different content namespace"
         );
-        self.captured.scenarios = files.captured.scenarios.clone();
         self.reused = Some(files);
         Ok(())
     }

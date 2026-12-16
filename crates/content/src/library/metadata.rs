@@ -249,6 +249,10 @@ impl Library {
         key: &str,
         expected: Option<&str>,
     ) -> Result<&str> {
+        // A scenario flag is its own persistent key. There is no file to load.
+        if kind == "flag" && expected.is_none_or(|family| family == "flag") {
+            return Ok("flag");
+        }
         let metadata = &self.index.metadata;
         let descriptor = metadata
             .registry

@@ -66,19 +66,10 @@ fn original_skit_media_requests_match_resident_playback_timing() -> Result<()> {
         ),
     ] {
         let key = catalog.native_skit(id)?.clone();
-        let definition = catalog.definitions.get(&key)?;
         let mut snapshot = library.snapshot();
-        let selected_program = resonance_content::scenario::capture_program(
-            &mut snapshot,
-            &definition.script,
-            &|| false,
-        )?;
-        let selected = Arc::new(skit::document::capture_selected(
-            &mut snapshot,
-            &key,
-            &selected_program,
-            &|| false,
-        )?);
+        let (selected, selected_program) =
+            skit::document::capture_scenario(&mut snapshot, &key, &|| false)?;
+        let selected = Arc::new(selected);
         let files = Files::capture_snapshot(
             &snapshot,
             || false,
