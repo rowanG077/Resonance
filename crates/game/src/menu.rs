@@ -1072,6 +1072,44 @@ impl Menu {
     }
 }
 
+impl Menu {
+    /// Whether polling physical input can change this menu's recorder or notice.
+    pub fn needs_physical_capture(&self) -> bool {
+        match self.page {
+            Page::Customize => {
+                self.customize.capture.is_some() || self.customize.binding_error.is_some()
+            }
+            Page::Tech => self.checkpoint.is_some() && self.tech.capture.is_some(),
+            _ => false,
+        }
+    }
+
+    /// Physical recording is shared by title, field and world menus.
+    pub fn capture_physical(
+        &mut self,
+        held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
+    ) -> bool {
+        if self.page == Page::Customize {
+            let captured = self.customize.capture_input(held);
+            if let Some(error) = self.customize.binding_error.take() {
+                self.notice = Some(error);
+                self.step_popup();
+            }
+            return captured;
+        }
+        if self.page == Page::Tech
+            && let Some(checkpoint) = &mut self.checkpoint
+        {
+            let (captured, changed) = self
+                .tech
+                .capture_physical(&mut checkpoint.progress_mut().party, held);
+            self.party_changed |= changed;
+            return captured;
+        }
+        false
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1490,43 +1528,5 @@ mod tests {
         menu.step(FieldInput::default());
         assert_eq!(menu.step(input([0., -1.])), None);
         assert_eq!(menu.confirmation, Some(false));
-    }
-}
-
-impl Menu {
-    /// Whether polling physical input can change this menu's recorder or notice.
-    pub fn needs_physical_capture(&self) -> bool {
-        match self.page {
-            Page::Customize => {
-                self.customize.capture.is_some() || self.customize.binding_error.is_some()
-            }
-            Page::Tech => self.checkpoint.is_some() && self.tech.capture.is_some(),
-            _ => false,
-        }
-    }
-
-    /// Physical recording is shared by title, field and world menus.
-    pub fn capture_physical(
-        &mut self,
-        held: &std::collections::BTreeSet<resonance_content::input::PhysicalInput>,
-    ) -> bool {
-        if self.page == Page::Customize {
-            let captured = self.customize.capture_input(held);
-            if let Some(error) = self.customize.binding_error.take() {
-                self.notice = Some(error);
-                self.step_popup();
-            }
-            return captured;
-        }
-        if self.page == Page::Tech {
-            if let Some(checkpoint) = &mut self.checkpoint {
-                let (captured, changed) = self
-                    .tech
-                    .capture_physical(&mut checkpoint.progress_mut().party, held);
-                self.party_changed |= changed;
-                return captured;
-            }
-        }
-        false
     }
 }
