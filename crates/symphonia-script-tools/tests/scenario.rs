@@ -140,3 +140,48 @@ fn readable_calls_preserve_operand_effects_and_only_name_proven_values() {
         }
     }
 }
+
+#[test]
+fn nested_scenario_parts_keep_their_files_and_link_as_one_program()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    let parts = root.join("puzzles");
+    fs::create_dir(&parts)?;
+    let entry = root.join("scenario.sym");
+    let gate = parts.join("gate.sym");
+    let switch = parts.join("switch.sym");
+    let header = "script scenario; events { entry start; }";
+    let start = "task start(){call press;end;}";
+    let press = "task press(){return;}";
+    fs::write(&entry, format!(r#"{header} include "puzzles/gate.sym";"#))?;
+    fs::write(&gate, format!(r#"{start} include "switch.sym";"#))?;
+    fs::write(&switch, format!("// include \"unused.sym\";\n{press}"))?;
+    run(
+        ["fmt".into(), root.display().to_string()],
+        &[],
+        &mut Vec::new(),
+    )?;
+    assert!(fs::read_to_string(&entry)?.contains("include \"puzzles/gate.sym\";"));
+    assert!(fs::read_to_string(&switch)?.contains("task press() {"));
+    let compile = || {
+        let sources = symphonia_script_tools::SourceTree::load(root).unwrap();
+        symphonia_script_compiler::compile("scenario", &sources, &[])
+    };
+    let single = symphonia_script_compiler::scenario::compile(
+        "original",
+        &format!("{header} {start} {press}"),
+        &Default::default(),
+    )?;
+    assert_eq!(
+        compile()?.scenario_bytes.as_deref(),
+        Some(single.as_slice())
+    );
+    fs::write(&switch, "task press() {\n call missing;\n return;\n}")?;
+    let error = compile().unwrap_err();
+    assert_eq!(error.location.file, "puzzles/switch.sym");
+    assert_eq!(error.location.line, 2);
+    fs::write(&switch, r#"include "gate.sym";"#)?;
+    assert!(compile().unwrap_err().message.contains("already includes"));
+    Ok(())
+}

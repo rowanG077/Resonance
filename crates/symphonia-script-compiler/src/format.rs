@@ -1,19 +1,79 @@
 use crate::{
-    Diagnostic,
-    syntax::{Cursor, Kind, lex},
+    Diagnostic, Location, SourceResolver,
+    scenario::Source,
+    syntax::{Cursor, Kind, Token, lex},
 };
-
-use std::fmt::Write;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 /// Normalize indentation and spacing while preserving every comment and text
 /// literal. The formatter first parses, so invalid input is never rewritten.
 pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
     let tokens = lex(file, source)?;
-    let mut input = Cursor::new(&tokens);
-    let scenario = input.authored_entry()?.is_none();
+    let scenario = Cursor::new(&tokens).authored_entry()?.is_none();
     if scenario {
-        crate::scenario::validate_syntax(input)?;
+        let source = Source(tokens);
+        source.validate_syntax()?;
+        return Ok(render(&source.0, true));
     }
+    Ok(render(&tokens, false))
+}
+
+/// Validate each whole scenario, then format the entry and its parts separately.
+/// Directory-wide formatting can encounter a part before its entry file.
+pub fn format_modules(
+    modules: &[String],
+    sources: &impl SourceResolver,
+) -> Result<BTreeMap<String, String>, Diagnostic> {
+    let mut result = BTreeMap::new();
+    let mut scenarios = BTreeSet::new();
+    let mut fragments = Vec::new();
+    for module in modules {
+        if scenarios.contains(module) {
+            continue;
+        }
+        let source = sources.source(module).ok_or_else(|| {
+            Location {
+                file: module.clone(),
+                line: 1,
+                column: 1,
+            }
+            .error("module not found")
+        })?;
+        let tokens = lex(module, source)?;
+        let mut input = Cursor::new(&tokens);
+        if !input.token().is("script") {
+            fragments.push(input.at().clone());
+            continue;
+        }
+        if input.authored_entry()?.is_some() {
+            result.insert(module.clone(), render(&tokens, false));
+        } else {
+            scenarios.insert(module.clone());
+            Source::from_modules(module, tokens, sources, |id| {
+                scenarios.insert(id);
+            })?
+            .validate_syntax()?;
+        }
+    }
+    for at in fragments {
+        if !scenarios.contains(&at.file) {
+            return Err(
+                at.error("expected a script header or a part included by a selected scenario")
+            );
+        }
+    }
+    // Render the original files, preserving directives and comments.
+    for id in scenarios {
+        let tokens = lex(&id, sources.source(&id).expect("resolved scenario source"))?;
+        result.insert(id, render(&tokens, true));
+    }
+    Ok(result)
+}
+
+fn render(tokens: &[Token], scenario: bool) -> String {
     let mut output = String::new();
     let mut indent = 0usize;
     let mut parentheses = 0usize;
@@ -118,11 +178,11 @@ pub fn format(file: &str, source: &str) -> Result<String, Diagnostic> {
         output.pop();
     }
     output.push('\n');
-    Ok(if scenario {
+    if scenario {
         crate::scenario::wrap_calls(&output)
     } else {
         output
-    })
+    }
 }
 
 fn quote(value: &str) -> String {

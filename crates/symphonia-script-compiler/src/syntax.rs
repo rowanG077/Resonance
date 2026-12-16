@@ -356,8 +356,9 @@ impl<'a> Cursor<'a> {
     pub(crate) fn token(&self) -> &Token {
         self.closing_angle.as_ref().unwrap_or(&self.remaining[0])
     }
-    pub(crate) fn at(&self) -> &Location {
-        &self.token().at
+    pub(crate) fn at(&self) -> &'a Location {
+        // Both halves of a split >> point at the same source token.
+        &self.remaining[0].at
     }
     pub(crate) fn ahead_is(&self, distance: usize, value: &str) -> bool {
         std::iter::once(self.token())

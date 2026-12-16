@@ -1,7 +1,9 @@
-use super::{Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, catalog::number, literal_width};
+use super::{
+    Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, Source, catalog::number, literal_width,
+};
 use crate::{
     Diagnostic, Location,
-    syntax::{self, Cursor, Kind, Token},
+    syntax::{Cursor, Kind, Token},
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::{
@@ -14,27 +16,48 @@ use symphonia_script::{
 /// Compile readable original-VM source into a self-contained scenario resource.
 /// Labels relocate branches, event PCs and auxiliary offsets after source edits.
 pub fn compile(file: &str, source: &str, definitions: &Definitions) -> Result<Vec<u8>, Diagnostic> {
-    let (bytes, at) = assemble_source(file, source, definitions)?;
-    scenario::Analysis::decode(&bytes).map_err(|e| at.error(e.to_string()))?;
-    Ok(bytes)
+    Source::single(file, source)?.compile(definitions)
 }
 
-pub(super) fn assemble_source(
-    file: &str,
-    source: &str,
-    definitions: &Definitions,
-) -> Result<(Vec<u8>, Location), Diagnostic> {
-    let tokens = syntax::lex(file, source)?;
-    let output = Parser::new(scenario_body(&tokens)?, definitions, false).module()?;
-    if !output.assets.is_empty() {
-        return Err(output
-            .at
-            .error("original scenario binaries cannot encode named assets"));
+impl Source {
+    /// Assemble an original scenario binary, including all referenced parts.
+    pub fn compile(&self, definitions: &Definitions) -> Result<Vec<u8>, Diagnostic> {
+        let (bytes, at) = self.assemble(definitions)?;
+        scenario::Analysis::decode(&bytes).map_err(|e| at.error(e.to_string()))?;
+        Ok(bytes)
     }
-    Ok((output.bytes, output.at))
+
+    pub(super) fn assemble(
+        &self,
+        definitions: &Definitions,
+    ) -> Result<(Vec<u8>, Location), Diagnostic> {
+        let output = Parser::new(scenario_body(&self.0)?, definitions, false).module()?;
+        if !output.assets.is_empty() {
+            return Err(output
+                .at
+                .error("original scenario binaries cannot encode named assets"));
+        }
+        Ok((output.bytes, output.at))
+    }
+
+    /// Link the executable and discover dependencies from the same graph.
+    pub fn compile_program(
+        &self,
+        definitions: &Definitions,
+    ) -> Result<(Program, scenario::Analysis), Diagnostic> {
+        let output = Parser::new(scenario_body(&self.0)?, definitions, false).module()?;
+        Program::link_scenario(&output.bytes, output.assets, &output.offsets)
+            .map_err(|e| output.at.error(e.to_string()))
+    }
+
+    pub(crate) fn validate_syntax(&self) -> Result<(), Diagnostic> {
+        Parser::new(scenario_body(&self.0)?, &Definitions::default(), true)
+            .module()
+            .map(|_| ())
+    }
 }
 
-fn scenario_body(tokens: &[Token]) -> Result<Cursor<'_>, Diagnostic> {
+pub(super) fn scenario_body(tokens: &[Token]) -> Result<Cursor<'_>, Diagnostic> {
     let mut input = Cursor::new(tokens);
     input.expect("script")?;
     input.expect("scenario")?;
@@ -48,23 +71,7 @@ pub fn compile_program(
     source: &str,
     definitions: &Definitions,
 ) -> Result<(Program, scenario::Analysis), Diagnostic> {
-    let tokens = syntax::lex(file, source)?;
-    compile_body(scenario_body(&tokens)?, definitions)
-}
-
-pub(crate) fn compile_body(
-    input: Cursor<'_>,
-    definitions: &Definitions,
-) -> Result<(Program, scenario::Analysis), Diagnostic> {
-    let output = Parser::new(input, definitions, false).module()?;
-    Program::link_scenario(&output.bytes, output.assets, &output.offsets)
-        .map_err(|e| output.at.error(e.to_string()))
-}
-
-pub(crate) fn validate_syntax(input: Cursor<'_>) -> Result<(), Diagnostic> {
-    Parser::new(input, &Definitions::default(), true)
-        .module()
-        .map(|_| ())
+    Source::single(file, source)?.compile_program(definitions)
 }
 
 struct Assembly {
@@ -86,7 +93,7 @@ struct Parser<'a> {
     bytes: Vec<u8>,
     code_base: Option<u16>,
     labels: BTreeMap<String, usize>,
-    fixups: Vec<(usize, String, Fixup)>,
+    fixups: Vec<(usize, String, Fixup, &'a Location)>,
     imports: BTreeSet<String>,
     exits: Vec<String>,
     temporary: u32,
@@ -294,15 +301,16 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    fn reference(&mut self, label: String, kind: Fixup) {
+    fn reference(&mut self, label: String, kind: Fixup, at: &'a Location) {
         let wide = matches!(kind, Fixup::Pc32 | Fixup::Relative32(_));
-        self.fixups.push((self.bytes.len(), label, kind));
+        self.fixups.push((self.bytes.len(), label, kind, at));
         self.bytes
             .resize(self.bytes.len() + if wide { 4 } else { 2 }, 0);
     }
     fn branch(&mut self, mnemonic: &str, label: String) -> Result<(), Diagnostic> {
         self.emit(mnemonic, 0)?;
-        self.fixups.push((self.bytes.len() - 2, label, Fixup::Pc16));
+        self.fixups
+            .push((self.bytes.len() - 2, label, Fixup::Pc16, self.input.at()));
         Ok(())
     }
     fn temporary(&mut self) -> String {
@@ -323,11 +331,17 @@ impl<'a> Parser<'a> {
         let mut records = Vec::new();
         while !self.input.take("}") {
             if self.input.take("entry") {
-                if entry.replace(self.input.name()?).is_some() {
+                if entry
+                    .replace((self.input.at(), self.input.name()?))
+                    .is_some()
+                {
                     return Err(at.error("duplicate event entry"));
                 }
             } else if self.input.take("auxiliary") {
-                if auxiliary.replace(self.input.name()?).is_some() {
+                if auxiliary
+                    .replace((self.input.at(), self.input.name()?))
+                    .is_some()
+                {
                     return Err(at.error("duplicate auxiliary table"));
                 }
             } else {
@@ -339,28 +353,28 @@ impl<'a> Parser<'a> {
                     .map_err(|_| self.input.at().error("event key must fit u32"))?;
                 self.input.expect(")")?;
                 self.input.expect("=>")?;
-                records.push((kind, key, self.input.name()?));
+                records.push((kind, key, self.input.at(), self.input.name()?));
             }
             self.input.expect(";")?;
         }
-        let entry = entry.ok_or_else(|| at.error("events requires an entry label"))?;
+        let (entry_at, entry) = entry.ok_or_else(|| at.error("events requires an entry label"))?;
         let base = u16::try_from(4 + records.len() * 6)
             .map_err(|_| at.error("event registry exceeds the code base limit"))?;
         self.code_base = Some(base);
         self.bytes.extend(base.to_be_bytes());
-        self.reference(entry, Fixup::Pc16);
-        if let Some(auxiliary) = auxiliary {
-            self.reference(auxiliary, Fixup::Offset);
+        self.reference(entry, Fixup::Pc16, entry_at);
+        if let Some((at, auxiliary)) = auxiliary {
+            self.reference(auxiliary, Fixup::Offset, at);
         } else {
             self.bytes.extend(0_u16.to_be_bytes());
         }
         self.bytes.extend((records.len() as u16).to_be_bytes());
         // Order and duplicate keys are significant: native lookup takes the
         // first matching record, even when later records name other tasks.
-        for (kind, key, task) in records {
+        for (kind, key, at, task) in records {
             self.dword(kind);
             self.dword(key);
-            self.reference(task, Fixup::Pc32);
+            self.reference(task, Fixup::Pc32, at);
         }
         Ok(())
     }
@@ -521,17 +535,17 @@ impl<'a> Parser<'a> {
         scenario::check_code_base(&self.bytes, base)
             .map_err(|e| self.input.at().error(e.to_string()))?;
         let at = self.input.at();
-        let label = |name: &str| {
+        let label = |name: &str, at: &Location| {
             self.labels
                 .get(name)
                 .copied()
                 .ok_or_else(|| at.error(format!("undefined label '{name}'")))
         };
-        for (patch, name, kind) in &self.fixups {
-            let target = label(name)?;
+        for (patch, name, kind, at) in &self.fixups {
+            let target = label(name, at)?;
             let (value, subject) = match kind {
                 Fixup::Relative16(origin) | Fixup::Relative32(origin) => {
-                    let value = target.checked_sub(label(origin)?).ok_or_else(|| {
+                    let value = target.checked_sub(label(origin, at)?).ok_or_else(|| {
                         at.error(format!("relative target '{name}' precedes base '{origin}'"))
                     })?;
                     (value, "relative byte offset")
@@ -686,6 +700,7 @@ impl<'a> Parser<'a> {
             }
             let kind = self.input.name()?;
             self.input.expect("(")?;
+            let at = self.input.at();
             match kind.as_str() {
                 "pc" | "pc32" | "offset" => {
                     let label = self.input.name()?;
@@ -696,6 +711,7 @@ impl<'a> Parser<'a> {
                             "pc32" => Fixup::Pc32,
                             _ => Fixup::Offset,
                         },
+                        at,
                     );
                 }
                 "relative16" | "relative32" => {
@@ -709,6 +725,7 @@ impl<'a> Parser<'a> {
                         } else {
                             Fixup::Relative32(base)
                         },
+                        at,
                     );
                 }
                 "word" | "byte" => {
