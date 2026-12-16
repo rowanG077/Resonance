@@ -224,7 +224,7 @@ fn world_profiles_distinguish_two_destination_meanings_of_the_same_bit() {
 fn matching_hash_and_pc_still_require_the_exact_flag_signature_and_value() {
     let bytes = fixture(
         "native::set_event_bit(150); native::set_event_bit(150);
-            native::set_event_bit(150); eval native::get_item_count(150);
+            native::set_event_bit(150); result = native::get_item_count(150);
             native::set_event_bit(memory::i32[0x0810]);",
     );
     let mut catalog = entries(&bytes);
@@ -259,12 +259,12 @@ fn global_definitions(aliases: &str) -> Definitions {
 
 fn global_fixture() -> Vec<u8> {
     fixture(
-        "eval (memory::i32[0x00E8] == 1000);
-            eval (memory::i32[0x0810] = memory::i32[0x00E8]);
-            eval (memory::i32[0x0810] == 1000);
-            eval (memory::i32[0x00E8] == 1000);
-            eval (memory::i32[0x012C] = 7);
-            eval (memory::i32[0x012C] == 1000);",
+        "result = (memory::i32[0x00E8] == 1000);
+            result = (memory::i32[0x0810] = memory::i32[0x00E8]);
+            result = (memory::i32[0x0810] == 1000);
+            result = (memory::i32[0x00E8] == 1000);
+            result = (memory::i32[0x012C] = 7);
+            result = (memory::i32[0x012C] == 1000);",
     )
 }
 
@@ -393,9 +393,9 @@ fn global_roles_require_original_hash_host_word_width_address_and_parameter() {
     );
     let profile = OperandProfiles::from_catalog(&bytes, Context::Field, &catalog);
     let analysis = symphonia_script::scenario::analyze(&bytes).unwrap();
-    let instruction = analysis.instructions[&catalog[0].pc].clone();
+    let instruction = analysis.instructions[&catalog[0].pc];
     assert!(profile.global_role(&instruction).is_some());
-    let mut narrow = instruction.clone();
+    let mut narrow = instruction;
     narrow.encoding = symphonia_script::scenario::Encoding::named("load.s16").unwrap();
     assert!(profile.global_role(&narrow).is_none());
     let mut other_address = instruction;
@@ -450,9 +450,9 @@ fn flag_request_entries(bytes: &[u8]) -> Vec<Entry> {
 #[test]
 fn flag_request_constants_name_only_exact_profiled_assignments_and_selected_members() {
     let bytes = fixture(
-        "eval (memory::i32[0x0810] = s32(150)); eval (memory::i32[0x0814] = 150);
-            eval (memory::i32[0x0810] == 150); eval (memory::i32[0x0810] = 0);
-            eval (memory::i16[0x0810] = 150); eval 150;",
+        "result = (memory::i32[0x0810] = s32(150)); result = (memory::i32[0x0814] = 150);
+            result = (memory::i32[0x0810] == 150); result = (memory::i32[0x0810] = 0);
+            result = (memory::i16[0x0810] = 150); result = 150;",
     );
     let catalog = flag_request_entries(&bytes);
     assert_eq!(catalog.len(), 2); // assignment and comparison, only assignment is consumed
@@ -486,7 +486,7 @@ fn flag_request_constants_name_only_exact_profiled_assignments_and_selected_memb
             "memory::i32[0x0810] == 150",
             "memory::i32[0x0810] = 0",
             "memory::i16[0x0810] = 150",
-            "eval 150;",
+            "result = 150;",
         ] {
             assert!(result.source.contains(raw), "{raw}\n{}", result.source);
         }
@@ -496,7 +496,7 @@ fn flag_request_constants_name_only_exact_profiled_assignments_and_selected_memb
 #[test]
 fn flag_request_profiles_require_hash_host_address_width_value_and_assignment() {
     let bytes = fixture(
-        "eval(memory::i32[0x0810]=150);eval(memory::i32[0x0810]=150);eval(memory::i32[0x0810]=150);",
+        "result = (memory::i32[0x0810]=150);result = (memory::i32[0x0810]=150);result = (memory::i32[0x0810]=150);",
     );
     let catalog = flag_request_entries(&bytes);
     let defs = Definitions::from_sources(&BTreeMap::from([(
@@ -543,22 +543,22 @@ fn flag_request_profiles_require_hash_host_address_width_value_and_assignment() 
     );
     let profiles = OperandProfiles::from_catalog(&bytes, Context::Field, &catalog);
     let a = symphonia_script::scenario::analyze(&bytes).unwrap();
-    let load = a.instructions[&catalog[0].pc].clone();
-    let lit = a.instructions[&load.end_pc()].clone();
-    let calc = a.instructions[&lit.end_pc()].clone();
+    let load = a.instructions[&catalog[0].pc];
+    let lit = a.instructions[&load.end_pc()];
+    let calc = a.instructions[&lit.end_pc()];
     assert!(
         profiles
             .flag_constant_domain(&load, &lit, &calc, &defs)
             .is_some()
     );
-    let mut narrow = load.clone();
+    let mut narrow = load;
     narrow.encoding = symphonia_script::scenario::Encoding::named("load.s16").unwrap();
     assert!(
         profiles
             .flag_constant_domain(&narrow, &lit, &calc, &defs)
             .is_none()
     );
-    let mut different = calc.clone();
+    let mut different = calc;
     different.operand = 0x20;
     assert!(
         profiles

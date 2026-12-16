@@ -3,16 +3,16 @@ use crate::*;
 #[test]
 fn formation_slot_encodings_and_conditional_native_results_keep_their_domains() {
     check_body(
-        "if ((native::find_party_member((-65536 | 1)) == 2)) { eval 1; }
-        if ((native::get_title(2, 0) == 257)) { eval 1; }
-        if ((native::field_system(13, 0) == 9)) { eval 1; }
-        if ((native::field_system(14, 1) == 7)) { eval 1; }
-        eval native::field_system(17, 5);
-        eval native::field_system(17, 0);
-        eval native::field_system(14, 10);",
+        "if ((native::find_party_member((-65536 | 1)) == 2)) { result = 1; }
+        if ((native::get_title(2, 0) == 257)) { result = 1; }
+        if ((native::field_system(13, 0) == 9)) { result = 1; }
+        if ((native::field_system(14, 1) == 7)) { result = 1; }
+        result = native::field_system(17, 5);
+        result = native::field_system(17, 0);
+        result = native::field_system(14, 10);",
         Context::Unspecified,
         &[
-            "encoded(scenario::FormationSlotSelector::Slot1, (-65536 | 1))",
+            "encoded(scenario::FormationSlotSelector::Slot1, -65536 | 1)",
             "characters::CharacterId::Colette",
             "characters::TitleId::ColetteFledglingChosen",
             "characters::CharacterId::Kratos",
@@ -28,10 +28,10 @@ fn formation_slot_encodings_and_conditional_native_results_keep_their_domains() 
 #[test]
 fn ring_modes_colors_and_query_results_use_distinct_operand_domains() {
     check_body(
-        "eval native::configure_sorcerers_ring(13, 2);
-        eval native::configure_sorcerers_ring(18, 2);
-        eval native::configure_sorcerers_ring(19, 1);
-        if ((native::configure_sorcerers_ring(-1, 0) == 14)) { eval 1; }",
+        "result = native::configure_sorcerers_ring(13, 2);
+        result = native::configure_sorcerers_ring(18, 2);
+        result = native::configure_sorcerers_ring(19, 1);
+        if ((native::configure_sorcerers_ring(-1, 0) == 14)) { result = 1; }",
         Context::Unspecified,
         &[
             "SorcerersRingMode::Lightning",
@@ -48,15 +48,15 @@ fn ring_modes_colors_and_query_results_use_distinct_operand_domains() {
 #[test]
 fn global_stage_audits_distinguish_literals_from_deltas_counters_and_narrow_memory() {
     let result = check_body(
-        "eval (memory::i32[0x0040] = s32(903000));
-        if ((memory::i32[0x0040] < 1234567)) { eval 0; }
-        eval (memory::i32[0x004c] = 1000);
-        eval (memory::i32[0x0040] += 1000);
-        eval (memory::i32[0x0040] + 1000);
-        eval (memory::i16[0x0040] = 1000);
-        eval (memory::i32[0x00fc] = 1000);
-        eval (memory::i32[0x00e8] = 1000);
-        eval (memory::i32[0x043c] = 1000);",
+        "result = (memory::i32[0x0040] = s32(903000));
+        if ((memory::i32[0x0040] < 1234567)) { result = 0; }
+        result = (memory::i32[0x004c] = 1000);
+        result = (memory::i32[0x0040] += 1000);
+        result = (memory::i32[0x0040] + 1000);
+        result = (memory::i16[0x0040] = 1000);
+        result = (memory::i32[0x00fc] = 1000);
+        result = (memory::i32[0x00e8] = 1000);
+        result = (memory::i32[0x043c] = 1000);",
         Context::Unspecified,
         &[],
         &[],
@@ -98,26 +98,26 @@ fn global_stage_audits_distinguish_literals_from_deltas_counters_and_narrow_memo
 
 #[test]
 fn book_linkite_and_luin_stages_keep_equal_values_in_their_own_quest_words() {
-    let result = check_body("eval (globals[story::GlobalId::BookOfRegeneration] = 40000);
-        eval (globals[story::GlobalId::LinkiteTree] = 40000);
-        eval (globals[story::GlobalId::LuinRebuilding] = 40000);
-        if ((globals[story::GlobalId::BookOfRegeneration] < 50001)) { eval 0; }
-        if (((9000 + 1000) == globals[story::GlobalId::BookOfRegeneration])) { eval 0; }
-        eval (globals[story::GlobalId::LinkiteTree] = s32(30000));
-        eval (globals[story::GlobalId::LinkiteTree] = 1500);
-        eval (globals[story::GlobalId::LinkiteTree] = (globals[story::GlobalId::LinkiteTree] + 30000));
-        eval (globals[story::GlobalId::BookOfRegeneration] += 1000);
-        eval (globals[story::GlobalId::LuinDonationProgress] = 40000);",
+    let result = check_body("result = (globals[story::GlobalId::BookOfRegeneration] = 40000);
+        result = (globals[story::GlobalId::LinkiteTree] = 40000);
+        result = (globals[story::GlobalId::LuinRebuilding] = 40000);
+        if ((globals[story::GlobalId::BookOfRegeneration] < 50001)) { result = 0; }
+        if (((9000 + 1000) == globals[story::GlobalId::BookOfRegeneration])) { result = 0; }
+        result = (globals[story::GlobalId::LinkiteTree] = s32(30000));
+        result = (globals[story::GlobalId::LinkiteTree] = 1500);
+        result = (globals[story::GlobalId::LinkiteTree] = (globals[story::GlobalId::LinkiteTree] + 30000));
+        result = (globals[story::GlobalId::BookOfRegeneration] += 1000);
+        result = (globals[story::GlobalId::LuinDonationProgress] = 40000);",
         Context::Unspecified,
         &[
             "BookOfRegeneration] = story::BookOfRegenerationStage::ThodaStatueRetrievalPhase",
             "LinkiteTree] = story::LinkiteTreeStage::LinkiteOcarinaReceived",
             "LuinRebuilding] = story::LuinRebuildingStage::WorldModelRestoredBoundary",
             "story::BookOfRegenerationStage::ConsultationSynopsisUpperBound",
-            "encoded(story::BookOfRegenerationStage::HakonesiaImposterPursuitAgreed, (9000 + 1000))",
+            "encoded(story::BookOfRegenerationStage::HakonesiaImposterPursuitAgreed, 9000 + 1000)",
             "LinkiteTree] = s32(story::LinkiteTreeStage::FluteConstructionPlanAgreed)",
             "LinkiteTree] = 1500",
-            "LinkiteTree] = (globals[story::GlobalId::LinkiteTree] + 30000)",
+            "LinkiteTree] = globals[story::GlobalId::LinkiteTree] + 30000",
             "BookOfRegeneration] += 1000",
             "LuinDonationProgress] = 40000",
         ],
@@ -145,7 +145,7 @@ fn book_and_linkite_require_their_supplied_stage_catalogues_without_equal_value_
         ("LinkiteTree", "LinkiteTreeStage", "LinkiteOcarinaReceived"),
     ] {
         let bytes = compile_body(&format!(
-            "eval (globals[story::GlobalId::{global}] = 40000);"
+            "result = (globals[story::GlobalId::{global}] = 40000);"
         ));
         let mut sources = ModuleEdits::default();
         let renamed = sources.replace_members(
@@ -178,7 +178,7 @@ fn missing_identity_definitions_are_an_error_instead_of_a_numeric_decompile() {
 
 #[test]
 fn a_known_global_requires_its_scoped_value_definitions() {
-    let bytes = compile_body("eval (memory::i32[0x004c] = 1000);");
+    let bytes = compile_body("result = (memory::i32[0x004c] = 1000);");
     let mut sources = ModuleEdits::default();
     let story = sources.edit("std::story");
     story.replace_range(enum_declaration(story, "ColetteAngelStage"), "");
@@ -212,10 +212,10 @@ fn actor_audio_in_battle_keeps_ignored_arguments_numeric_without_requiring_domai
 #[test]
 fn equipped_title_character_index_does_not_acquire_the_controlled_actor_alias() {
     let bytes = compile_body(
-        "eval native::set_equipped_title(999999, -1);
-        eval native::set_equipped_title(2, 257);
-        if (native::set_equipped_title(2, -1) == 257) { eval 1; }
-        eval native::get_actor_property(999999, 10);",
+        "result = native::set_equipped_title(999999, -1);
+        result = native::set_equipped_title(2, 257);
+        if (native::set_equipped_title(2, -1) == 257) { result = 1; }
+        result = native::get_actor_property(999999, 10);",
     );
     for context in [
         Context::Field,
@@ -388,7 +388,7 @@ fn quest_words_use_their_own_selected_stage_enum() {
         ),
     ] {
         let bytes = compile_body(&format!(
-            "eval (globals[story::GlobalId::{word}] == {value});"
+            "result = (globals[story::GlobalId::{word}] == {value});"
         ));
         assert_rendering(
             &bytes,
@@ -431,14 +431,14 @@ fn quest_words_use_their_own_selected_stage_enum() {
 fn selected_native_members_apply_only_to_their_consuming_operand() {
     for (body, expected, scalar) in [
         (
-            "eval native::start_battle_simple(u16(4),13,0); eval 4;",
+            "result = native::start_battle_simple(u16(4),13,0); result = 4;",
             "formation_id: u16(battle::FormationId::Vidarr)",
-            "eval 4;",
+            "result = 4;",
         ),
         (
-            "eval native::create_particle(u16(25),s32(32767),73,491,-1,10,20,30,50,255,-8,33,8); eval 25;",
+            "result = native::create_particle(u16(25),s32(32767),73,491,-1,10,20,30,50,255,-8,33,8); result = 25;",
             "sprite: u16(scenario::ParticleRecipe::FallingLeaf)",
-            "eval 25;",
+            "result = 25;",
         ),
         (
             "native::configure_actor_bone_translation(999996,u16(2),84,s32(73),u16(491),s16(-1),0);",
@@ -446,45 +446,45 @@ fn selected_native_members_apply_only_to_their_consuming_operand() {
             "s32(73)",
         ),
         (
-            "eval native::create_effect_object(32,60,0,0,0,3,4,0,199,25,200,-1,34,0);",
+            "result = native::create_effect_object(32,60,0,0,0,3,4,0,199,25,200,-1,34,0);",
             "sprite: scenario::ParticleRecipe::TextureSlot0",
             "speed_percent: 199",
         ),
         (
             "native::wait_actor_animation_frame(4,(2 + 1));",
             "actor_id: characters::CharacterId::Raine",
-            "frame: (2 + 1)",
+            "frame: 2 + 1",
         ),
         (
             "native::snapshot_party((0 + 1)); native::snapshot_party(memory::i16[0x814]);",
-            "encoded(scenario::PartySnapshotOperation::Clear, (0 + 1))",
+            "encoded(scenario::PartySnapshotOperation::Clear, 0 + 1)",
             "operation: memory::i16[0x0814]",
         ),
         (
-            "eval native::configure_screen_copy(s16(2),native::random_mod(2));",
+            "result = native::configure_screen_copy(s16(2),native::random_mod(2));",
             "command: s16(scenario::ScreenCopyCommand::ReadPass0Depth)",
             "depth_hundredths: native::random_mod(",
         ),
         (
-            "eval native::remove_party_member(1); eval native::configure_monster_knowledge(36,1);",
+            "result = native::remove_party_member(1); result = native::configure_monster_knowledge(36,1);",
             "characters::CharacterId::Lloyd",
             "monsters::MonsterId::Zombie",
         ),
         (
-            "eval (memory::i32[0x015C] = native::set_character_costume(1,-1));
-             eval native::set_character_costume(1,memory::i32[0x015C]);",
+            "result = (memory::i32[0x015C] = native::set_character_costume(1,-1));
+             result = native::set_character_costume(1,memory::i32[0x015C]);",
             "SavedCostume0] = native::set_character_costume(",
             "costume_or_minus_one: globals[story::GlobalId::SavedCostume0]",
         ),
         (
             "native::adjust_party_vitals((3 + 1)); native::add_gald(s16(-1));",
-            "encoded(scenario::PartyVitalsMode::RestoreHp10Percent, (3 + 1))",
+            "encoded(scenario::PartyVitalsMode::RestoreHp10Percent, 3 + 1)",
             "s16(-1)",
         ),
         (
-            "eval native::read_result_register(u16(1)); eval 1;",
+            "result = native::read_result_register(u16(1)); result = 1;",
             "register: u16(scenario::ResultRegister::Slot1)",
-            "eval 1;",
+            "result = 1;",
         ),
         (
             "native::create_scene_actor(4,u16(363),s32(13),s16(-1),90,u16(363),0,1);",
@@ -497,9 +497,9 @@ fn selected_native_members_apply_only_to_their_consuming_operand() {
             "actor_id: -100",
         ),
         (
-            "eval native::configure_figurine(u16(0),s16(50)); eval 50;",
+            "result = native::configure_figurine(u16(0),s16(50)); result = 50;",
             "figurine_id: s16(figurines::FigurineId::FrankBrunel)",
-            "eval 50;",
+            "result = 50;",
         ),
         (
             "native::configure_rendering(128,u16(1)); native::configure_rendering(memory::i32[0x0810],1);",
@@ -512,9 +512,9 @@ fn selected_native_members_apply_only_to_their_consuming_operand() {
             "flags: s16(scenario::AnimationControl::Resume)",
         ),
         (
-            "native::preload_voice_bank(655446,u16(0)); eval 655446;",
+            "native::preload_voice_bank(655446,u16(0)); result = 655446;",
             "voice_archive(resources::VoiceArchiveReference::EventScenes001Through009, 86)",
-            "eval 655446;",
+            "result = 655446;",
         ),
     ] {
         check_body(body, Context::Field, &[expected, scalar], &[]);
@@ -526,15 +526,15 @@ fn selected_native_members_apply_only_to_their_consuming_operand() {
         "voice_archive(0xA0000,-1)",
         "voice_archive(0xA0000,65536)",
     ] {
-        let input = source(&format!("eval {invalid};"));
+        let input = source(&format!("result = {invalid};"));
         assert!(
             scenario::compile("invalid-voice", &input, definitions()).is_err(),
             "{invalid}"
         );
     }
     assert_eq!(
-        compile_body("eval voice_archive(0xffff0000,65535);"),
-        compile_body("eval -1;")
+        compile_body("result = voice_archive(0xffff0000,65535);"),
+        compile_body("result = -1;")
     );
 }
 
@@ -583,11 +583,11 @@ fn effect_cues_name_only_consumed_sound_operands() {
         body.push_str(&format!(
             "native::play_sound_simple(u16({id}),0);
             native::set_actor_ambient_sound(101,s32({id}),100,1200);
-            native::move_actor(101,{id},0,0,60); eval {id};"
+            native::move_actor(101,{id},0,0,60); result = {id};"
         ));
     }
     body.push_str(
-        "native::play_sound_simple(32805,0); eval 32805;
+        "native::play_sound_simple(32805,0); result = 32805;
         native::configure_camera_fog(1,0,0,80,248,299);
         native::shake_camera(181,394,0); native::rumble_controller(0,181,394);",
     );
@@ -598,7 +598,7 @@ fn effect_cues_name_only_consumed_sound_operands() {
             context,
             &[
                 "sound_id: 32805",
-                "eval 32805;",
+                "result = 32805;",
                 "red: 80",
                 "green: 248",
                 "blue: 299",
@@ -620,7 +620,7 @@ fn effect_cues_name_only_consumed_sound_operands() {
             );
             assert!(result.source.contains(&expected_width));
             assert!(result.source.contains(&format!("x: {id},")));
-            assert!(result.source.contains(&format!("eval {id};")));
+            assert!(result.source.contains(&format!("result = {id};")));
         }
     }
     let mut modules = ModuleEdits::default();
@@ -725,7 +725,7 @@ fn trigger_geometry_arguments_keep_record_keys_and_coordinates_numeric() {
                 "x0: u16(491)",
                 "y0: s32(73)",
                 "z0: s16(-1)",
-                "x1: (360 + 3)",
+                "x1: 360 + 3",
                 "height: u16(850)",
                 "value_10: u16(491)",
                 "value_12: s32(850)",
@@ -752,13 +752,13 @@ fn battle_rule_selectors_name_the_service_without_retyping_values() {
     for rule in BattleRule::ALL {
         let id = rule.raw();
         body.push_str(&format!(
-            "eval native::configure_battle_rules({id},u16({id}));"
+            "result = native::configure_battle_rules({id},u16({id}));"
         ));
     }
     body.push_str(
-        "eval native::configure_battle_rules(6,-1); eval native::configure_battle_rules(-1,0);
-        eval native::configure_battle_rules(memory::i32[0x810],3);
-        eval native::configure_battle_rules((1 + 2),s16(-25)); eval 3;",
+        "result = native::configure_battle_rules(6,-1); result = native::configure_battle_rules(-1,0);
+        result = native::configure_battle_rules(memory::i32[0x810],3);
+        result = native::configure_battle_rules((1 + 2),s16(-25)); result = 3;",
     );
     let bytes = compile_body(&body);
     for context in [Context::Field, Context::Battle, Context::Unspecified] {
@@ -769,9 +769,9 @@ fn battle_rule_selectors_name_the_service_without_retyping_values() {
                 "rule: 6, value: -1",
                 "rule: -1, value: 0",
                 "rule: memory::i32[0x0810], value: 3",
-                "encoded(scenario::BattleRule::AttackPercent, (1 + 2))",
+                "encoded(scenario::BattleRule::AttackPercent, 1 + 2)",
                 "value: s16(-25)",
-                "eval 3;",
+                "result = 3;",
             ],
             &[],
         );
@@ -808,9 +808,9 @@ fn equipment_slots_type_queries_and_removals_without_retyping_item_results() {
         body.push_str(&format!("if (native::get_equipped_item(999999,u16({id})) == 3) {{ native::unequip_item(1,s16({id})); }}"));
     }
     body.push_str(
-        "eval native::get_equipped_item(1,-1); native::unequip_item(1,6);
-        eval native::get_equipped_item(1,memory::i16[0x810]); native::unequip_item(1,(2 + 3));
-        native::equip_item(1,3); eval 5;",
+        "result = native::get_equipped_item(1,-1); native::unequip_item(1,6);
+        result = native::get_equipped_item(1,memory::i16[0x810]); native::unequip_item(1,(2 + 3));
+        native::equip_item(1,3); result = 5;",
     );
     let result = check_body(
         &body,
@@ -819,10 +819,10 @@ fn equipment_slots_type_queries_and_removals_without_retyping_item_results() {
             "slot: -1",
             "slot: 6",
             "slot: memory::i16[0x0810]",
-            "encoded(items::EquipmentSlot::Arm, (2 + 3))",
+            "encoded(items::EquipmentSlot::Arm, 2 + 3)",
             "item_id: items::ItemId::OrangeGel",
             "== items::ItemId::OrangeGel",
-            "eval 5;",
+            "result = 5;",
         ],
         &[],
     );
