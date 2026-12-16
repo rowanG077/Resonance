@@ -31,12 +31,14 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
     let fields: resonance_content::resources::NativeBindings<
         resonance_content::field::document::Definition,
     > = crate::authoring::read_json(destination.path(), "bindings/fields.jsonc")?;
+    // Both starts run the setup script. The clear-data story flag selects the Grade Shop.
+    let setup = fields.target(symphonia_constants::FieldId::NewGameSettings.into())?;
     let initial = resonance_content::session::NewGameDefaults {
-        start_field: fields.target(5)?.clone(),
+        start_field: setup.clone(),
         start_position: [-719., -371., 0.],
         start_heading: 0.,
         start_idle: Some(crate::character_models::source_start_idle(extracted)?),
-        new_game_plus_field: fields.target(340)?.clone(),
+        new_game_plus_field: setup.clone(),
         members: (1..=9).map(source_key).collect::<Result<_>>()?,
         formation: vec![source_key(1)?],
         leader: source_key(1)?,
@@ -55,20 +57,7 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
     };
     let mut lessons = Vec::new();
     for (owner, artes) in learning {
-        let learning: characters::Learning = artes
-            .into_iter()
-            .enumerate()
-            .map(|(order, arte)| {
-                let local = arte.as_str().rsplit('/').next().unwrap().to_owned();
-                (
-                    local,
-                    characters::Learnable {
-                        arte,
-                        order: order as i32,
-                    },
-                )
-            })
-            .collect();
+        let learning: characters::Learning = output::ordered(artes)?;
         lessons.push((
             resonance_content::resources::Key::new(owner.as_str())?,
             learning,
@@ -197,7 +186,9 @@ fn convert(exe: &[u8]) -> Result<NativeCharacters> {
         );
     }
     let experience = dol::slice(exe, EXPERIENCE, 252 * 4)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
         .skip(1)
         .map(|(_, row)| dol::u32(row, 0))
@@ -261,9 +252,8 @@ fn initial(
         .iter()
         .copied()
         .enumerate()
-        .filter_map(|(slot, id)| {
-            (learned & (1 << slot) != 0).then(|| Ok(crate::techniques::source_key(u32::from(id))?))
-        })
+        .filter(|(slot, _)| learned & (1 << slot) != 0)
+        .map(|(_, id)| crate::techniques::source_key(u32::from(id)))
         .collect::<Result<Vec<_>>>()?;
     let mut shortcuts = BTreeMap::new();
     for (index, direction) in Direction::ALL.into_iter().enumerate() {

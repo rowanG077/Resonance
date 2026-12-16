@@ -14,7 +14,7 @@ import subprocess
 import effect_sources
 import resolved_content
 
-CONTENT_VERSION = 142  # Synthetic fixture writer only; Rust validates real descriptors.
+CONTENT_VERSION = 144  # Synthetic fixture writer only; Rust validates real descriptors.
 
 
 def logical(path):
@@ -189,7 +189,8 @@ class Snapshot:
             if key not in observed["unison"]["placements"]:
                 continue
             row = observed["unison"]["placements"][key]
-            groups = [int(id) for id, target in matching.items() if target == row["matches"]]
+            ingredient = row.get("matches") or key
+            groups = [int(id) for id, target in matching.items() if target == ingredient]
             if len(groups) != 1:
                 raise ValueError(f"ambiguous native matching group for {key}")
             result[int(original)] = dict(native_id=groups[0], altitude=row["altitude"], distance=row["distance"], duration=row["duration"])

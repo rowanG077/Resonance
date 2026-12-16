@@ -98,13 +98,7 @@ fn all_shop_stock_can_be_bought_and_sold_without_losing_native_continuation() {
         let party = events.world.party.as_mut().unwrap();
         assert!(party.travel.visited_shops.contains(key));
         press(&mut shop, party, Accept);
-        assert_eq!(
-            shop.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
-            stock_items
-                .iter()
-                .map(|key| resources.data.item_ui_handle(key).unwrap())
-                .collect::<Vec<_>>()
-        );
+        assert!(shop.rows.iter().map(|row| &row.id).eq(&stock_items));
         let sale_total: u32 = stock_items
             .iter()
             .map(|id| resources.data.items[id].price)
@@ -307,8 +301,7 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     assert_eq!((shop.row, shop.first), (6, 0));
     press(&mut shop, party, PageUp);
     assert_eq!((shop.row, shop.first), (0, 0));
-    let id = shop.rows[0].id;
-    let item = resources.data.item_ui_key(id).unwrap().clone();
+    let item = shop.rows[0].id.clone();
     let base = resources.data.items[&item].price;
     let price = base * 2;
     party.gald = price - 1;
@@ -331,7 +324,7 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     party.gald = 99_999_999;
     let cap = resources.session.items[&item].stack_limit;
     party
-        .change_item(&resources.session, &item, cap as i8 - 1)
+        .change_item(&resources.session, &item, i32::from(cap) - 1)
         .unwrap();
     press(&mut shop, party, Alternate);
     assert_eq!(
@@ -352,10 +345,10 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     let index = party.member_index(&regal).unwrap();
     party.members[index].ex_skills[0] =
         Some(common::original::<resonance_content::ex_skills::Skill>(50));
-    assert_eq!(shop.unit_price(id, party), base * 180 / 100);
+    assert_eq!(shop.unit_price(&item, party), base * 180 / 100);
     party.formation.pop();
     assert_eq!(
-        shop.unit_price(id, party),
+        shop.unit_price(&item, party),
         price,
         "Personal requires Regal in formation"
     );
@@ -366,7 +359,7 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     party.members.rotate_right(1);
     party.formation.push(regal);
     party.gald = 99_999_998;
-    assert_eq!(shop.unit_price(id, party), base * 110 / 100);
+    assert_eq!(shop.unit_price(&item, party), base * 110 / 100);
     let mut expensive = (*resources.data).clone();
     expensive.items.get_mut(&item).unwrap().price = u32::MAX;
     shop.resources = Arc::new(Resources {

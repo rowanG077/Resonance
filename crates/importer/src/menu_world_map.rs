@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use resonance_content::{
     menu_data::{
         document::unique_name,
-        world_map::{Shop, ShopKey, Stock, document::Document},
+        world_map::{Shop, ShopKey, document::Document},
     },
     resources::NativeBindings,
 };
@@ -33,14 +33,18 @@ fn convert(
     let mut shops = BTreeMap::new();
     let mut names = BTreeMap::new();
     for (id, row) in dol::slice(exe, SHOPS, symphonia_constants::NATIVE_SHOP_COUNT * 48)?
-        .chunks_exact(48)
+        .as_chunks::<48>()
+        .0
+        .iter()
         .enumerate()
     {
         let caption = text::string(exe, dol::u32(row, 0)?)?;
         let count = (dol::u16(row, 4)? as i16).max(0) as usize;
         ensure!(count <= 21, "shop stock exceeds its fixed slots");
         let stock = row[6..6 + count * 2]
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|slot| {
                 let item = dol::u16(slot, 0)?;
                 crate::items::source_key(u32::from(item))
@@ -54,19 +58,7 @@ fn convert(
                 key.clone(),
                 Shop {
                     name: caption,
-                    stock: stock
-                        .into_iter()
-                        .enumerate()
-                        .map(|(order, item)| {
-                            (
-                                format!("stock-{}", order + 1),
-                                Stock {
-                                    item,
-                                    order: order as i32,
-                                },
-                            )
-                        })
-                        .collect(),
+                    stock: output::ordered(stock)?,
                     visits: Default::default(),
                 },
             ),
