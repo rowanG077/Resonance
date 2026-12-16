@@ -2,6 +2,25 @@
 use crate::field::{CollisionGroup, ModelCollision};
 use std::sync::Arc;
 
+/// Keep hand-written VM instruction fixtures while compiling their dialogue
+/// through the same message table syntax as installed scenarios.
+pub fn dialogue_program(words: &[u16], lines: &str) -> symphonia_script::Program {
+    use std::fmt::Write;
+    let [base, entry, 0, rest @ ..] = words else {
+        panic!("expected a program without auxiliary data")
+    };
+    let mut source = format!(
+        "script scenario; code_base = {base}; data {{ word({base}); word({entry}); offset(lines);"
+    );
+    for word in rest {
+        write!(source, " word({word});").unwrap();
+    }
+    write!(source, " }} lines: messages32 {{ {lines} }}").unwrap();
+    symphonia_script_compiler::scenario::compile_program("fixture", &source, &Default::default())
+        .unwrap()
+        .0
+}
+
 pub fn cuboid(low: [f32; 3], high: [f32; 3]) -> CollisionGroup {
     CollisionGroup {
         surface: 0,
@@ -73,7 +92,16 @@ pub fn options(difficulties: [&str; 3]) -> crate::options::Document {
         actions: labels(&ACTIONS),
         color_groups: labels(&COLOR_GROUPS),
         volume_channels: labels(&VOLUME_CHANNELS),
-        defaults: Defaults::from_settings(&settings, &themes).unwrap(),
+        defaults: Defaults::from_settings(
+            &settings,
+            &themes,
+            BUTTONS
+                .map(String::from)
+                .into_iter()
+                .zip(ACTIONS.map(String::from))
+                .collect(),
+        )
+        .unwrap(),
         themes: WINDOWS.map(String::from).into_iter().zip(themes).collect(),
         labels: labels(&[
             "cancel",
