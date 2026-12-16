@@ -18,12 +18,16 @@ impl AssetCell {
 pub struct Memory {
     bytes: Box<[u8; 65536]>,
     assets: BTreeMap<usize, AssetCell>,
+    // Missing resources read as ordinary zeros. Any write, even of zero to a
+    // single byte, cancels restoration of the whole original cell.
+    deferred: Vec<Range<usize>>,
 }
 impl Default for Memory {
     fn default() -> Self {
         Self {
             bytes: Box::new([0; 65536]),
             assets: BTreeMap::new(),
+            deferred: Vec::new(),
         }
     }
 }
@@ -47,7 +51,20 @@ impl Memory {
         Ok(())
     }
     fn remove_cells(&mut self, range: Range<usize>) {
+        if !range.is_empty() {
+            self.deferred
+                .retain(|cell| cell.end <= range.start || cell.start >= range.end);
+        }
         self.assets.extract_if(range, |_, _| true).for_each(drop);
+    }
+    pub fn defer_asset(&mut self, offset: u16, width: Width) -> Result<(), Fault> {
+        self.deferred.push(self.range(offset, width)?);
+        Ok(())
+    }
+    pub fn is_deferred(&self, offset: u16) -> bool {
+        self.deferred
+            .iter()
+            .any(|cell| cell.start == usize::from(offset))
     }
     pub fn validate_write(&self, offset: u16, width: Width) -> Result<(), Fault> {
         self.whole_cells(&self.range(offset, width)?)
@@ -74,6 +91,13 @@ impl Memory {
         let bounds = usize::from(range.start)..usize::from(range.end);
         self.whole_cells(&bounds)?;
         self.remove_cells(bounds.clone());
+        self.deferred.extend(
+            source
+                .deferred
+                .iter()
+                .filter(|cell| cell.start >= bounds.start && cell.end <= bounds.end)
+                .cloned(),
+        );
         self.bytes[bounds].copy_from_slice(bytes);
         self.assets
             .extend(cells.map(|cell| (usize::from(cell.offset), cell.clone())));
