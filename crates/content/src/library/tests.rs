@@ -1157,3 +1157,48 @@ fn runtime_reuse_copies_requested_bytes_without_retaining_a_scene() -> Result<()
     assert_eq!(&*second.read("shared.bin")?, b"shared");
     Ok(())
 }
+
+#[test]
+fn scenario_diffs_compose_on_reentry_and_validate_the_resulting_assets() -> Result<()> {
+    let fixture = Fixture::new();
+    let script = "fields/trail/scenario.sym";
+    let patch = format!("{script}.patch");
+    let source = "script scenario;\nevents { entry entry; }\npub task entry() {\n    native::audio_command(1);\n    end;\n}\n";
+    fixture.write(&format!("base/{script}"), source.as_bytes());
+    for name in ["duel", "remix"] {
+        fixture.publish(
+            "songs",
+            &format!("audio/music/{name}/music.jsonc"),
+            serde_json::json!({"file":format!("audio/music/{name}/music.flac")}),
+        );
+    }
+    let edit = |layer: &str, from: &str, to: &str| {
+        let diff = format!(
+            "--- a/{script}\n+++ b/{script}\n@@ -3,3 +3,3 @@\n pub task entry() {{\n-    native::audio_command({from});\n+    native::audio_command({to});\n     end;\n"
+        );
+        fixture.write(&format!("{layer}/{patch}"), diff.as_bytes());
+    };
+    let duel = r#""audio/music/duel""#;
+    let remix = r#""audio/music/remix""#;
+    edit("songs", "1", duel);
+    edit("override", duel, remix);
+    let library = fixture.open(&["songs", "override"])?;
+    let prepare = || crate::scenario::capture_program(&mut library.snapshot(), script, &|| false);
+    let first = prepare()?;
+    assert_eq!(first.assets()[0].kind, "music");
+    assert_eq!(first.assets()[0].path, "audio/music/remix");
+    assert!(crate::scenario::capture(&mut library.snapshot(), script, &|| false).is_err());
+    edit("override", duel, "2");
+    assert!(prepare()?.assets().is_empty());
+    assert_eq!(first.assets()[0].path, "audio/music/remix");
+    edit("override", duel, r#""fields/trail""#);
+    assert!(format!("{:#}", prepare().err().unwrap()).contains("invalid music asset"));
+    edit("override", "1", remix);
+    assert!(format!("{:#}", prepare().err().unwrap()).contains(&patch));
+    fixture.write(&format!("replacement/{script}"), source.as_bytes());
+    let replaced = fixture.open(&["songs", "override", "replacement"])?;
+    assert_eq!(&*replaced.snapshot().read(script, 4096)?, source.as_bytes());
+    fixture.write(&format!("replacement/{patch}"), b"ambiguous");
+    assert!(fixture.open(&["replacement"]).is_err());
+    Ok(())
+}

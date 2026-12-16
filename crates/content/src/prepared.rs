@@ -15,7 +15,6 @@ pub(crate) struct Captured {
     pub(crate) common: Option<Arc<Bytes>>,
     pub(crate) disk_bytes: u64,
     pub(crate) overrides: Overrides,
-    pub(crate) scenarios: crate::scenario::Cache,
 }
 
 /// A path has one immutable override chain in a namespace. Preserve first-read order
@@ -70,9 +69,12 @@ impl Overrides {
 
 impl Captured {
     pub(crate) fn get(&self, path: &str) -> Option<&Arc<[u8]>> {
-        self.bytes
-            .get(path)
-            .or_else(|| self.common.as_ref()?.get(path))
+        self.bytes.get(path).or_else(|| {
+            self.common
+                .as_ref()
+                .filter(|_| !path.ends_with(".sym"))?
+                .get(path)
+        })
     }
 
     pub(crate) fn record(&mut self, path: &str, bytes: Arc<[u8]>) {
@@ -224,7 +226,6 @@ impl Files {
                 .get(path)
                 .is_none_or(|held| !Arc::ptr_eq(held, bytes))
             {
-                self.captured.scenarios.invalidate(path);
                 self.captured.record(path, bytes.clone());
             }
         }
@@ -278,25 +279,22 @@ impl Files {
         }
     }
     pub fn insert(&mut self, path: String, bytes: Arc<[u8]>) {
-        self.captured.scenarios.invalidate(&path);
         self.edit_metadata(&path, Some(&bytes));
         Arc::make_mut(&mut self.captured.bytes).insert(path, bytes);
     }
     pub fn remove(&mut self, path: &str) {
-        self.captured.scenarios.invalidate(path);
         self.edit_metadata(path, None);
         // Explicit editing APIs materialize the inherited view locally. Runtime
         // preparations keep startup bytes shared and immutable.
         let bytes = Arc::make_mut(&mut self.captured.bytes);
         if let Some(common) = self.captured.common.take() {
-            for (path, value) in common.iter() {
+            for (path, value) in common.iter().filter(|(path, _)| !path.ends_with(".sym")) {
                 bytes.entry(path.clone()).or_insert_with(|| value.clone());
             }
         }
         bytes.remove(path);
     }
     pub fn clear(&mut self) {
-        self.captured.scenarios = Default::default();
         self.library = None;
         self.edited_metadata.clear();
         self.captured.bytes = Default::default();
@@ -309,6 +307,7 @@ impl Files {
             .common
             .iter()
             .flat_map(|bytes| bytes.iter())
+            .filter(|(path, _)| !path.ends_with(".sym"))
             .peekable();
         std::iter::from_fn(move || match (own.peek(), common.peek()) {
             (Some((a, _)), Some((b, _))) if a <= b => {
@@ -329,12 +328,7 @@ impl Files {
         self.iter().count()
     }
     pub fn is_empty(&self) -> bool {
-        self.captured.bytes.is_empty()
-            && self
-                .captured
-                .common
-                .as_ref()
-                .is_none_or(|bytes| bytes.is_empty())
+        self.iter().next().is_none()
     }
     pub fn contains_key(&self, path: &str) -> bool {
         self.captured.get(path).is_some()
