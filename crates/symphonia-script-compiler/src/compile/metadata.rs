@@ -588,48 +588,9 @@ impl Body<'_, '_> {
             if let Some(Ty::Managed(id)) =
                 self.compiler
                     .qualified_type(self.source_module, &candidate, at)?
+                && let Some(ty) = self.metadata_constructor(id, args, at)?
             {
-                match self.compiler.metadata_get(id) {
-                    Shape::Integer { .. }
-                    | Shape::Float(_)
-                    | Shape::Bool
-                    | Shape::String
-                    | Shape::Reference { .. }
-                    | Shape::Json => {
-                        if args.len() != 1 {
-                            return Err(at.error("scalar conversion requires one argument"));
-                        }
-                        self.expr(&args[0], None)?;
-                        self.metadata_emit(M::Check(id), at);
-                        return Ok(Some(Ty::Managed(id)));
-                    }
-                    Shape::Variant { owner, index } => {
-                        let payload = self
-                            .compiler
-                            .metadata_graph()
-                            .variant(owner, index)
-                            .unwrap()
-                            .ty;
-                        match self.compiler.metadata_get(payload) {
-                            Shape::Unit if args.is_empty() => {
-                                self.metadata_literal(serde_json::Value::Null, payload, at)?;
-                            }
-                            Shape::Tuple(fields) if fields.len() == args.len() => {
-                                for (arg, ty) in args.iter().zip(&fields) {
-                                    self.expr(arg, Some(&Ty::Managed(*ty)))?;
-                                }
-                                self.metadata_emit(M::List(array_length(args.len(), at)?), at);
-                            }
-                            _ if args.len() == 1 => {
-                                self.expr(&args[0], Some(&Ty::Managed(payload)))?;
-                            }
-                            _ => return Err(at.error("constructor argument shape differs")),
-                        }
-                        self.metadata_emit(M::Construct(id), at);
-                        return Ok(Some(Ty::Managed(id)));
-                    }
-                    _ => (),
-                }
+                return Ok(Some(ty));
             }
             if candidate == "std::map::new" {
                 if !args.is_empty() {
@@ -644,119 +605,167 @@ impl Body<'_, '_> {
                 self.metadata_literal(serde_json::json!({}), *id, at)?;
                 return Ok(Some(Ty::Managed(*id)));
             }
-            use managed::Builtin::*;
-            let Some(builtin) = managed::Builtin::resolve(&candidate) else {
-                continue;
-            };
-            if args.len() != builtin.arguments() {
-                return Err(at.error("wrong collection argument count"));
+            if let Some(builtin) = managed::Builtin::resolve(&candidate) {
+                return self.metadata_builtin(builtin, args, expected, at).map(Some);
             }
-            let collection_hint = matches!(builtin, Push | Insert | Remove)
-                .then_some(expected)
-                .flatten();
-            let first = self.expr(&args[0], collection_hint)?;
-            let first = Self::metadata_id(&first, at)?;
-            let shape = self.compiler.metadata_get(first);
-            let string = self.compiler.metadata_named("string");
-            let integer = self.compiler.metadata_named("i64");
-            let map = self.compiler.metadata_graph().map_type(first);
-            let element = match &shape {
-                Shape::List { element, .. } => Some(*element),
-                _ => None,
-            };
-            let key = map.map(|(key, _)| key).unwrap_or(
-                if matches!(shape, Shape::Record(_) | Shape::String) {
-                    string
+        }
+        Ok(None)
+    }
+
+    fn metadata_constructor(
+        &mut self,
+        id: TypeId,
+        args: &[Expr],
+        at: &Location,
+    ) -> Result<Option<Ty>, Diagnostic> {
+        match self.compiler.metadata_get(id) {
+            Shape::Integer { .. }
+            | Shape::Float(_)
+            | Shape::Bool
+            | Shape::String
+            | Shape::Reference { .. }
+            | Shape::Json => {
+                if args.len() != 1 {
+                    return Err(at.error("scalar conversion requires one argument"));
+                }
+                self.expr(&args[0], None)?;
+                self.metadata_emit(M::Check(id), at);
+            }
+            Shape::Variant { owner, index } => {
+                let payload = self
+                    .compiler
+                    .metadata_graph()
+                    .variant(owner, index)
+                    .unwrap()
+                    .ty;
+                match self.compiler.metadata_get(payload) {
+                    Shape::Unit if args.is_empty() => {
+                        self.metadata_literal(serde_json::Value::Null, payload, at)?;
+                    }
+                    Shape::Tuple(fields) if fields.len() == args.len() => {
+                        for (arg, ty) in args.iter().zip(&fields) {
+                            self.expr(arg, Some(&Ty::Managed(*ty)))?;
+                        }
+                        self.metadata_emit(M::List(array_length(args.len(), at)?), at);
+                    }
+                    _ if args.len() == 1 => {
+                        self.expr(&args[0], Some(&Ty::Managed(payload)))?;
+                    }
+                    _ => return Err(at.error("constructor argument shape differs")),
+                }
+                self.metadata_emit(M::Construct(id), at);
+            }
+            _ => return Ok(None),
+        }
+        Ok(Some(Ty::Managed(id)))
+    }
+
+    fn metadata_builtin(
+        &mut self,
+        builtin: managed::Builtin,
+        args: &[Expr],
+        expected: Option<&Ty>,
+        at: &Location,
+    ) -> Result<Ty, Diagnostic> {
+        use managed::Builtin::*;
+        if args.len() != builtin.arguments() {
+            return Err(at.error("wrong collection argument count"));
+        }
+        let collection_hint = matches!(builtin, Push | Insert | Remove)
+            .then_some(expected)
+            .flatten();
+        let first = self.expr(&args[0], collection_hint)?;
+        let first = Self::metadata_id(&first, at)?;
+        let shape = self.compiler.metadata_get(first);
+        let string = self.compiler.metadata_named("string");
+        let integer = self.compiler.metadata_named("i64");
+        let map = self.compiler.metadata_graph().map_type(first);
+        let element = match &shape {
+            Shape::List { element, .. } => Some(*element),
+            _ => None,
+        };
+        let key = map.map(|(key, _)| key).unwrap_or(
+            if matches!(shape, Shape::Record(_) | Shape::String) {
+                string
+            } else {
+                integer
+            },
+        );
+        let value = map.map(|(_, value)| value).or(element);
+        let result = match builtin {
+            Len => {
+                if !matches!(
+                    shape,
+                    Shape::List { .. }
+                        | Shape::Tuple(_)
+                        | Shape::Map { .. }
+                        | Shape::Record(_)
+                        | Shape::String
+                ) {
+                    return Err(at.error("len requires a collection or string"));
+                }
+                integer
+            }
+            Keys | Values => {
+                let item = if builtin == Keys {
+                    key
+                } else if let Some(value) = value {
+                    value
                 } else {
-                    integer
-                },
-            );
-            let value = map.map(|(_, value)| value).or(element);
-            let result = match builtin {
-                Len => {
-                    if !matches!(
-                        shape,
-                        Shape::List { .. }
-                            | Shape::Tuple(_)
-                            | Shape::Map { .. }
-                            | Shape::Record(_)
-                            | Shape::String
-                    ) {
-                        return Err(at.error("len requires a collection or string"));
-                    }
-                    integer
-                }
-                Keys | Values => {
-                    let item = if builtin == Keys {
-                        key
-                    } else if let Some(value) = value {
-                        value
-                    } else {
-                        let mut fields = self
-                            .compiler
-                            .metadata_graph()
-                            .fields(first)
-                            .into_iter()
-                            .map(|field| field.ty);
-                        let Some(first) = fields
-                            .next()
-                            .filter(|first| fields.all(|field| field == *first))
-                        else {
-                            return Err(at.error("record values require one field type"));
-                        };
-                        first
+                    let mut fields = self
+                        .compiler
+                        .metadata_graph()
+                        .fields(first)
+                        .into_iter()
+                        .map(|field| field.ty);
+                    let Some(first) = fields
+                        .next()
+                        .filter(|first| fields.all(|field| field == *first))
+                    else {
+                        return Err(at.error("record values require one field type"));
                     };
-                    if map.is_none() && !matches!(shape, Shape::Record(_)) {
-                        return Err(at.error("keys/values require a map or record"));
-                    }
-                    self.compiler.metadata_list(item)
-                }
-                Contains => {
-                    let item = if map.is_some() || matches!(shape, Shape::Record(_) | Shape::String)
-                    {
-                        key
-                    } else {
-                        value.ok_or_else(|| at.error("contains requires a collection or string"))?
-                    };
-                    self.expr(&args[1], Some(&Ty::Managed(item)))?;
-                    self.compiler.metadata_named("bool")
-                }
-                Push => {
-                    if !matches!(shape, Shape::List { len: None, .. }) {
-                        return Err(at.error("push requires a variable list"));
-                    }
-                    self.expr(&args[1], Some(&Ty::Managed(element.unwrap())))?;
                     first
+                };
+                if map.is_none() && !matches!(shape, Shape::Record(_)) {
+                    return Err(at.error("keys/values require a map or record"));
                 }
-                Insert | Remove => {
-                    if matches!(shape, Shape::List { len: Some(_), .. } | Shape::Tuple(_)) {
-                        return Err(at.error("cannot resize fixed arrays or tuples"));
-                    }
-                    let value =
-                        value.ok_or_else(|| at.error("insert/remove requires a map or list"))?;
-                    self.expr(&args[1], Some(&Ty::Managed(key)))?;
-                    if builtin == Insert {
-                        self.expr(&args[2], Some(&Ty::Managed(value)))?;
-                    }
-                    first
+                self.compiler.metadata_list(item)
+            }
+            Contains => {
+                let item = if map.is_some() || matches!(shape, Shape::Record(_) | Shape::String) {
+                    key
+                } else {
+                    value.ok_or_else(|| at.error("contains requires a collection or string"))?
+                };
+                self.expr(&args[1], Some(&Ty::Managed(item)))?;
+                self.compiler.metadata_named("bool")
+            }
+            Push => {
+                if !matches!(shape, Shape::List { len: None, .. }) {
+                    return Err(at.error("push requires a variable list"));
                 }
-                Lowercase | Uppercase => {
-                    self.compiler
-                        .same(&Ty::Managed(string), &Ty::Managed(first), at)?;
-                    string
+                self.expr(&args[1], Some(&Ty::Managed(element.unwrap())))?;
+                first
+            }
+            Insert | Remove => {
+                if matches!(shape, Shape::List { len: Some(_), .. } | Shape::Tuple(_)) {
+                    return Err(at.error("cannot resize fixed arrays or tuples"));
                 }
-                Replace => {
-                    self.compiler
-                        .same(&Ty::Managed(string), &Ty::Managed(first), at)?;
-                    for arg in &args[1..] {
-                        self.expr(arg, Some(&Ty::Managed(string)))?;
-                    }
-                    string
+                let value =
+                    value.ok_or_else(|| at.error("insert/remove requires a map or list"))?;
+                self.expr(&args[1], Some(&Ty::Managed(key)))?;
+                if builtin == Insert {
+                    self.expr(&args[2], Some(&Ty::Managed(value)))?;
                 }
-                Split => {
-                    self.compiler
-                        .same(&Ty::Managed(string), &Ty::Managed(first), at)?;
-                    self.expr(&args[1], Some(&Ty::Managed(string)))?;
+                first
+            }
+            Lowercase | Uppercase | Replace | Split => {
+                self.compiler
+                    .same(&Ty::Managed(string), &Ty::Managed(first), at)?;
+                for arg in &args[1..] {
+                    self.expr(arg, Some(&Ty::Managed(string)))?;
+                }
+                if builtin == Split {
                     self.compiler.metadata_shape(
                         "list:string".into(),
                         Shape::List {
@@ -764,31 +773,32 @@ impl Body<'_, '_> {
                             len: None,
                         },
                     )
-                }
-                Join => {
-                    if element != Some(string) {
-                        return Err(at.error("join requires a list of strings"));
-                    }
-                    self.expr(&args[1], Some(&Ty::Managed(string)))?;
+                } else {
                     string
                 }
-                ToString => {
-                    if !matches!(
-                        shape,
-                        Shape::String | Shape::Bool | Shape::Integer { .. } | Shape::Float(_)
-                    ) {
-                        return Err(at.error("to_string requires a scalar"));
-                    }
-                    string
-                }
-            };
-            if builtin == Keys {
-                self.metadata_emit(M::Keys(key), at);
-            } else {
-                self.metadata_emit(M::Builtin(builtin), at);
             }
-            return Ok(Some(Ty::Managed(result)));
+            Join => {
+                if element != Some(string) {
+                    return Err(at.error("join requires a list of strings"));
+                }
+                self.expr(&args[1], Some(&Ty::Managed(string)))?;
+                string
+            }
+            ToString => {
+                if !matches!(
+                    shape,
+                    Shape::String | Shape::Bool | Shape::Integer { .. } | Shape::Float(_)
+                ) {
+                    return Err(at.error("to_string requires a scalar"));
+                }
+                string
+            }
+        };
+        if builtin == Keys {
+            self.metadata_emit(M::Keys(key), at);
+        } else {
+            self.metadata_emit(M::Builtin(builtin), at);
         }
-        Ok(None)
+        Ok(Ty::Managed(result))
     }
 }
