@@ -2,7 +2,6 @@ use super::*;
 use resonance_game::menu::equipment::{
     Focus, LABELS, Page as EquipmentPage, SLOTS, VISIBLE_EQUIPMENT,
 };
-use symphonia_constants::ItemCategory;
 
 impl Drawing<'_> {
     pub(super) fn equipment(&mut self, menu: &Menu) -> Result<[f32; 2]> {
@@ -231,8 +230,7 @@ impl Drawing<'_> {
                 .items
                 .get(key)
                 .context("equipment drawing item is not prepared")?;
-            if item.category != ItemCategory::Unclassified {
-                let sprite = self.spec.sprite(Sprite::Items, item.category.index() - 1)?;
+            if let Some(sprite) = self.item_sprite(item.category)? {
                 self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1.; 4]);
             }
             self.text_size(&data.item_text(key)?.name, [x + 24., y], [16., 20.], WHITE)?;

@@ -182,29 +182,6 @@ impl Gradient {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum NamedSprite {
-    Rect([u32; 4]),
-    Image {
-        image: String,
-        size: [u32; 2],
-        rect: [u32; 4],
-    },
-}
-impl NamedSprite {
-    pub fn image(&self) -> Option<crate::font::UiTexture> {
-        match self {
-            Self::Rect(_) => None,
-            Self::Image { image, size, .. } => Some(crate::font::UiTexture {
-                path: image.clone(),
-                width: size[0],
-                height: size[1],
-            }),
-        }
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Source {
@@ -219,7 +196,7 @@ struct Source {
 #[serde(untagged)]
 pub enum Rectangles {
     Single([u32; 4]),
-    Named(BTreeMap<String, NamedSprite>),
+    Named(BTreeMap<String, [u32; 4]>),
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
@@ -236,33 +213,8 @@ pub struct SpriteDocument {
 impl SpriteDocument {
     pub(super) fn tolerant(value: Value, diagnostics: &Diagnostics) -> Result<Self> {
         let source: Source = decode_art_group(value, diagnostics, "menu sprite groups")?;
-        let mut rects = BTreeMap::new();
-        for (group, value) in
-            decode_art_rows::<Sprite, Value>(source.rects, diagnostics, "menu sprites")?
-        {
-            let result = if matches!(group, Sprite::ItemImages | Sprite::Recipes) {
-                (|| -> Result<_> {
-                    let rows: BTreeMap<String, Value> = serde_json::from_value(value)?;
-                    let mut named = BTreeMap::new();
-                    for (name, row) in rows {
-                        if let Some(sprite) = diagnostics.attempt(
-                            &format!("menu catalogue sprite {name}"),
-                            serde_json::from_value(row).map_err(Into::into),
-                        )? {
-                            named.insert(name, sprite);
-                        }
-                    }
-                    Ok(Rectangles::Named(named))
-                })()
-            } else {
-                serde_json::from_value(value).map_err(Into::into)
-            };
-            if let Some(group_value) = diagnostics.attempt("menu sprite group", result)? {
-                rects.insert(group, group_value);
-            }
-        }
         Ok(Self {
-            rects,
+            rects: decode_art_rows(source.rects, diagnostics, "menu sprites")?,
             number_colors: decode_art_rows(
                 source.number_colors,
                 diagnostics,
@@ -290,32 +242,10 @@ impl SpriteDocument {
                 let Rectangles::Named(mut rows) = rows else {
                     anyhow::bail!("expected named menu sprite roles");
                 };
-                if matches!(group, Sprite::ItemImages | Sprite::Recipes) {
-                    let mut named = BTreeMap::new();
-                    for (name, sprite) in rows {
-                        if diagnostics
-                            .attempt(
-                                &format!("menu catalogue sprite {name}"),
-                                sprite.image().map_or(Ok(()), |image| image.validate()),
-                            )?
-                            .is_some()
-                        {
-                            named.insert(name, sprite);
-                        }
-                    }
-                    result.named.insert(group, named);
-                    return Ok(Vec::new());
-                }
                 let values = roles(group)
                     .into_iter()
-                    .map(|role| match rows.remove(&role) {
-                        None => Ok([0; 4]),
-                        Some(NamedSprite::Rect(rect)) => Ok(rect),
-                        Some(NamedSprite::Image { .. }) => {
-                            anyhow::bail!("expected menu atlas rectangle")
-                        }
-                    })
-                    .collect::<Result<_>>()?;
+                    .map(|role| rows.remove(&role).unwrap_or_default())
+                    .collect();
                 ensure!(rows.is_empty(), "unknown menu sprite role");
                 Ok(values)
             })();

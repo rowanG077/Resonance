@@ -131,11 +131,8 @@ impl Drawing<'_> {
             if let Some(id) = id {
                 let item = &data.items[id];
                 let item_text = data.item_text(id)?;
-                if known {
-                    self.sprite(
-                        self.spec.sprite(Sprite::Items, item.category.index() - 1)?,
-                        [40., y],
-                    );
+                if known && let Some(sprite) = self.item_sprite(item.category)? {
+                    self.sprite(sprite, [40., y]);
                 }
                 self.text(
                     if known {

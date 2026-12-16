@@ -147,16 +147,18 @@ impl Fixture {
                 .library()
                 .context("menu fixture needs its captured library")?,
             self.session.experience.clone().into(),
-            app.world().resource::<AssetServer>(),
-            &mut materials,
-            (&shared, [self.font.width, self.font.height]),
-            &self.dialogue.cursor,
             &resonance_content::diagnostics::Diagnostics::new(true),
-            crate::input_icons::prepare(
-                &|path| Ok(self.files.read(path)?.to_vec()),
-                app.world().resource::<AssetServer>(),
-            )?,
-            &crate::field_ui::Resident::default(),
+            MenuAssets {
+                server: app.world().resource::<AssetServer>(),
+                materials: &mut materials,
+                font: (&shared, [self.font.width, self.font.height]),
+                cursor: &self.dialogue.cursor,
+                inputs: crate::input_icons::prepare(
+                    &|path| Ok(self.files.read(path)?.to_vec()),
+                    app.world().resource::<AssetServer>(),
+                )?,
+                resident: &crate::field_ui::Resident::default(),
+            },
         )?;
         world.insert_resource(app.world_mut().remove_resource::<Assets<Image>>().unwrap());
         world.insert_resource(materials);
@@ -222,7 +224,7 @@ impl Fixture {
                     allow_incomplete_scripts: false,
                     progress: resonance_events::SavedProgress {
                         script_globals: vec![0; 256],
-                        legacy_assets: Default::default(),
+                        script_assets: Default::default(),
                         script_state: Default::default(),
                         party: self.party.clone(),
                         event_flags: Default::default(),

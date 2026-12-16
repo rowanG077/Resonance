@@ -140,16 +140,6 @@ pub fn ui(
                 .with_context(|| format!("ui/menu.jsonc refers to {}", texture.path)),
         )?;
     }
-    for image in menu
-        .sprites
-        .named
-        .values()
-        .flat_map(|sprites| sprites.values())
-        .filter_map(crate::menu::NamedSprite::image)
-    {
-        ensure!(!cancelled(), "UI preparation cancelled");
-        diagnostics.attempt("menu sprite image", snapshot.read(&image.path, ASSET_LIMIT))?;
-    }
     ensure!(!cancelled(), "UI preparation cancelled");
     Ok(())
 }

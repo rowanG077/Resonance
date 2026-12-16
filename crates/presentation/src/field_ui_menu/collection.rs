@@ -73,11 +73,9 @@ impl Drawing<'_> {
                 .context("collection item is unavailable")?;
             let item = &data.items[key];
             let item_text = data.item_text(key)?;
-            self.sprite_rect(
-                self.spec.sprite(Sprite::Items, item.category.index() - 1)?,
-                [x, y, x + 24., y + 24.],
-                [1.; 4],
-            );
+            if let Some(sprite) = self.item_sprite(item.category)? {
+                self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1.; 4]);
+            }
             self.text(
                 &item_text.name,
                 [x + 24., y],
