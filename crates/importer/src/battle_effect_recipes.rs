@@ -114,7 +114,7 @@ fn uv_animation(rows: &[u8], index: usize) -> Result<UvAnimation> {
         });
     }
     let mut frames = Vec::new();
-    for row in rows.chunks_exact(10) {
+    for row in rows.as_chunks::<10>().0 {
         let value = values(row)?;
         if row[0] == 255 {
             let loop_start = usize::from(row[1]);
@@ -658,11 +658,11 @@ impl<'a> NativeBank<'a> {
         Ok(requested)
     }
 
-    fn scalar_slot<'b>(
-        birth: &'b mut ParticleBirth,
+    fn scalar_slot(
+        birth: &mut ParticleBirth,
         target: u16,
         kind: u8,
-    ) -> Result<&'b mut Option<ValueRange>> {
+    ) -> Result<&mut Option<ValueRange>> {
         if kind == 15 {
             for (vertex, base) in [0xb0, 0xbc, 0xc8].into_iter().enumerate() {
                 if (base..=base + 8).contains(&target) && (target - base).is_multiple_of(4) {
@@ -1027,9 +1027,7 @@ impl<'a> NativeBank<'a> {
                     anyhow::bail!("unsupported effect integer destination {target:#x}")
                 };
                 let initial = slot.unwrap_or_else(|| {
-                    if (8..=14).contains(&target) {
-                        ValueRange::fixed(f32::from(row.short(usize::from(target))))
-                    } else if (0x18..=0x26).contains(&target) {
+                    if matches!(target, 8..=14 | 0x18..=0x26) {
                         ValueRange::fixed(f32::from(row.short(usize::from(target))))
                     } else if opcode == 3 && target == 3 {
                         ValueRange::fixed(f32::from(actor[4]))
@@ -1416,8 +1414,10 @@ impl<'a> NativeBank<'a> {
             .get(start..)
             .context("effect command root exceeds bank")?;
         let mut at = 0;
-        let mut pending: Vec<(u32, Option<(u16, u32)>, u8, u8, u16)> = Vec::new();
-        let mut rows = commands.chunks_exact(6);
+        type PendingCommand = (u32, Option<(u16, u32)>, u8, u8, u16);
+
+        let mut pending: Vec<PendingCommand> = Vec::new();
+        let mut rows = commands.as_chunks::<6>().0.iter();
         while let Some(row) = rows.next() {
             let age = i16::from_be_bytes(row[..2].try_into()?);
             at = at.max(age.max(0) as u32);
@@ -1500,9 +1500,8 @@ impl<'a> NativeBank<'a> {
                         ensure!(actor[0] != 0, "effect spawn refers to an empty actor");
                         let mut birth = if inherited {
                             let mut previous = previous_birth.clone().context("grouped effect has no predecessor")?;
-                            if let Some(lifetime) = &mut previous.lifetime {
-                                if lifetime.min > 0. { lifetime.min -= 1.; lifetime.max -= 1.; }
-                            }
+                            if let Some(lifetime) = &mut previous.lifetime
+                                && lifetime.min > 0. { lifetime.min -= 1.; lifetime.max -= 1.; }
                             previous.random_draws = 0;
                             previous
                         } else {
@@ -1523,9 +1522,8 @@ impl<'a> NativeBank<'a> {
                             }
                             self.scalar_edits(actor, u16::try_from(edits)?, &mut birth, &mut state, inherited)?;
                         }
-                        if let Some(lifetime) = &mut birth.lifetime {
-                            if lifetime.min > 0. { lifetime.min += 1.; lifetime.max += 1.; }
-                        }
+                        if let Some(lifetime) = &mut birth.lifetime
+                            && lifetime.min > 0. { lifetime.min += 1.; lifetime.max += 1.; }
                         if actor[0] == 3 && matches!(blend.unwrap_or(actor[1]), 1 | 2)
                             && let Some(animation) = &mut birth.animation
                         {
@@ -1677,7 +1675,7 @@ fn resident_banks(usual: &[u8]) -> Result<[NativeBank<'_>; 2]> {
 fn resident_bindings(banks: &[NativeBank<'_>; 2]) -> Result<Vec<(u8, u8)>> {
     let mut bindings = Vec::new();
     for source in banks {
-        for (index, actor) in source.actors.chunks_exact(352).enumerate() {
+        for (index, actor) in source.actors.as_chunks::<352>().0.iter().enumerate() {
             if let Ok(Declaration::Particle { visual, .. }) =
                 source.simple_particle(u8::try_from(index)?)
                 && let ParticleTexture::Atlas { slot, .. } = visual.texture
@@ -1692,13 +1690,13 @@ fn resident_bindings(banks: &[NativeBank<'_>; 2]) -> Result<Vec<(u8, u8)>> {
     Ok(bindings)
 }
 
+type TextureSlots = BTreeMap<(u8, u8), u8>;
+type ResidentTextures = BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>;
+
 fn resident_atlas(
     bindings: Vec<(u8, u8)>,
     mut atlas: ResidentAtlas,
-) -> Result<(
-    BTreeMap<u8, Vec<resonance_content::battle_effect::EffectTexture>>,
-    BTreeMap<(u8, u8), u8>,
-)> {
+) -> Result<(ResidentTextures, TextureSlots)> {
     let mut sets = BTreeMap::new();
     for (slot, stride) in bindings {
         if let Some(entries) = atlas.get_mut(&slot) {

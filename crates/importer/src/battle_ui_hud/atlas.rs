@@ -40,8 +40,8 @@ impl Sheet {
             .get(start..start + SIDE * SIDE / 2)
             .context("truncated battle HUD image")?;
         let mut indices = vec![0; SIDE * SIDE];
-        for (tile, block) in blocks.chunks_exact(32).enumerate() {
-            for (row, packed) in block.chunks_exact(4).enumerate() {
+        for (tile, block) in blocks.as_chunks::<32>().0.iter().enumerate() {
+            for (row, packed) in block.as_chunks::<4>().0.iter().enumerate() {
                 let at = (tile / 64 * 8 + row) * SIDE + tile % 64 * 8;
                 for (pair, &byte) in packed.iter().enumerate() {
                     indices[at + pair * 2] = byte >> 4;
@@ -73,7 +73,7 @@ impl Sheet {
             let to = ((y + row) * SIDE + x) * 4;
             for (&index, out) in self.indices[from..from + w]
                 .iter()
-                .zip(pixels[to..to + w * 4].chunks_exact_mut(4))
+                .zip(pixels[to..to + w * 4].as_chunks_mut::<4>().0)
             {
                 out.copy_from_slice(&colors[usize::from(index)]);
             }

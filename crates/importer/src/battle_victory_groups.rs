@@ -111,7 +111,7 @@ pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let positions = |row: usize| -> Result<[[f32; 2]; 4]> {
         let bytes = module.slice(4, 0x2cd4 + row * 48, 48)?;
         let mut positions = [[0.; 2]; 4];
-        for (xyz, position) in bytes.chunks_exact(12).zip(&mut positions) {
+        for (xyz, position) in bytes.as_chunks::<12>().0.iter().zip(&mut positions) {
             let at = |i| -> Result<f32> { Ok(f32::from_bits(dol::u32(xyz, i)?)) };
             let [x, y, z] = [at(0)?, at(4)?, at(8)?];
             ensure!(

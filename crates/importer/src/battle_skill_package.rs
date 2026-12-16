@@ -105,7 +105,9 @@ fn projectiles(package: &[u8], module: &Rel) -> Result<Vec<SceneProjectile>> {
     let reset_scale = f32::from_bits(dol::u32(module.slice(4, 0xce8, 4)?, 0)?);
     ensure!(reset_scale.is_finite(), "invalid projectile reset scale");
     rows[..length]
-        .chunks_exact(400)
+        .as_chunks::<400>()
+        .0
+        .iter()
         .map(|row| -> Result<_> {
             let kind = match row[17] {
                 0 => DamageKind::Slash,
@@ -121,7 +123,9 @@ fn projectiles(package: &[u8], module: &Rel) -> Result<Vec<SceneProjectile>> {
             }
             let mut hit_errors = BTreeMap::new();
             let hits = rules
-                .chunks_exact(28)
+                .as_chunks::<28>()
+                .0
+                .iter()
                 .enumerate()
                 .map(
                     |(index, rule)| match battle_projectiles::scene_hit(rule, row[19]) {

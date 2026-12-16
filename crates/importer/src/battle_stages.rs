@@ -58,7 +58,9 @@ fn native_stage(root: &Path, id: u16) -> Result<Vec<u8>> {
     let start = dol::u32(&table, at)? as usize;
     ensure!(id == 0 || start != 0, "battle stage {id} has no package");
     let end = table[at + 4..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| dol::u32(row, 0))
         .find(|value| !matches!(value, Ok(0)))
         .context("stage directory has no range end")?? as usize;

@@ -125,51 +125,6 @@ fn traits(flags: u32, body: u16) -> ProfileTraits {
     }
 }
 
-#[cfg(test)]
-mod information_tests {
-    use super::*;
-
-    #[test]
-    fn authored_traits_survive_named_profile_round_trip() {
-        let known = traits(0x10024, 0);
-        let value = serde_json::to_value(known).unwrap();
-        assert_eq!(value["initial_weakness_known"], true);
-        assert_eq!(value["initial_resistance_known"], true);
-        let decoded: ProfileTraits = serde_json::from_value(value).unwrap();
-        assert!(decoded.initial_weakness_known && decoded.initial_resistance_known);
-        assert_eq!(decoded.one_damage_per_hit, Some(true));
-        assert_eq!(traits(0, 0).one_damage_per_hit, Some(false));
-        let empty: ProfileTraits = serde_json::from_str("{}").unwrap();
-        assert!(!empty.initial_weakness_known && !empty.initial_resistance_known);
-        assert_eq!(empty.one_damage_per_hit, None);
-    }
-
-    #[test]
-    fn native_profile_rejects_nonfinite_rates_and_casting_frame_overflow() -> Result<()> {
-        let mut source = [0; 496];
-        let nodes = ["root".to_owned()];
-        for rate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            source[0xa0..0xa4].copy_from_slice(&rate.to_bits().to_be_bytes());
-            assert!(profile(&source, &nodes, &[]).is_err());
-        }
-        source[0xa0..0xa4].copy_from_slice(&f32::MAX.to_bits().to_be_bytes());
-        for offset in [0x9d, 0xa4, 0xa8] {
-            source[offset] = 2;
-            assert!(profile(&source, &nodes, &[]).is_err(), "frame {offset:#x}");
-            source[offset] = 0;
-        }
-        source[0xa0..0xa4].copy_from_slice(&(-0.5_f32).to_bits().to_be_bytes());
-        source[0x9d] = 2;
-        source[0xa4] = 4;
-        source[0xa8] = 6;
-        let prepared = profile(&source, &nodes, &[])?;
-        assert_eq!(prepared.casting.chant_loop_start, 1.);
-        assert_eq!(prepared.casting.release_start, -2.);
-        assert_eq!(prepared.casting.release_loop_start, -3.);
-        Ok(())
-    }
-}
-
 fn voices(profile: &[u8], usual: &[u8], party: bool) -> Result<Option<Voices>> {
     use crate::battle_audio::voice as sound;
     let base = word(profile, 0x104)?;
@@ -467,4 +422,49 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
     };
     profile.blinks()?;
     Ok(profile)
+}
+
+#[cfg(test)]
+mod information_tests {
+    use super::*;
+
+    #[test]
+    fn authored_traits_survive_named_profile_round_trip() {
+        let known = traits(0x10024, 0);
+        let value = serde_json::to_value(known).unwrap();
+        assert_eq!(value["initial_weakness_known"], true);
+        assert_eq!(value["initial_resistance_known"], true);
+        let decoded: ProfileTraits = serde_json::from_value(value).unwrap();
+        assert!(decoded.initial_weakness_known && decoded.initial_resistance_known);
+        assert_eq!(decoded.one_damage_per_hit, Some(true));
+        assert_eq!(traits(0, 0).one_damage_per_hit, Some(false));
+        let empty: ProfileTraits = serde_json::from_str("{}").unwrap();
+        assert!(!empty.initial_weakness_known && !empty.initial_resistance_known);
+        assert_eq!(empty.one_damage_per_hit, None);
+    }
+
+    #[test]
+    fn native_profile_rejects_nonfinite_rates_and_casting_frame_overflow() -> Result<()> {
+        let mut source = [0; 496];
+        let nodes = ["root".to_owned()];
+        for rate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            source[0xa0..0xa4].copy_from_slice(&rate.to_bits().to_be_bytes());
+            assert!(profile(&source, &nodes, &[]).is_err());
+        }
+        source[0xa0..0xa4].copy_from_slice(&f32::MAX.to_bits().to_be_bytes());
+        for offset in [0x9d, 0xa4, 0xa8] {
+            source[offset] = 2;
+            assert!(profile(&source, &nodes, &[]).is_err(), "frame {offset:#x}");
+            source[offset] = 0;
+        }
+        source[0xa0..0xa4].copy_from_slice(&(-0.5_f32).to_bits().to_be_bytes());
+        source[0x9d] = 2;
+        source[0xa4] = 4;
+        source[0xa8] = 6;
+        let prepared = profile(&source, &nodes, &[])?;
+        assert_eq!(prepared.casting.chant_loop_start, 1.);
+        assert_eq!(prepared.casting.release_start, -2.);
+        assert_eq!(prepared.casting.release_loop_start, -3.);
+        Ok(())
+    }
 }

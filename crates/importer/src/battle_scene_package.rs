@@ -30,7 +30,7 @@ use std::{
 };
 use symphonia_constants::BattleSequenceId;
 
-pub(crate) fn member<'a>(package: &'a [u8], field: usize) -> Result<Option<&'a [u8]>> {
+pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
     let offsets = (4..0x114)
         .step_by(4)
         .map(|at| dol::u32(package, at).map(|offset| offset as usize))
@@ -107,7 +107,9 @@ fn stationary_projectiles(
         "invalid native projectile reset scale"
     );
     rows[..count * 400]
-        .chunks_exact(400)
+        .as_chunks::<400>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, row)| {
             let kind = match row[17] {
@@ -126,7 +128,9 @@ fn stationary_projectiles(
                     Some("projectile response requires unsupported instance state".into());
             }
             let hits = rules
-                .chunks_exact(28)
+                .as_chunks::<28>()
+                .0
+                .iter()
                 .map(|rule| {
                     let mut hit = battle_projectiles::scene_hit(rule, row[19])
                         .with_context(|| format!("stationary scene hit rule {rule:02x?}"))?;
@@ -224,7 +228,9 @@ fn fixed_camera(
 fn ray_recipe(module: &Rel) -> Result<SpellRecipe> {
     let contacts = module
         .slice(4, 0x7dac, 9 * 12)?
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, row)| {
             let mut offset = [0.; 3];
@@ -279,7 +285,7 @@ fn static_scene_models(
     package: &[u8],
     owner: &str,
     id: BattleSequenceId,
-) -> Result<(BTreeMap<u8, Model>, Vec<(String, Vec<u8>)>)> {
+) -> Result<(BTreeMap<u8, Model>, crate::output::AssetFiles)> {
     if id == BattleSequenceId::Nurse {
         return nurse_models(package, owner);
     }
@@ -294,7 +300,7 @@ fn static_scene_models(
 fn static_models(
     package: &[u8],
     owner: &str,
-) -> Result<(BTreeMap<u8, Model>, Vec<(String, Vec<u8>)>)> {
+) -> Result<(BTreeMap<u8, Model>, crate::output::AssetFiles)> {
     let mut artwork = BTreeMap::new();
     let mut files = Vec::new();
     let mut store = |path: String, media: Vec<u8>| {
@@ -330,7 +336,7 @@ fn summon_models(
     package: &[u8],
     owner: &str,
     id: BattleSequenceId,
-) -> Result<(BTreeMap<u8, Model>, Vec<(String, Vec<u8>)>)> {
+) -> Result<(BTreeMap<u8, Model>, crate::output::AssetFiles)> {
     let (mut artwork, mut files) = static_models(package, owner)?;
     for slot in 0..10_u8 {
         let outline = member(package, 0x34 + usize::from(slot) * 4)?;
@@ -543,7 +549,7 @@ fn summon_models(
 fn nurse_models(
     package: &[u8],
     owner: &str,
-) -> Result<(BTreeMap<u8, Model>, Vec<(String, Vec<u8>)>)> {
+) -> Result<(BTreeMap<u8, Model>, crate::output::AssetFiles)> {
     let body = member(package, 0xc)?.context("Nurse body is absent")?;
     let outline = member(package, 0x34)?.context("Nurse outline is absent")?;
     let motion = member(package, 0x5c)?.context("Nurse motion is absent")?;
@@ -608,7 +614,7 @@ fn nurse_models(
 fn read_simple(
     root: &Path,
     id: BattleSequenceId,
-) -> Result<(Scene, Vec<u8>, Option<(String, Vec<u8>)>)> {
+) -> Result<(Scene, Vec<u8>, Option<crate::output::AssetFile>)> {
     let name = id
         .resource_name()
         .context("stored battle scene has no name")?;
@@ -760,7 +766,9 @@ fn read_simple(
     } {
         module
             .slice(4, offset, count * 12)?
-            .chunks_exact(12)
+            .as_chunks::<12>()
+            .0
+            .iter()
             .map(|row| {
                 let mut point = [0.; 3];
                 for (axis, coordinate) in point.iter_mut().enumerate() {
@@ -832,13 +840,19 @@ pub fn cook_battle_scene_parameters(root: &Path, library: &Path, id: u16) -> Res
     Ok(())
 }
 
+type SceneAtlas = (
+    Vec<EffectTexture>,
+    BTreeMap<u8, u8>,
+    crate::output::AssetFiles,
+);
+
 pub(crate) fn atlas(
     tpl: &[u8],
     owner: &str,
     slot: u8,
     strides: &BTreeSet<u8>,
     requested: &BTreeSet<(u8, u8)>,
-) -> Result<(Vec<EffectTexture>, BTreeMap<u8, u8>, Vec<(String, Vec<u8>)>)> {
+) -> Result<SceneAtlas> {
     ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "scene atlas is not a TPL");
     let count = dol::u32(tpl, 4)? as usize;
     let table = dol::u32(tpl, 8)? as usize;
@@ -898,8 +912,8 @@ pub(crate) fn atlas(
                     if offset + window > colors {
                         break;
                     }
-                    if !offsets.contains_key(&offset) {
-                        offsets.insert(offset, image_at(offset, None, false)?);
+                    if let std::collections::btree_map::Entry::Vacant(e) = offsets.entry(offset) {
+                        e.insert(image_at(offset, None, false)?);
                     }
                 }
             }
@@ -1060,7 +1074,7 @@ pub(crate) fn publish_package(
     root: &Path,
     library: &Path,
     owner: &str,
-    files: Vec<(String, Vec<u8>)>,
+    files: crate::output::AssetFiles,
 ) -> Result<()> {
     let media = ["cutin", "models", "textures", "weapon"].map(|kind| format!("{owner}/{kind}"));
     output::clear_scopes(

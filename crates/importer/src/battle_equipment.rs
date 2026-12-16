@@ -191,7 +191,9 @@ pub(crate) fn native_package(root: &Path, item: u16) -> Result<Vec<u8>> {
     let directory = module.slice(5, 0x6e8, 158 * 4)?;
     let start = dol::u32(directory, slot * 4)? as usize;
     let end = directory[(slot + 1) * 4..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| dol::u32(row, 0))
         .find(|value| !matches!(value, Ok(0)))
         .context("equipment archive has no range end")?? as usize;
@@ -526,7 +528,9 @@ pub(crate) fn source_bindings(
     let module = Rel::read(fs::read(files.join("US_r_Top2Btl.rel"))?)?;
     let directory = module.slice(5, 0x6e8, 158 * 4)?;
     let offsets = directory
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| Ok(dol::u32(row, 0)? as usize))
         .collect::<Result<Vec<_>>>()?;
     let archive_len = usize::try_from(fs::metadata(files.join("BTL/BTLwepon.dat"))?.len())?;
@@ -537,13 +541,13 @@ pub(crate) fn source_bindings(
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let mut entries = BTreeMap::new();
     let mut names = BTreeSet::new();
-    for slot in 0..156_usize {
-        let present = slot == 0 || offsets[slot] != 0;
+    for (slot, &offset) in offsets[..156].iter().enumerate() {
+        let present = slot == 0 || offset != 0;
         if !present {
             continue;
         }
         ensure!(
-            offsets[slot] < archive_len,
+            offset < archive_len,
             "equipment slot {slot} exceeds archive"
         );
         let item = u16::try_from(if slot < 139 {

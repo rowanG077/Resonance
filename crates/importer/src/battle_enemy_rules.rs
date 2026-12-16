@@ -141,7 +141,9 @@ fn artwork(
             .get(start..start + count * 40)
             .context("truncated attached-model table")?;
         let model_scale = float(profile, 0x84)?;
-        rows.chunks_exact(40)
+        rows.as_chunks::<40>()
+            .0
+            .iter()
             .map(|row| {
                 ensure!(
                     matches!(row[3], 0 | 0x10 | 0x70 | 0x80)
@@ -1155,7 +1157,7 @@ fn actions(
     let mut rows = Vec::new();
     let mut weapon_change = [53, 145];
     let mut station_change = 60;
-    for (index, row) in source.chunks_exact(68).enumerate() {
+    for (index, row) in source.as_chunks::<68>().0.iter().enumerate() {
         let flags = word(row, 8)?;
         ensure!(
             matches!(byte(row, 48)?, 0 | 1),
@@ -1878,7 +1880,9 @@ fn publish(
             Policy::SwordDancer | Policy::KratosDuel | Policy::Meredy
         );
     let physical = section(&data, 10)?
-        .chunks_exact(68)
+        .as_chunks::<68>()
+        .0
+        .iter()
         .any(|row| (1..FIRST_SPELL_ACTION).contains(&u16::from_be_bytes([row[64], row[65]])));
     let common = if physical || word(profile_source, 0x104)? != 0 || cinematic {
         crate::native_archive::member(usual, 8, 14)?
@@ -2061,7 +2065,7 @@ fn publish(
                 Ok(key)
             },
             &mut audio,
-            |id| crate::battle_enemy_mappings::source_key(id),
+            crate::battle_enemy_mappings::source_key,
         )?);
     }
     let rules = Rules {

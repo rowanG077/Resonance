@@ -764,7 +764,9 @@ fn hammer(
         _ => unreachable!("hammer action ID"),
     };
     let hits = rules
-        .chunks_exact(28)
+        .as_chunks::<28>()
+        .0
+        .iter()
         .map(|source| {
             const EFFECT_ON_GUARD: u16 = 0x0800;
             let flags = half(source, 0)?;

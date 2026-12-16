@@ -52,7 +52,7 @@ fn preview_behavior(id: MonsterId) -> Result<Option<ModelBehaviorBinding>> {
     Ok(behavior)
 }
 
-pub(crate) fn member<'a>(package: &'a [u8], field: usize) -> Result<Option<&'a [u8]>> {
+pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
     let start = dol::u32(package, field)? as usize;
     if start == 0 {
         return Ok(None);
@@ -399,15 +399,27 @@ fn shared_model_textures(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+struct AttachmentSource<'a> {
+    package: &'a [u8],
+    metadata: &'a [u8],
+    body: &'a [u8],
+    name: &'a str,
+    base: &'a str,
+    bones: &'a [String],
+}
+
 fn carried_attachment(
-    package: &[u8],
-    metadata: &[u8],
-    body: &[u8],
-    name: &str,
-    base: &str,
+    AttachmentSource {
+        package,
+        metadata,
+        body,
+        name,
+        base,
+        bones,
+    }: AttachmentSource<'_>,
     files: &mut BTreeMap<String, Vec<u8>>,
     motions: &mut BTreeMap<Vec<u8>, String>,
-    bones: &[String],
     slot: usize,
     resource: u16,
     additional: bool,
@@ -504,11 +516,9 @@ fn carried_attachment(
     })
 }
 
-fn variant_models(
-    package: &[u8],
-    id: u8,
-    name: &str,
-) -> Result<(BTreeMap<u8, Variant>, BTreeMap<String, Vec<u8>>)> {
+type VariantModels = (BTreeMap<u8, Variant>, BTreeMap<String, Vec<u8>>);
+
+fn variant_models(package: &[u8], id: u8, name: &str) -> Result<VariantModels> {
     let profile = package
         .get(usize::from(dol::u16(package, 4)?)..)
         .context("enemy profile exceeds package")?;
@@ -650,10 +660,10 @@ fn convert(
     let monster = MonsterId::try_from(id)?;
     let name = monster.resource_name().context("enemy has no name")?;
     ensure!(package.starts_with(b"em8\0"), "invalid enemy package");
-    let body = member(&package, 0x18)?.context("enemy body is missing")?;
-    let outline = member(&package, 0x1c)?;
+    let body = member(package, 0x18)?.context("enemy body is missing")?;
+    let outline = member(package, 0x1c)?;
     let metadata = package
-        .get(usize::from(dol::u16(&package, 4)?)..)
+        .get(usize::from(dol::u16(package, 4)?)..)
         .context("enemy metadata exceeds package")?;
     ensure!(metadata.len() >= 0x1e8, "truncated enemy metadata");
     let attachments = usize::from(metadata[0x1e4]);
@@ -713,7 +723,7 @@ fn convert(
         });
     }
     if secondary_flags != 0 {
-        let secondary = member(&package, 0x180)?.context("enemy secondary body is missing")?;
+        let secondary = member(package, 0x180)?.context("enemy secondary body is missing")?;
         let (source, _) = world_gpl::layered_model(body, secondary)?;
         let tpl = world_texture::model_palette(&source)?;
         let mut textures = Vec::new();
@@ -743,7 +753,7 @@ fn convert(
         };
         for (index, model) in [
             (false, Some(source.as_ref())),
-            (true, member(&package, 0x198)?),
+            (true, member(package, 0x198)?),
         ] {
             let Some(model) = model else { continue };
             let model = if index {
@@ -777,17 +787,17 @@ fn convert(
         }
     }
     animate_body(&mut parts, metadata)?;
-    let count = (dol::u32(&package, 0x14)? as usize).max(31);
+    let count = (dol::u32(package, 0x14)? as usize).max(31);
     ensure!(
         count <= (0x160 - 0x20) / 4,
         "enemy motion count exceeds table"
     );
     for slot in 0..count {
         let field = 0x20 + slot * 4;
-        if dol::u32(&package, field)? == 0 {
+        if dol::u32(package, field)? == 0 {
             continue;
         }
-        let motion = member(&package, field)?.context("missing enemy motion")?;
+        let motion = member(package, field)?.context("missing enemy motion")?;
         ensure!(dol::u32(motion, 0)? == 0x007b_7960, "invalid enemy motion");
         for (index, part) in parts.iter_mut().enumerate() {
             if index >= 2 && slot < usize::from(metadata[0xbd]) {
@@ -841,34 +851,36 @@ fn convert(
     }
     if attachments != 0 {
         let bones = parts[0].scene.bone_names.clone();
-        let pose_clips = carried_pose_clips(&package, attachments)?;
+        let pose_clips = carried_pose_clips(package, attachments)?;
+        let source = AttachmentSource {
+            package,
+            metadata,
+            body,
+            name,
+            base: &base,
+            bones: &bones,
+        };
         for slot in 0..attachments {
             let resource = u16::try_from(parts.len())?;
             parts.push(carried_attachment(
-                &package,
-                metadata,
-                body,
-                name,
-                &base,
+                source,
                 &mut files,
                 motions,
-                &bones,
                 slot,
                 resource,
                 false,
                 pose_clips.get(&slot),
             )?);
         }
-        let first = member(&package, 0x160)?.context("first enemy carried model is missing")?;
+        let first = member(package, 0x160)?.context("first enemy carried model is missing")?;
         if dol::u32(first, 0)? == 6 && nested_section(first, 5)?.is_some() {
             let resource = u16::try_from(parts.len())?;
             parts.push(carried_attachment(
-                &package, metadata, body, name, &base, &mut files, motions, &bones, 0, resource,
-                true, None,
+                source, &mut files, motions, 0, resource, true, None,
             )?);
         }
     }
-    let (_, variant_files) = variant_models(&package, id, name)?;
+    let (_, variant_files) = variant_models(package, id, name)?;
     for (path, bytes) in variant_files {
         ensure!(
             files.insert(path, bytes).is_none(),

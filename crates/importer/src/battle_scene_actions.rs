@@ -261,7 +261,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<u8, SceneAction>> {
         .get(offsets[3]..)
         .context("combination commands exceed package")?;
     let mut actions = BTreeMap::new();
-    for (index, row) in section(bytes, 16, offsets[0])?.chunks_exact(28).enumerate() {
+    for (index, row) in section(bytes, 16, offsets[0])?
+        .as_chunks::<28>()
+        .0
+        .iter()
+        .enumerate()
+    {
         if dol::u16(row, 0)? != 0 {
             actions.insert(
                 index.try_into()?,

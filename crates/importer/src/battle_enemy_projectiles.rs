@@ -29,11 +29,10 @@ pub fn inspect_enemy_projectiles(
         .context("enemy has no source name")?;
     let rows = member(data, 0x1c8)?;
     ensure!(rows.len() % 400 == 0, "truncated enemy projectile table");
-    rows.chunks_exact(400)
-        .map(|row| {
-            let row = row.try_into().unwrap();
-            record(row, model_missile(row)?, data, &mut read, name)
-        })
+    rows.as_chunks::<400>()
+        .0
+        .iter()
+        .map(|row| record(row, model_missile(row)?, data, &mut read, name))
         .collect()
 }
 

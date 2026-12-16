@@ -106,7 +106,7 @@ pub fn cook_battle_skill_mappings(root: &Path, library: &Path) -> Result<()> {
     let definitions = dol::slice(&executable, 0x80202f90, 253 * 88)?;
     let mut names = BTreeMap::new();
     let mut used = BTreeSet::new();
-    for (id, row) in definitions.chunks_exact(88).enumerate() {
+    for (id, row) in definitions.as_chunks::<88>().0.iter().enumerate() {
         let slot = dol::u32(row, 0x50)?;
         if slot == 0 {
             continue;

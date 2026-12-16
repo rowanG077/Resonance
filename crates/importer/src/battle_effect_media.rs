@@ -127,7 +127,8 @@ pub(crate) fn palette_strides(usual: &[u8]) -> Result<[usize; 5]> {
         for actor in bytes
             .get(start..end)
             .context("resident effect actors exceed bank")?
-            .chunks_exact(352)
+            .as_chunks::<352>()
+            .0
         {
             let Some(slot) = ATLAS_SLOTS
                 .iter()

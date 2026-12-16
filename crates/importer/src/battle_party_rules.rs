@@ -43,7 +43,7 @@ fn voice_policy(
     let address = (5, 0x59d8 + character.index() * 4);
     if let Some(&(section, offset)) = module.pointers.get(&address) {
         let mut terminated = false;
-        for row in module.tail(section, offset)?.chunks_exact(6) {
+        for row in module.tail(section, offset)?.as_chunks::<6>().0 {
             let technique = half(row, 0)?;
             if technique == 0 {
                 terminated = true;
@@ -99,7 +99,9 @@ fn chant(module: &Rel) -> Result<Vec<(u16, ActionPose)>> {
         "unsupported chant termination"
     );
     rows[..36]
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, row)| {
             let at = u16::try_from(signed(row, 0)?)?
@@ -181,7 +183,7 @@ fn read(
 ) -> Result<profile::Table> {
     let actions = crate::techniques::native_actions(exe)?;
     let bytes = module.slice(5, 0x3d30, 9 * 496)?;
-    for row in bytes.chunks_exact(496) {
+    for row in bytes.as_chunks::<496>().0 {
         ensure!(
             float(row, 0xa0)? > 0. && row[0xa8] == 0,
             "unsupported party casting playback"
@@ -312,7 +314,9 @@ fn read(
             },
             death_voice_pairs: module
                 .slice(4, 0x177c, 28)?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|v| {
                     Ok([
                         crate::characters::source_key(v[0].into())?,
@@ -434,11 +438,11 @@ mod tests {
             &module,
             &usual,
             &mut |sound| {
-                Ok(resonance_content::sound::Key::new(match sound {
+                resonance_content::sound::Key::new(match sound {
                     Sound::Cue(id) => format!("audio/sounds/test/cue-{id}"),
                     Sound::Stream(id) => format!("audio/sounds/test/voice-{id}"),
                     Sound::Named(_) => anyhow::bail!("runtime sound in native test input"),
-                })?)
+                })
             },
             &mut |owner, magic| {
                 Ok(vec![resonance_content::arte::document::Key::new(format!(
