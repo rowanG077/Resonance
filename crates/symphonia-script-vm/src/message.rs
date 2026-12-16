@@ -12,21 +12,6 @@ pub fn evaluate_value(expression: &Expression, memory: &mut Memory) -> Result<Na
         Err(format!("unsupported dialogue call {name}"))
     })
 }
-pub fn evaluate_with_host(
-    expression: &Expression,
-    memory: &mut Memory,
-    call: &mut impl FnMut(&str, &[i32], &mut Memory) -> Result<NativeResult, String>,
-) -> Result<i32, Fault> {
-    evaluate_value_with_host(expression, memory, None, &mut |name, args, memory| {
-        let args = args
-            .iter()
-            .map(NativeValue::as_scalar)
-            .collect::<Result<Vec<_>, _>>()?;
-        call(name, &args, memory)
-    })?
-    .as_scalar()
-    .map_err(Fault::ResourceValue)
-}
 pub fn evaluate_value_with_host(
     expression: &Expression,
     memory: &mut Memory,
