@@ -19,7 +19,7 @@ impl Treasures {
                 !world
                     .party
                     .as_ref()
-                    .is_some_and(|party| party.travel.opened_treasures.contains(&chest.flag))
+                    .is_some_and(|party| chest.flag.is_opened(&party.travel))
             })
             .filter_map(|(index, chest)| {
                 let actor = world.actors.get(&chest.actor)?;
@@ -62,10 +62,8 @@ mod tests {
     use std::sync::Arc;
 
     fn namespace() -> resonance_content::library::Library {
-        static SOURCE: std::sync::OnceLock<(
-            tempfile::TempDir,
-            resonance_content::library::Library,
-        )> = std::sync::OnceLock::new();
+        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
+            std::sync::OnceLock::new();
         SOURCE.get_or_init(|| source::library_with(|root| {
             source::write(root,&source::item(3).entry_path(),&serde_json::json!({
                 "category":"article","characters":"all","stack_limit":20,
@@ -77,7 +75,7 @@ mod tests {
                 }))?;
             }
             Ok(())
-        }).unwrap()).1.clone()
+        }).unwrap().1).clone()
     }
 
     fn prepared_treasures() -> Treasures {
@@ -96,7 +94,6 @@ mod tests {
         }
         let sources = resonance_script_content::modules();
         let event = crate::authored::PreparedEvent::prepare(
-            &mut Default::default(),
             &sources,
             crate::authored::Entry {
                 module: "field::treasure",
@@ -133,7 +130,7 @@ mod tests {
         world.actors.insert(2, chest);
         world.treasures.push(TreasureChest {
             actor: 2,
-            flag: 9,
+            flag: resonance_events::TreasureId::Original(9),
             reward: resonance_events::TreasureReward::Item(source::item(3)),
             kind: resonance_events::TreasureKind::Chest,
         });
@@ -235,8 +232,10 @@ mod tests {
     }
 
     #[test]
-    fn gald_rewards_use_the_same_script_and_persist_after_acknowledgement() {
+    fn named_chest_persists_gald_reward_independently_of_numbered_chests() {
         let mut events = fixture(false);
+        let flag = resonance_events::TreasureId::Named("my-field/gald".into());
+        events.world.treasures[0].flag = flag.clone();
         events.world.treasures[0].reward = resonance_events::TreasureReward::Gald(200);
         events.world.treasures[0].kind = resonance_events::TreasureKind::CustomModel1;
         let service = prepared_treasures();
@@ -248,15 +247,11 @@ mod tests {
         events.world.dialogue[&0].operation.complete(None).unwrap();
         events.step().unwrap();
         assert!(events.player_has_control());
-        assert!(
-            events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .travel
-                .opened_treasures
-                .contains(&9)
-        );
+        let travel = &events.world.party.as_ref().unwrap().travel;
+        let saved = serde_json::to_vec(travel).unwrap();
+        let loaded = serde_json::from_slice(&saved).unwrap();
+        assert!(flag.is_opened(&loaded));
+        assert!(loaded.opened_treasures.is_empty());
+        assert!(Treasures::target(&events.world).is_none());
     }
 }

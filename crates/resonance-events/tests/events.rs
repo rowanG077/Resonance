@@ -6,10 +6,7 @@ use formation::native_formation;
 mod menu_source;
 use resonance_events::*;
 use std::sync::Arc;
-use symphonia_script::{
-    NativeCall as Call, Program, Width,
-    message::{Message, Token},
-};
+use symphonia_script::{NativeCall as Call, Program, Width};
 use symphonia_script_vm::NativeValue;
 
 fn arg(code: &mut Vec<u16>, n: i32) {
@@ -1190,6 +1187,23 @@ fn enemy_pause_property_retains_negative_values_and_counts_down_positive_values(
 }
 
 #[test]
+fn native_item_changes_keep_the_sign_of_large_amounts() {
+    let mut resources = modeled_party_resources();
+    let item = menu_source::item(7);
+    let data = Arc::make_mut(resources.session_data.as_mut().unwrap());
+    data.items.get_mut(&item).unwrap().stack_limit = 255;
+    let mut world = GameWorld::default();
+    world.party = Some(party::Party::new(data, Default::default()).unwrap());
+    let code = script(&[
+        (Call::ChangeItemCount, &[7, 220]),
+        (Call::ChangeItemCount, &[7, -1]),
+        (Call::ChangeItemCount, &[7, -200]),
+    ]);
+    let events = runtime(program(&code, &[0x20ff]), resources, world);
+    assert_eq!(events.world.party.unwrap().items[&item], 19);
+}
+
+#[test]
 fn actor_exists_checks_the_formation_members_live_field_actor() {
     let resources = modeled_party_resources();
     let party =
@@ -1578,27 +1592,64 @@ fn costume_change_selects_a_body_and_survives_save() {
         );
         assert!(events.world.actors[&40].appearance.hidden_nodes.is_empty());
     }
-    let mut spawn = Vec::new();
-    for value in [41, 0, 0, 0, 0] {
-        arg(&mut spawn, value);
-    }
-    spawn.extend([0x1200, 0x100, 0x3000, 0x4000]);
-    arg(&mut spawn, 0);
-    arg(&mut spawn, 0);
-    spawn.extend([0x2000 | Call::SpawnActor as u16, 0x20ff]);
-    let (cameo_world, mut cameo_memory) = saved_world(&events);
-    cameo_memory
-        .write_value(0x100, Width::S32, &ResourceLibrary::asset(&base))
+    let body_arg = [0x1200, 0x100, 0x3000, 0x4000];
+    let spawn = |code: &mut Vec<u16>, id, call: Call, model_arg, count| {
+        arg(code, id);
+        for index in 1..count {
+            if index == model_arg {
+                code.extend(body_arg);
+            } else {
+                arg(code, 0);
+            }
+        }
+        code.push(0x2000 | call as u16);
+    };
+    let change = |mut code: Vec<u16>, body, costume| {
+        code.extend(script(&[(Call::SetCharacterCostume, &[4, costume])]));
+        let (mut world, mut memory) = saved_world(&events);
+        world.controlled_actor = 4;
+        memory.write_value(0x100, Width::S32, &body).unwrap();
+        let mut scene = EventRuntime::with_state(
+            program(&code, &[0x20ff]),
+            Arc::new(events.resources().clone()),
+            world,
+            memory,
+        )
         .unwrap();
-    let mut cameo = EventRuntime::with_state(
-        program(&spawn, &[0x20ff]),
-        Arc::new(events.resources().clone()),
-        cameo_world,
-        cameo_memory,
-    )
-    .unwrap();
-    cameo.step().unwrap();
-    assert_eq!(cameo.world.actors[&41].model_resource(), Some(base_handle));
+        scene.step().unwrap();
+        scene
+    };
+    let mut code = Vec::new();
+    let cameos = [
+        (4, Call::SpawnActor, 5, 8),
+        (41, Call::SpawnActor, 5, 8),
+        (42, Call::CreateSceneActor, 5, 8),
+        (43, Call::SpawnInteractionActor, 5, 8),
+        (44, Call::SpawnEnemyActor, 10, 16),
+        (45, Call::CreateRingStation, 5, 6),
+    ];
+    for (id, call, model_arg, count) in cameos {
+        spawn(&mut code, id, call, model_arg, count);
+    }
+    native(&mut code, Call::SetCharacterCostume, &[4, 0]);
+    let cameo = change(code, ResourceLibrary::asset(&base), 2);
+    assert_eq!(cameo.world.party_actor(&owner).unwrap(), Some(4));
+    for (id, call, _, _) in cameos {
+        let actor = &cameo.world.actors[&id];
+        assert_eq!(actor.model_resource(), Some(base_handle), "{call:?}");
+        assert!(actor.appearance.hidden_nodes.is_empty(), "{call:?}");
+    }
+    let mut member = Vec::new();
+    spawn(&mut member, 4, Call::SpawnActor, 5, 8);
+    let dressed = change(member.clone(), ResourceLibrary::asset(&owner), 0);
+    assert_eq!(dressed.world.actors[&4].model_resource(), Some(base_handle));
+    member.extend(body_arg);
+    member.push(0x2000 | Call::SetPlayerModel as u16);
+    let restored = change(member, ResourceLibrary::asset(&base), 2);
+    assert_eq!(
+        restored.world.actors[&4].model_resource(),
+        Some(variant_handle)
+    );
     let (world, memory) = saved_world(&events);
     let restored = EventRuntime::with_state(
         program(&script(&[(Call::SetCharacterCostume, &[4, -1])]), &[0x20ff]),
@@ -3904,12 +3955,7 @@ fn native_music_requests_decode_before_reaching_the_mixer() {
         .unwrap()
         .native_key::<resonance_content::music::Definition>(10)
         .unwrap();
-    let jingle = resources
-        .library
-        .as_ref()
-        .unwrap()
-        .native_key::<resonance_content::music::Definition>(97)
-        .unwrap();
+    // Both selectors play the same recording, but only 97 is a jingle.
     let code = script(&[
         (Call::AudioCommand, &[10]),
         (Call::AudioCommand, &[-2]),
@@ -3926,7 +3972,7 @@ fn native_music_requests_decode_before_reaching_the_mixer() {
             AudioCommand::Named(NamedAudioCommand::Music { music: selected_jingle, mode: MusicMode::Jingle }),
             AudioCommand::Music(MusicCommand::Resume),
             AudioCommand::Music(MusicCommand::Stop)
-        ] if music == &song && selected_jingle == &jingle
+        ] if music == &song && selected_jingle == &song
     ));
     assert!(MusicCommand::try_from(-4).is_err());
 }
@@ -4142,6 +4188,15 @@ fn program_kind(main: &[u16], child: &[u16], kind: u16) -> Arc<Program> {
     program_record(main, child, kind, 42)
 }
 fn program_record(main: &[u16], child: &[u16], kind: u16, key: u32) -> Arc<Program> {
+    program_with_dialogue(main, child, kind, key, "")
+}
+fn program_with_dialogue(
+    main: &[u16],
+    child: &[u16],
+    kind: u16,
+    key: u32,
+    lines: &str,
+) -> Arc<Program> {
     let mut words = vec![
         10,
         0,
@@ -4156,6 +4211,11 @@ fn program_record(main: &[u16], child: &[u16], kind: u16, key: u32) -> Arc<Progr
     ];
     words.extend(main);
     words.extend(child);
+    if !lines.is_empty() {
+        return Arc::new(resonance_content::test_support::dialogue_program(
+            &words, lines,
+        ));
+    }
     Arc::new(
         Program::decode(
             &words
@@ -4173,9 +4233,9 @@ fn scene_resources() -> ResourceLibrary {
     scene_resources_for([29, 96, 136, 219, 332, 340, 416, 3000])
 }
 fn scene_resources_for(ids: impl IntoIterator<Item = u32>) -> ResourceLibrary {
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, resonance_content::library::Library)> =
+    static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
         std::sync::OnceLock::new();
-    let (_,library)=SOURCE.get_or_init(||menu_source::library_with(|root| {
+    let library=SOURCE.get_or_init(||menu_source::library_with(|root| {
         use menu_source::write;
         use serde_json::json;
         let fields=[29,96,136,219,332,340,416,3000];
@@ -4195,10 +4255,8 @@ fn scene_resources_for(ids: impl IntoIterator<Item = u32>) -> ResourceLibrary {
             write(root,&format!("audio/sounds/scene-{id}/sound.jsonc"),&json!({"kind":"effect","file":format!("audio/sounds/scene-{id}/sound.flac")}))?;
         }
         write(root,"bindings/sounds.jsonc",&[132,154,164,181,236,318,390].into_iter().map(|id|(id.to_string(),format!("audio/sounds/scene-{id}"))).collect::<std::collections::BTreeMap<_,_>>())?;
-        for id in [10,97] {
-            write(root,&format!("audio/music/scene-{id}/music.jsonc"),&json!({"file":format!("audio/music/scene-{id}/music.flac")}))?;
-        }
-        write(root,"bindings/music.jsonc",&[10,97].into_iter().map(|id|(id.to_string(),format!("audio/music/scene-{id}"))).collect::<std::collections::BTreeMap<_,_>>())?;
+        write(root,"audio/music/scene/music.jsonc",&json!({"file":"audio/music/scene/music.flac"}))?;
+        write(root,"bindings/music.jsonc",&json!({"10":"audio/music/scene","97":"audio/music/scene"}))?;
         write(root,"world/models/scene/model.jsonc",&json!({"parts":[{"mesh":"world/models/scene/model.glb"}]}))?;
         write(root,"world/world.jsonc",&json!({
             "script":"world/scenario.sym","movement":"world/movement.jsonc","encounters":"world/encounters.jsonc",
@@ -4209,7 +4267,7 @@ fn scene_resources_for(ids: impl IntoIterator<Item = u32>) -> ResourceLibrary {
             write(root,&format!("world/cinematics/scene-{id}/cinematic.jsonc"),&json!({"world":"sylvarant","camera":"world/cinematics/scene.camera","presentation":{"fade":{"end_rate":1}},"actors":{"1":"world/models/scene"}}))?;
         }
         write(root,"bindings/world-cinematics.jsonc",&json!({"516":"world/cinematics/scene-516","518":"world/cinematics/scene-518"}))
-    }).unwrap());
+    }).unwrap().1);
     ResourceLibrary {
         library: Some(library.clone()),
         fields: library
@@ -4274,10 +4332,9 @@ fn world_with_player(resources: &ResourceLibrary, model: u32, position: [f32; 3]
 
 fn modeled_party_resources() -> ResourceLibrary {
     use resonance_content::{field::document, resources::NativeBindings, session::SessionData};
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, ResourceLibrary)> =
-        std::sync::OnceLock::new();
+    static SOURCE: std::sync::OnceLock<ResourceLibrary> = std::sync::OnceLock::new();
     SOURCE.get_or_init(|| {
-        let (root, library) = menu_source::library_with(|root| {
+        let (_, library) = menu_source::library_with(|root| {
             let mut bindings = std::collections::BTreeMap::new();
             for id in 1..=9 {
                 let character = menu_source::character(id);
@@ -4290,6 +4347,7 @@ fn modeled_party_resources() -> ResourceLibrary {
             }
             menu_source::write(root, "models/field/scene-player/model.jsonc", &serde_json::json!({
                 "parts":[{"mesh":"models/field/scene-player.glb"}]}))?;
+            menu_source::write(root, "characters/guest/character.jsonc", &serde_json::json!({"name":"Guest"}))?;
             bindings.insert("398".into(), "models/field/scene-player".into());
             menu_source::write(root, document::MODELS, &bindings)?;
             // Two explicit script selectors deliberately address one source owner.
@@ -4309,8 +4367,8 @@ fn modeled_party_resources() -> ResourceLibrary {
             (handle,ModelResource { key:Some(key.clone()),character:entry.character.clone(),native_resource:entry.native_resource,
                 ..model([animation::slot::IDLE,36], if entry.character.is_some() {60} else {40}) })
         }).collect();
-        (root, ResourceLibrary {library:Some(library),session_data:Some(data),menu_data:menu,bindings,models,..Default::default()})
-    }).1.clone()
+        ResourceLibrary {library:Some(library),session_data:Some(data),menu_data:menu,bindings,models,..Default::default()}
+    }).clone()
 }
 
 fn model(slots: impl IntoIterator<Item = u16>, duration_ticks: u32) -> ModelResource {
@@ -4466,22 +4524,12 @@ fn sparse_attachments_emit_each_tick_with_affine_parents_fractional_rate_and_pos
                 bone: 0,
                 nodes: vec![
                     affine_node(
-                        [
-                            0.7051388086518144,
-                            0.052718692444898636,
-                            0.052718692444898636,
-                            0.7051388086518144,
-                        ],
-                        [2.079707626949502, 1., 0.9616736381996076],
+                        [0.705_138_8, 0.052_718_69, 0.052_718_69, 0.705_138_8],
+                        [2.079_707_6, 1., 0.961_673_6],
                     )
                     .into(),
                     affine_node(
-                        [
-                            -0.6983879065115112,
-                            -0.11069928653098358,
-                            -0.11069928653098358,
-                            0.6983879065115111,
-                        ],
+                        [-0.698_387_9, -0.110_699_29, -0.110_699_29, 0.698_387_9],
                         [1.; 3],
                     )
                     .into(),
@@ -4582,6 +4630,33 @@ fn sparse_attachments_emit_each_tick_with_affine_parents_fractional_rate_and_pos
     for (actual, expected) in point.into_iter().zip([12.4, 3.1, 6.]) {
         assert!((actual - expected).abs() < 0.001);
     }
+}
+
+#[test]
+fn camera_follows_a_slotless_leader_when_switching_to_a_native_member() {
+    let resources = modeled_party_resources();
+    let guest = resonance_content::characters::Key::new("characters/guest").unwrap();
+    let model = resources.resolve(398, ResourceKind::Model).unwrap();
+    let mut world = world_with_player(&resources, model, [0.; 3]);
+    let mut actor = world.actors.remove(&world.controlled_actor).unwrap();
+    let slot = world.party_actor_slot(&resources, &guest).unwrap();
+    actor.character = Some(guest);
+    world.controlled_actor = slot;
+    world.insert_actor(slot, actor);
+
+    let mut code = Vec::new();
+    native(&mut code, Call::SelectPartyMember, &[-1]);
+    code.extend([0x3000, 0x4000, 0x2000 | Call::SetCameraTargetActor as u16]);
+    code.extend(script(&[
+        (Call::YieldCommand, &[0, 1]),
+        (Call::SelectPartyMember, &[1]),
+    ]));
+    let mut events = runtime(program(&code, &[0x20ff]), resources, world);
+    let target = |e: &EventRuntime| e.world.field_camera.as_ref().unwrap().current().actor;
+    assert_eq!(target(&events), slot);
+    events.step().unwrap();
+    assert_eq!(events.world.controlled_actor, 1);
+    assert_eq!(target(&events), 1);
 }
 
 #[test]
@@ -5708,10 +5783,10 @@ fn dialogue_waits_for_the_speaker_to_turn_and_releases_them_after_dismissal() {
     world.actors.insert(1, lloyd);
     let resources = ResourceLibrary {
         models: [(2, model([12], 20))].into(),
-        messages: vec![Message { tokens: vec![] }],
         ..Default::default()
     };
-    let mut events = runtime(program(&code, &[0x20ff]), resources, world);
+    let program = program_with_dialogue(&code, &[0x20ff], 2, 42, r#"empty = j"\0";"#);
+    let mut events = runtime(program, resources, world);
     assert_eq!(events.world.actors[&2].position, [1., 0., 0.]);
     assert!(events.world.actors[&2].motion.is_none());
     // An already-facing speaker needs no extra update before its window can open.
@@ -6644,18 +6719,14 @@ fn dialogue_completion_resumes_only_its_caller_and_cannot_fire_twice() {
     native(&mut child, Call::YieldCommand, &[0, 1]);
     native(&mut child, Call::ConfigureRendering, &[1, 9]);
     child.push(0x20ff);
-    let resources = ResourceLibrary {
-        messages: vec![
-            Message { tokens: vec![] },
-            Message {
-                tokens: vec![Token::Text {
-                    text: "Wake up!".into(),
-                }],
-            },
-        ],
-        ..Default::default()
-    };
-    let mut events = runtime(program(&main, &child), resources, Default::default());
+    let program = program_with_dialogue(
+        &main,
+        &child,
+        2,
+        42,
+        r#"empty = j"\0"; body = j"Wake up!\0";"#,
+    );
+    let mut events = runtime(program, Default::default(), Default::default());
     let dialogue = events.world.dialogue[&0].operation.clone();
     dialogue.advance(8).unwrap(); // Text is ready; dismissal is still pending.
     steps(&mut events, 10);
@@ -6693,21 +6764,11 @@ fn choices_return_the_selected_line_and_completion_reason_once() {
         code.extend([0x3000, 0x1200, 0x100, 0x1200, 0x20, 0x3010, 0x3000]);
         native(&mut code, Call::ConfigureRendering, &[0, 42]);
         code.push(0x20ff);
-        let resources = ResourceLibrary {
-            messages: vec![
-                Message { tokens: vec![] },
-                Message {
-                    tokens: vec![Token::Text {
-                        text: format!(
-                            "Heading\nDescription{}One\nTwo\nThree",
-                            if page_break { '\u{c}' } else { '\n' }
-                        ),
-                    }],
-                },
-            ],
-            ..Default::default()
-        };
-        let mut events = runtime(program(&code, &[0x20ff]), resources, Default::default());
+        let split = if page_break { r"\f" } else { r"\n" };
+        let lines =
+            format!(r#"empty = j"\0"; choice = j"Heading\nDescription{split}One\nTwo\nThree\0";"#);
+        let program = program_with_dialogue(&code, &[0x20ff], 2, 42, &lines);
+        let mut events = runtime(program, Default::default(), Default::default());
         let lines = events.world.choices[&1].selection.lines().unwrap();
         assert_eq!(
             lines.selected_line,
@@ -6762,11 +6823,8 @@ fn replacing_a_choice_window_invalidates_its_waiting_callback() {
         (Call::YieldCommand, &[0, 1]),
         (Call::ConfigureDialogue, &[1, 0, -2, 7, 0, 0, 0, 0]),
     ]);
-    let resources = ResourceLibrary {
-        messages: vec![Message { tokens: vec![] }],
-        ..Default::default()
-    };
-    let mut events = runtime(program(&main, &child), resources, Default::default());
+    let program = program_with_dialogue(&main, &child, 2, 42, r#"empty = j"\0";"#);
+    let mut events = runtime(program, Default::default(), Default::default());
     let old = events.world.choices[&1].clone();
     events.step().unwrap();
     assert!(
@@ -6902,6 +6960,20 @@ fn changing_fields_moves_globals_but_retires_locals_actors_and_callbacks() {
     for offset in [0x3c, 0x40, 0x3fc, 0x400, 0x800] {
         memory.write(offset, Width::S32, 123).unwrap();
     }
+    let global = resources
+        .namespace()
+        .unwrap()
+        .native_asset("field", 340)
+        .unwrap();
+    let local = symphonia_script::authored::AssetReference {
+        family: "animation".into(),
+        key: "animations/water/ripples".into(),
+    };
+    for (offset, asset) in [(0x3f8, &global), (0x810, &local)] {
+        memory
+            .write_value(offset, Width::S32, &NativeValue::Asset(asset.clone()))
+            .unwrap();
+    }
     let mut world = GameWorld::default();
     world.tick = 47;
     world.random_state = 0x12345678;
@@ -6921,6 +6993,12 @@ fn changing_fields_moves_globals_but_retires_locals_actors_and_callbacks() {
         .unwrap()
         .operation
         .clone();
+    // A skit may use the current scenery's animation. The next field has its own rig.
+    assert_eq!(
+        events.persistent_assets().unwrap(),
+        std::slice::from_ref(&global)
+    );
+    assert_eq!(events.skit_assets().unwrap(), [global, local]);
     let persistent = events.persistent_state().unwrap();
     assert!(callback.is_pending());
     assert_eq!(events.active_instances(), 1);
@@ -7559,16 +7637,14 @@ fn dialogue_names_use_cooked_companion_names_and_saved_renames_but_reject_unknow
     let mut party = party::Party::new(&session, Default::default()).unwrap();
     party.members[0].name = Some("Traveler".into());
     text.characters.remove(&library.native_key(2).unwrap());
-    let name = |id| Message {
-        tokens: vec![Token::Control {
-            opcode: 1,
-            expression: symphonia_script::message::Expression::Constant(i32::from(id)),
-        }],
-    };
+    let lines = r#"
+        leader = message_control(1, 1) + j"\0";
+        companion = message_control(1, 10) + j"\0";
+        unknown = message_control(1, 11) + j"\0";
+        missing = message_control(1, 2) + j"\0";"#;
     let resources = Arc::new(ResourceLibrary {
         library: Some(library),
         text: Arc::new(text),
-        messages: vec![name(1), name(10), name(11), name(2)],
         ..Default::default()
     });
     let run = |body| {
@@ -7576,7 +7652,7 @@ fn dialogue_names_use_cooked_companion_names_and_saved_renames_but_reject_unknow
         world.party = Some(party.clone());
         let code = script(&[(Call::ConfigureDialogue, &[0, 64, -1, 1, 0, 0, 0, body])]);
         EventRuntime::with_state(
-            program(&code, &[0x20ff]),
+            program_with_dialogue(&code, &[0x20ff], 2, 42, lines),
             resources.clone(),
             world,
             Default::default(),
@@ -8358,19 +8434,14 @@ fn cancelling_an_interaction_task_cancels_its_legacy_dialogue_and_callback() {
         (Call::YieldCommand, &[2, 0]),
         (Call::SetEventBit, &[99]),
     ]);
-    let resources = ResourceLibrary {
-        messages: vec![
-            Message { tokens: vec![] },
-            Message {
-                tokens: vec![Token::Text {
-                    text: "The seal opens.".into(),
-                }],
-            },
-        ],
-        ..Default::default()
-    };
-    let world = controlled_world();
-    let mut events = runtime(program_record(&[0x20ff], &child, 0, 102), resources, world);
+    let program = program_with_dialogue(
+        &[0x20ff],
+        &child,
+        0,
+        102,
+        r#"empty = j"\0"; body = j"The seal opens.\0";"#,
+    );
+    let mut events = runtime(program, Default::default(), controlled_world());
     events.world.insert_actor(102, Actor::new(1, [0.; 3]));
     let actor = events.world.authored_actor(102).unwrap();
     let handle = events

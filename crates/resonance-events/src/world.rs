@@ -76,12 +76,26 @@ pub(crate) struct FieldModelSample {
 pub struct FieldModelStart {
     pub instance: u64,
     model_resource: Option<u32>,
-    pub resource: Option<u32>,
     pub tick: u32,
     pub effect_tick: u32,
     pub animation: Option<Animation>,
     pub scenery_animations: Vec<Animation>,
     pub wings: Option<crate::Wings>,
+}
+
+/// Retain the selector type when a script chooses a model before spawning it.
+#[derive(Clone, Copy)]
+pub(crate) struct ActorModel {
+    pub resource: u32,
+    pub explicit: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CostumeOverride {
+    /// SetPlayerModel yields to the next explicit party or wardrobe change.
+    Temporary,
+    /// A field model supplied at creation is independent of the wardrobe.
+    Explicit,
 }
 
 #[derive(Debug, Clone)]
@@ -98,8 +112,7 @@ pub struct Actor {
     pub resource: Option<u32>,
     pub character: Option<resonance_content::characters::Key>,
     pub party_member: bool,
-    /// Native SetPlayerModel temporarily owns the body until explicit party/outfit restoration.
-    pub costume_override: bool,
+    pub(crate) costume_override: Option<CostumeOverride>,
     pub native_resource: Option<u32>,
     pub position: [f32; 3],
     pub(crate) sampled_field_model: Option<FieldModelSample>,
@@ -217,7 +230,7 @@ pub struct Enemy {
     pub sight_distance: f32,
     /// Result of the field's most recent native sight query (property 49).
     pub alerted: bool,
-    pub event_parameters: [i16; 2],
+    pub event_parameters: [symphonia_script_vm::NativeValue; 2],
     /// Ring/script stun timer (property 54); negatives pause indefinitely.
     pub pause_ticks: i16,
     pub pause_outside_view: bool,
@@ -548,7 +561,7 @@ impl Actor {
             resource,
             character: None,
             party_member: false,
-            costume_override: false,
+            costume_override: None,
             native_resource: None,
             position,
             sampled_field_model: None,
@@ -1017,7 +1030,7 @@ pub struct GameWorld {
     pub triggers: Vec<Trigger>,
     pub save_points: Vec<SavePoint>,
     pub treasures: Vec<TreasureChest>,
-    pub treasure_models: [Option<u32>; 2],
+    pub(crate) treasure_models: [Option<ActorModel>; 2],
     /// Search distance for automatic scenery-door interactions; absent uses 250.
     pub door_interaction_radius: Option<f32>,
     /// Explicit scenery door for scripted exits, independent of proximity.
@@ -1133,7 +1146,7 @@ impl GameWorld {
         Ok(first)
     }
     pub fn party_actor_slot(
-        &mut self,
+        &self,
         resources: &crate::ResourceLibrary,
         owner: &resonance_content::characters::Key,
     ) -> Result<i32, String> {
@@ -1152,12 +1165,9 @@ impl GameWorld {
             }
             return Ok(slot);
         }
-        loop {
-            let id = self.allocate_effect()?;
-            if !self.actors.contains_key(&id) {
-                return Ok(id);
-            }
-        }
+        // Keep event actor IDs positive and representable in an i16. Allocate
+        // from the top down, clear of native party slots and field selectors.
+        self.free_actor_key((1..=i32::from(i16::MAX)).rev())
     }
 }
 
@@ -1510,9 +1520,40 @@ pub enum TriggerShape {
     Quad([[f32; 3]; 4]),
 }
 #[derive(Debug, Clone)]
+pub enum TreasureId {
+    Original(u16),
+    Named(String),
+}
+
+impl TreasureId {
+    pub(crate) fn from_argument(value: &symphonia_script_vm::NativeValue) -> Result<Self, String> {
+        use symphonia_script_vm::NativeValue;
+        match value {
+            NativeValue::Scalar(id) if (0..1024).contains(id) => Ok(Self::Original(*id as u16)),
+            NativeValue::Asset(flag) => Ok(Self::Named(flag.key.clone())),
+            _ => Err("invalid treasure flag".into()),
+        }
+    }
+
+    pub fn is_opened(&self, travel: &crate::party::Travel) -> bool {
+        match self {
+            Self::Original(id) => travel.opened_treasures.contains(id),
+            Self::Named(key) => travel.named_flags.contains(key),
+        }
+    }
+
+    pub(crate) fn open(self, travel: &mut crate::party::Travel) {
+        match self {
+            Self::Original(id) => travel.opened_treasures.insert(id),
+            Self::Named(key) => travel.named_flags.insert(key),
+        };
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct TreasureChest {
     pub actor: i32,
-    pub flag: u16,
+    pub flag: TreasureId,
     pub reward: TreasureReward,
     pub kind: TreasureKind,
 }
@@ -1553,7 +1594,12 @@ impl GameWorld {
     pub(crate) fn unaddressable_actor_key(&self) -> Result<i32, String> {
         // Field services reserve the preceding 2048 negative IDs. Duplicates
         // keep separate render/animation instances without replacing the first.
-        (i32::MIN + 2048..i32::MIN + 6144)
+        self.free_actor_key(i32::MIN + 2048..)
+    }
+
+    fn free_actor_key(&self, slots: impl Iterator<Item = i32>) -> Result<i32, String> {
+        slots
+            .take(4096)
             .find(|id| !self.actors.contains_key(id))
             .ok_or_else(|| "scene actor instance limit exceeded".into())
     }
@@ -1652,7 +1698,6 @@ impl GameWorld {
                     FieldModelStart {
                         instance: actor.instance,
                         model_resource: actor.model_resource(),
-                        resource: actor.resource,
                         tick: self.tick,
                         effect_tick: self.effect_tick,
                         animation: actor.field_model_animation().cloned(),

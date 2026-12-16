@@ -33,6 +33,7 @@ pub struct ResourceLibrary {
     pub rising_light_destination: Option<[f32; 3]>,
     pub memory_circle_text: MemoryCircleText,
     pub station_script: Option<std::sync::Arc<symphonia_script::Program>>,
+    pub landmark_modules: BTreeMap<String, std::sync::Arc<symphonia_script::Program>>,
     pub blink: Option<resonance_content::effect::BlinkCycle>,
     pub menu_data: Option<std::sync::Arc<resonance_content::menu_data::MenuData>>,
     pub skits: Option<std::sync::Arc<resonance_content::skit::SkitCatalog>>,
@@ -40,7 +41,6 @@ pub struct ResourceLibrary {
     pub models: BTreeMap<u32, ModelResource>,
     pub animations: BTreeMap<u32, BTreeMap<u16, AnimationClip>>,
     pub particles: BTreeMap<i32, ParticleKind>,
-    pub messages: Vec<symphonia_script::message::Message>,
     pub actor_names: BTreeMap<i32, String>,
     pub text: std::sync::Arc<resonance_content::session::GameText>,
     pub movies: BTreeSet<resonance_content::movie::Key>,
@@ -127,10 +127,9 @@ impl ResourceLibrary {
             .session_data
             .as_ref()
             .and_then(|data| data.namespace.as_ref())
+            && !library.same_namespace(namespace)
         {
-            if !library.same_namespace(namespace) {
-                return Err("scene and party use different resource namespaces".into());
-            }
+            return Err("scene and party use different resource namespaces".into());
         }
         Ok(library)
     }
@@ -172,10 +171,10 @@ impl ResourceLibrary {
             .character_bindings::<titles::Entry>("bindings/titles.jsonc", &owner)?
             .and_then(|bindings| bindings.find(u32::from(number & 255)))
             .cloned();
-        if let Some(key) = &key {
-            if self.entry(key)?.character != owner {
-                return Err("native title binding belongs to another character".into());
-            }
+        if let Some(key) = &key
+            && self.entry(key)?.character != owner
+        {
+            return Err("native title binding belongs to another character".into());
         }
         Ok(key)
     }
@@ -261,9 +260,9 @@ impl ResourceLibrary {
         &self,
         costume: &costumes::Key,
     ) -> Result<resonance_content::field::document::ModelKey, String> {
-        self.entry(costume)?
-            .field
-            .clone()
+        costume
+            .field_model(self.namespace()?)
+            .map_err(|error| error.to_string())?
             .ok_or_else(|| "costume has no declared field model".into())
     }
     pub fn costume_model(&self, costume: &costumes::Key) -> Result<u32, String> {
@@ -402,6 +401,22 @@ impl ResourceLibrary {
         }
     }
 
+    pub fn clip_duration(
+        &self,
+        actor: &crate::Actor,
+        resource: u32,
+        source: crate::animation::AnimationSource,
+        slot: u16,
+    ) -> Option<u32> {
+        if source == crate::animation::AnimationSource::Resource
+            && let Some(model) = self.actor_model(actor)
+            && let Some(&duration) = model.bank_durations.get(&(resource, slot))
+        {
+            return Some(duration);
+        }
+        Some(self.clips(resource, source)?.get(&slot)?.duration_ticks)
+    }
+
     pub fn attachment_point(
         &self,
         actor: &crate::Actor,
@@ -447,13 +462,10 @@ impl ResourceLibrary {
                 .attachment_animation_pose(actor, animation)
                 .context("node animation pose missing")?;
             if let Some(track) = pose.motion.tracks.iter().find(|track| track.bone == bone) {
-                let clip = self
-                    .animation(animation)
-                    .context("node animation missing")?;
                 let elapsed = animation.sample(
                     tick,
                     model.attachment_pose_delay,
-                    clip.duration_ticks as f32,
+                    animation.duration_ticks as f32,
                 );
                 position = track.sample(pose.frame(elapsed), bind)?.translation;
                 break;
@@ -510,16 +522,13 @@ impl ResourceLibrary {
             .iter()
             .chain(actor.scenery_animations.values())
             .map(|animation| {
-                let clip = self
-                    .animation(animation)
-                    .context("attachment clip is missing")?;
                 let pose = self
                     .attachment_animation_pose(actor, animation)
                     .context("attachment pose is not prepared")?;
                 let elapsed = animation.sample(
                     tick,
                     model.attachment_pose_delay,
-                    clip.duration_ticks as f32,
+                    animation.duration_ticks as f32,
                 );
                 Ok((pose.motion.as_ref(), pose.frame(elapsed)))
             })
@@ -572,6 +581,8 @@ pub struct ModelResource {
     pub names: Vec<String>,
     pub hidden_nodes: BTreeSet<u16>,
     pub clips: BTreeMap<u16, AnimationClip>,
+    /// Only external bank slots whose duration differs from the shared clip.
+    pub bank_durations: BTreeMap<(u32, u16), u32>,
     /// Pose bindings belong to the receiving skeleton, including external motion banks.
     pub attachments: ModelAttachments,
 }

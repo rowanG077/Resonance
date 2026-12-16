@@ -106,14 +106,8 @@ pub(super) const fn register(
             None,
             false,
             |h, a, _| {
-                let flag = chest(h, a[0])?.flag;
-                h.world
-                    .party
-                    .as_mut()
-                    .ok_or("party is missing")?
-                    .travel
-                    .opened_treasures
-                    .insert(flag);
+                let flag = chest(h, a[0])?.flag.clone();
+                flag.open(&mut h.world.party.as_mut().ok_or("party is missing")?.travel);
                 Ok(NativeResult::Continue(None))
             },
         )
@@ -179,16 +173,13 @@ pub(super) const fn register(
                     .session_data
                     .as_ref()
                     .ok_or("item definitions missing")?;
-                let count = i8::try_from(a[1].as_scalar()?).map_err(|_| "invalid item count")?;
-                if count < 0 {
-                    return Err("negative item reward".into());
-                }
+                let count = u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid item count")?;
                 let received = h
                     .world
                     .party
                     .as_mut()
                     .ok_or("party is missing")?
-                    .change_item(data, &id, count)?;
+                    .change_item(data, &id, i32::from(count))?;
                 Ok(NativeResult::Continue(Some(i32::from(received))))
             },
         )

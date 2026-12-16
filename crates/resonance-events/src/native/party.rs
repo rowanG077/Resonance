@@ -314,7 +314,9 @@ impl NativeHost<'_> {
                         actor.party_member && actor.character.as_ref() == Some(&owner)
                     });
                     let model = if visible_owner || resources.dynamic_resources {
-                        let model = resources.entry(&selected)?.field.clone();
+                        let model = selected
+                            .field_model(resources.namespace()?)
+                            .map_err(|error| error.to_string())?;
                         require(
                             model.is_some() || !visible_owner,
                             "selected costume has no declared field model",
@@ -521,12 +523,11 @@ impl NativeHost<'_> {
                 value = Some(i32::from(party.items.get(&key).copied().unwrap_or(0)));
             }
             NativeCall::IsTreasureOpened | NativeCall::MarkTreasureOpened => {
-                let flag = u16::try_from(scalar(0)?).map_err(|_| "invalid treasure flag")?;
-                require(flag < 1024, "invalid treasure flag")?;
+                let flag = crate::TreasureId::from_argument(&a[0])?;
                 if op == NativeCall::IsTreasureOpened {
-                    value = Some(i32::from(party.travel.opened_treasures.contains(&flag)));
+                    value = Some(i32::from(flag.is_opened(&party.travel)));
                 } else {
-                    party.travel.opened_treasures.insert(flag);
+                    flag.open(&mut party.travel);
                 }
             }
             NativeCall::GetItemStackLimit => {
@@ -534,11 +535,7 @@ impl NativeHost<'_> {
             }
             NativeCall::ChangeItemCount => {
                 let key = resources.item(&a[0])?;
-                value = Some(i32::from(party.change_item(
-                    data,
-                    &key,
-                    scalar(1)? as i8,
-                )?));
+                value = Some(i32::from(party.change_item(data, &key, scalar(1)?)?));
             }
             NativeCall::GetEquippedItem => {
                 let slot = usize::try_from(scalar(1)?).map_err(|_| "invalid equipment slot")?;
@@ -553,11 +550,11 @@ impl NativeHost<'_> {
             NativeCall::EquipItem => {
                 let index = member()?;
                 let item = resources.item(&a[1])?;
-                party.equip_from_script(data, index, &item)?;
+                party.equip(data, index, &item)?;
             }
             NativeCall::UnequipItem => {
                 let index = member()?;
-                party.unequip_from_script(
+                party.unequip(
                     data,
                     index,
                     usize::try_from(scalar(1)?).map_err(|_| "invalid equipment slot")?,

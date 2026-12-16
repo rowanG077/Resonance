@@ -8,22 +8,25 @@ use symphonia_script_vm::NativeBindings;
 macro_rules! bindings {
     (@returns ()) => { false };
     (@returns i32) => { true };
-    // A value handler owns its per-argument type checks. Scalar handlers accept a full
-    // character key at the listed actor positions. A controlled operand also accepts
-    // the native controlled-actor alias outside portrait dispatch.
     (@handler $call:ident, $handler:ident [values]) => {
         |host, args, memory| host.$handler($call, args, memory)
     };
     (@handler $call:ident, $handler:ident [with $mode:path]) => {
         |host, args, memory| host.invoke_scalar_values(
-            $call, args, memory, |host, _, values, _| host.$handler($mode, values), &[], None,
+            $call, args, memory, |host, _, values, _, _| host.$handler($mode, values), None,
         )
     };
-    (@handler $call:ident, $handler:ident [controlled $index:literal]) => {
-        |host, args, memory| host.invoke_scalar_values($call, args, memory, Self::$handler, &[$index], Some($index))
+    (@handler $call:ident, stage []) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, |h,c,a,m,_| h.stage(c,a,m), None)
     };
-    (@handler $call:ident, $handler:ident [$($index:literal),*]) => {
-        |host, args, memory| host.invoke_scalar_values($call, args, memory, Self::$handler, &[$($index),*], None)
+    (@handler $call:ident, skit []) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, |h,c,a,m,_| h.skit(c,a,m), None)
+    };
+    (@handler $call:ident, $handler:ident [controlled $index:literal]) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, Self::$handler, Some($index))
+    };
+    (@handler $call:ident, $handler:ident []) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, Self::$handler, None)
     };
     ($($call:ident($arguments:literal) -> $returns:tt = $handler:ident $([$($operand:tt)*])?;)*) => {
         NativeBindings::<Self>::new()$(.register_values(
@@ -39,19 +42,19 @@ impl NativeHost<'_> {
         StageOpcode206(7) -> i32 = stage;
         CloseDialogue(1) -> () = dispatch;
         GetDialogueStatus(1) -> i32 = dispatch;
-        ConfigureDialogue(8) -> () = dispatch [3];
+        ConfigureDialogue(8) -> () = dispatch;
         SetDialogueSlotFlag(3) -> () = dispatch;
         CreateSavePoint(4) -> () = field;
         CreateSealedSavePoint(4) -> () = field;
-        CreateRingStation(6) -> () = field [0];
+        CreateRingStation(6) -> () = field;
         CreateTreasureChest(7) -> () = field;
         SetTreasureModel(2) -> () = field;
         SpawnActor(8) -> () = spawn_actor [values];
-        SpawnEnemyActor(16) -> () = field [0];
-        CreateEnemySource(21) -> () = field [0,1];
+        SpawnEnemyActor(16) -> () = field;
+        CreateEnemySource(21) -> () = field;
         SpawnCollisionActor(8) -> () = spawn_actor [values];
         SpawnSceneryActor(8) -> () = spawn_actor [values];
-        DespawnActor(1) -> () = field [0];
+        DespawnActor(1) -> () = field;
         DespawnActorAfterMovement(1) -> () = dispatch [controlled 0];
         SetActorHeading(2) -> () = field [controlled 0];
         GetActorHeading(1) -> i32 = actor_query [values];
@@ -59,10 +62,10 @@ impl NativeHost<'_> {
         SetSceneryAnimationRate(3) -> () = field;
         FaceActorAfterMovement(2) -> () = dispatch [controlled 0];
         TransformActorNode(6) -> () = dispatch [controlled 1];
-        ConfigureActorBoneRotation(6) -> () = field [0];
+        ConfigureActorBoneRotation(6) -> () = field;
         MoveActorRelative(5) -> () = field [controlled 0];
         MoveActor(5) -> () = field [controlled 0];
-        SetActorPathPoint(6) -> () = field [0];
+        SetActorPathPoint(6) -> () = field;
         SetActorPosition(4) -> () = dispatch [controlled 0];
         GetActorProperty(2) -> i32 = actor_property_values [values];
         SetActorProperty(3) -> i32 = actor_property_values [values];
@@ -110,14 +113,14 @@ impl NativeHost<'_> {
         CreateConfirmedAreaTrigger(17) -> () = create_trigger [with TriggerKind::Confirmed];
         SetTriggerMetadata(4) -> () = field;
         SetTouchTriggerMetadata(4) -> () = field;
-        PlayWorldCinematic(6) -> () = field;
+        PlayWorldCinematic(6) -> () = field_values [values];
         ChangeField(5) -> () = field_values [values];
         ConfigureRendering(2) -> () = dispatch;
         ConfigureScreenCopy(2) -> i32 = dispatch;
         PreloadField(1) -> () = field_values [values];
         PreloadVoiceBank(2) -> () = field;
         SetSoundReverb(1) -> () = field;
-        CreateOverlay(13) -> () = dispatch [0];
+        CreateOverlay(13) -> () = dispatch;
         SetEffectSetting(5) -> () = dispatch;
         AudioCommand(1) -> () = media [values];
         SetAudioFade(3) -> () = media [values];
@@ -208,15 +211,15 @@ impl NativeHost<'_> {
         PlayCameraTrack(3) -> () = dispatch;
         MapCameraTrackPosition(8) -> () = dispatch;
         ConfigureCameraTrack(2) -> i32 = dispatch;
-        MeasureActorGeometry(3) -> i32 = field [1,2];
-        WaitActorAnimationFrame(2) -> () = dispatch [0];
+        MeasureActorGeometry(3) -> i32 = field;
+        WaitActorAnimationFrame(2) -> () = dispatch;
         IsActorAnimationFinished(1) -> i32 = actor_query [values];
         SetActorFace(2) -> () = field [controlled 0];
         SetActorMouth(2) -> () = field [controlled 0];
-        FindActorBodyPart(2) -> i32 = field [0];
+        FindActorBodyPart(2) -> i32 = field;
         AttachActorToMember(3) -> () = attach_actor_to_member [values];
-        CreateSceneActor(8) -> () = dispatch [0];
-        SpawnInteractionActor(8) -> () = dispatch [0];
+        CreateSceneActor(8) -> () = dispatch;
+        SpawnInteractionActor(8) -> () = dispatch;
         FindActorNode(2) -> i32 = dispatch [controlled 0];
         ReadResultRegister(1) -> i32 = dispatch;
         ReadActorLocalOffset(9) -> () = dispatch [controlled 1];
@@ -237,7 +240,7 @@ impl NativeHost<'_> {
         CreateParticle(13) -> i32 = dispatch;
         SetEffectProperty(3) -> i32 = dispatch;
         CreateEffectObject(14) -> i32 = field;
-        CreateEffectEmitter(18) -> () = field [0];
+        CreateEffectEmitter(18) -> () = field;
         CreateModelParticle(11) -> i32 = field;
         SetModelParticleProperty(3) -> i32 = field;
         CameraPathCommand(6) -> () = field;
