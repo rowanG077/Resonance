@@ -42,7 +42,6 @@ fn main() -> anyhow::Result<()> {
             Ok(Setup {
                 encounter: Encounter::Formation(library.native_key(formation)?),
                 arena: library.native_key(u32::from(arena))?,
-                native_arena: Some(arena),
                 defeat: DefeatPolicy::ResumeEvent,
                 music: None,
                 route: [0; 5],

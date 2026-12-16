@@ -49,7 +49,6 @@ pub enum Encounter {
 pub struct Setup {
     pub encounter: Encounter,
     pub arena: resonance_content::battle_stage::document::Key,
-    pub native_arena: Option<u16>,
     pub defeat: DefeatPolicy,
     /// An explicit music selection; None uses the current world's battle theme.
     pub music: Option<resonance_content::music::Key>,
@@ -194,7 +193,9 @@ impl crate::GameWorld {
                     && actor.enemy.as_ref().is_some_and(|enemy| {
                         enemy.event == event
                             && enemy.pause_ticks == 0
-                            && Some(enemy.event_parameters[1] as u16) == setup.native_arena
+                            && resources.key_if_bound::<resonance_content::battle_stage::document::Definition>(
+                                &enemy.event_parameters[1]
+                            ).is_ok_and(|arena| arena.as_ref() == Some(&setup.arena))
                     })
                     && (actor.position[2] - position[2]).abs() <= ACTOR_CONTACT_HEIGHT
                     && actor
@@ -225,9 +226,7 @@ impl crate::GameWorld {
             let actor = &self.actors[&id];
             request.additional_encounters.push(Encounter::Pool(
                 resources.key::<resonance_content::battle_rules::FormationPool>(
-                    &symphonia_script_vm::NativeValue::Scalar(i32::from(
-                        actor.enemy.as_ref().unwrap().event_parameters[0],
-                    )),
+                    &actor.enemy.as_ref().unwrap().event_parameters[0],
                 )?,
             ));
             request.joined_symbols.push((id, actor.instance));
@@ -316,8 +315,7 @@ impl crate::EventRuntime {
 }
 
 #[cfg(test)]
-#[path = "../../game/tests/common/menu_fixture.rs"]
-mod battle_source;
+use crate::menu_fixture as battle_source;
 
 #[cfg(test)]
 mod tests {
@@ -325,54 +323,48 @@ mod tests {
     use crate::{Actor, Enemy, GameWorld, party::Party};
 
     fn resources() -> &'static crate::ResourceLibrary {
-        static SOURCE: std::sync::OnceLock<(tempfile::TempDir, crate::ResourceLibrary)> =
-            std::sync::OnceLock::new();
-        &SOURCE
-            .get_or_init(|| {
-                let (root, library) = battle_source::library_with(|root| {
-                    use battle_source::write;
-                    use serde_json::json;
+        static SOURCE: std::sync::OnceLock<crate::ResourceLibrary> = std::sync::OnceLock::new();
+        SOURCE.get_or_init(|| {
+            let (_, library) = battle_source::library_with(|root| {
+                use battle_source::write;
+                use serde_json::json;
+                write(
+                    root,
+                    "battle/formations/test/formation.jsonc",
+                    &json!({"actors":[]}),
+                )?;
+                write(
+                    root,
+                    "battle/arenas/test/arena.jsonc",
+                    &json!({"light_position":[0.,0.,0.],"layers":[]}),
+                )?;
+                write(
+                    root,
+                    "bindings/arenas.jsonc",
+                    &json!({"2":"battle/arenas/test"}),
+                )?;
+                for name in ["root", "neighbor-a", "neighbor-b"] {
                     write(
                         root,
-                        "battle/formations/test/formation.jsonc",
-                        &json!({"actors":[]}),
+                        &format!("battle/encounter-pools/{name}/pool.jsonc"),
+                        &json!({"choices":[{"formation":"battle/formations/test","weight":1}]}),
                     )?;
-                    write(
-                        root,
-                        "battle/arenas/test/arena.jsonc",
-                        &json!({"light_position":[0.,0.,0.],"layers":[]}),
-                    )?;
-                    write(
-                        root,
-                        "bindings/arenas.jsonc",
-                        &json!({"2":"battle/arenas/test"}),
-                    )?;
-                    for name in ["root", "neighbor-a", "neighbor-b"] {
-                        write(
-                            root,
-                            &format!("battle/encounter-pools/{name}/pool.jsonc"),
-                            &json!({"choices":[{"formation":"battle/formations/test","weight":1}]}),
-                        )?;
-                    }
-                    write(
-                        root,
-                        "bindings/encounter-pools.jsonc",
-                        &json!({
+                }
+                write(
+                    root,
+                    "bindings/encounter-pools.jsonc",
+                    &json!({
                     "10":"battle/encounter-pools/root", "11":"battle/encounter-pools/neighbor-a",
                     "12":"battle/encounter-pools/neighbor-b"}),
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-                (
-                    root,
-                    crate::ResourceLibrary {
-                        library: Some(library),
-                        ..Default::default()
-                    },
-                )
+                )?;
+                Ok(())
             })
-            .1
+            .unwrap();
+            crate::ResourceLibrary {
+                library: Some(library),
+                ..Default::default()
+            }
+        })
     }
 
     fn pool(original: u16) -> resonance_content::battle_rules::PoolKey {
@@ -409,7 +401,7 @@ mod tests {
                 sight_angle: 0.,
                 sight_distance: 0.,
                 alerted: false,
-                event_parameters: [id as i16, 2],
+                event_parameters: [id.into(), 2.into()],
                 pause_ticks: 0,
                 pause_outside_view: false,
                 script_flag: false,
@@ -432,7 +424,6 @@ mod tests {
                             &symphonia_script_vm::NativeValue::Scalar(2),
                         )
                         .unwrap(),
-                    native_arena: Some(2),
                     defeat: DefeatPolicy::ResumeEvent,
                     music: None,
                     route: [0; 5],

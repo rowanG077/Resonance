@@ -30,7 +30,6 @@ fn main() -> anyhow::Result<()> {
                         .native_key::<resonance_content::battle_stage::document::Definition>(
                             u32::from(arena),
                         )?,
-                    native_arena: Some(arena),
                     defeat: DefeatPolicy::ResumeEvent,
                     music: None,
                     route: [0; 5],

@@ -67,7 +67,6 @@ fn main() -> Result<()> {
                 Encounter::Combined(formations)
             },
             arena,
-            native_arena: Some(original_arena),
             defeat,
             music,
             route,

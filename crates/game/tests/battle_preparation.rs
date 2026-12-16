@@ -219,7 +219,6 @@ fn opening_setup(
             files, u32::from(formation)
         )?),
         arena: native_key::<resonance_content::battle_stage::document::Definition>(files, 13)?,
-        native_arena: Some(13),
         defeat,
         music: None,
     })
@@ -246,7 +245,7 @@ fn prepare_party_fixture(
     party: &resonance_events::party::Party,
     setups: Vec<battle::party::Setup>,
 ) -> Result<Vec<battle::encounter::PreparedPartyMember>> {
-    let mut session = resonance_content::session::SessionData::load(&files)?;
+    let mut session = resonance_content::session::SessionData::load(files)?;
     session.rules = Some(Arc::new(menus.clone()));
     let mut party = party.clone();
     party.bind_rules(&session);
@@ -303,8 +302,8 @@ fn single_party_fixture(
     weapon: u16,
     setup: battle::party::Setup,
 ) -> Result<battle::encounter::PreparedPartyMember> {
-    let menus = resonance_content::menu_data::MenuData::load(&files)?;
-    let data = resonance_content::session::SessionData::load(&files)?;
+    let menus = resonance_content::menu_data::MenuData::load(files)?;
+    let data = resonance_content::session::SessionData::load(files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
     let owner = native_key::<resonance_content::characters::Entry>(files, u32::from(character))?;
     party.formation = vec![owner.clone()];
@@ -329,8 +328,8 @@ fn prepare_enemy_fixture(
     variant: usize,
     resource: u32,
 ) -> Result<battle::encounter::PreparedEnemyMember> {
-    let menus = resonance_content::menu_data::MenuData::load(&files)?;
-    let data = resonance_content::session::SessionData::load(&files)?;
+    let menus = resonance_content::menu_data::MenuData::load(files)?;
+    let data = resonance_content::session::SessionData::load(files)?;
     let mut party = resonance_events::party::Party::new(&data, Default::default())?;
     party.formation = vec![native_key::<resonance_content::characters::Entry>(
         files, 1,

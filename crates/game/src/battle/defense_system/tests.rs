@@ -44,7 +44,7 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         overlimit_boost: false,
     };
     let (assets, prepared) = {
-        let mut snapshot = (&files)
+        let mut snapshot = files
             .library()
             .context("named library is required")?
             .snapshot();
@@ -61,11 +61,10 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
                 route: [0; 5],
                 encounter: Encounter::Formation(formation.clone()),
                 arena: arena.clone(),
-                native_arena: Some(13),
                 music: None,
                 defeat: DefeatPolicy::ResumeEvent,
             },
-            (&files).diagnostics().clone(),
+            files.diagnostics().clone(),
             &(|| false),
         )?;
         let (assets, prepared, _) = inputs.prepare_named(menus, options(), &catalogue)?;
@@ -88,9 +87,7 @@ fn prepared_defense_system_follows_content_and_rejects_missing_bindings() -> Res
         .map(|(index, spawn)| {
             Ok((
                 ActorId::from_index(first_enemy + index)?,
-                assets.enemies.resources[usize::from(spawn.resource)]
-                    .key
-                    .clone(),
+                assets.enemies.resources[spawn.resource].key.clone(),
             ))
         })
         .collect::<Result<_>>()?;

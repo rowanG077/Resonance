@@ -176,26 +176,20 @@ impl Assets {
             session.items.keys().eq(menus.items.keys()),
             "item definitions differ from menu catalogue"
         );
-        if let Some(original) = setup.native_arena {
-            ensure!(
-                native::<resonance_content::battle_stage::document::Definition>(
-                    snapshot,
-                    original.into()
-                )? == setup.arena,
-                "native arena provenance does not match selected arena"
-            );
-        }
         let mut event_scenes = Vec::new();
         if setup.route != [0; 5] {
             ensure!(
                 setup.formation()?
-                    == &native::<resonance_content::battle_rules::Formation>(snapshot, 4)?
-                    && setup.native_arena == Some(26)
+                    == &native::<resonance_content::battle_rules::Formation>(
+                        snapshot,
+                        symphonia_constants::FormationId::Vidarr.into()
+                    )?
+                    && setup.arena
+                        == native::<resonance_content::battle_stage::document::Definition>(
+                            snapshot,
+                            symphonia_constants::ArenaId::MartelTemple1.into()
+                        )?
                     && setup.route == [2, 3, 600, 0, 3]
-                    && setup.music.as_ref()
-                        == Some(&native::<resonance_content::music::Definition>(
-                            snapshot, 91
-                        )?)
                     && setup.defeat == resonance_events::battle::DefeatPolicy::GameOver,
                 "unsupported battle route overrides"
             );
@@ -286,6 +280,19 @@ impl Assets {
                 )?,
             };
             let (kind, weapon) = match attachment {
+                battle_model::Attachment::Nonvisual
+                    if definition.equipment_kind
+                        == Some(symphonia_constants::EquipmentClass::Weapon) =>
+                {
+                    available_equipment.insert(
+                        item,
+                        (
+                            EquipmentKind::NonvisualWeapon,
+                            definition.allowed_characters.clone(),
+                        ),
+                    );
+                    continue;
+                }
                 battle_model::Attachment::Nonvisual => continue,
                 battle_model::Attachment::Weapon(weapon) => (EquipmentKind::Weapon, weapon),
                 battle_model::Attachment::Shield(weapon) => (EquipmentKind::Shield, weapon),

@@ -1,5 +1,4 @@
 use super::*;
-use crate::battle::encounter::fixtures::native_formation;
 use resonance_battle::TechniqueId;
 
 #[test]
@@ -129,7 +128,7 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
         party.members[lloyd].technique_uses = [(first, 17), (second, 23)].into();
         party.validate(&session)?;
         let inputs = Assets::capture(
-            &mut (&files)
+            &mut files
                 .library()
                 .context("named library is required")?
                 .snapshot(),
@@ -146,11 +145,10 @@ fn supported_actions_prepare_independently_of_saved_membership() -> Result<()> {
                 arena: native_key::<resonance_content::battle_stage::document::Definition>(
                     &session, 13,
                 )?,
-                native_arena: Some(13),
                 music: None,
                 defeat: DefeatPolicy::ResumeEvent,
             },
-            (&files).diagnostics().clone(),
+            files.diagnostics().clone(),
             &(|| false),
         )?;
         assert!(inputs.spell_scenes.contains_key(&213));
@@ -592,6 +590,7 @@ impl GhostWolfFixture {
         ability_plus: bool,
         extra: &[std::path::PathBuf],
     ) -> Result<Self> {
+        use crate::battle::encounter::fixtures::native_formation;
         use resonance_content::{diagnostics::Diagnostics, library::Library, session::SessionData};
         use resonance_events::{battle::DefeatPolicy, party::Party};
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -1070,7 +1069,7 @@ fn ghost_wolf_executes_from_assets_with_hits_misses_and_interrupts() -> Result<(
                     .actions
                     .iter()
                     .any(|(_, actor, age)| {
-                        *actor == owner && *age >= traversal_at + traversal_duration + 1
+                        *actor == owner && *age > traversal_at + traversal_duration
                     })
             {
                 pass_end_separation = Some(
