@@ -1,0 +1,189 @@
+// 0840 holds one owner per band, widest first. The five colors come
+// from the field effect palette. Only the puzzle in progress emits light.
+pub task towers() {
+    if (memory::i32[0x0820] == 0) {
+        for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 5; memory::i32[0x0808]++) {
+            memory::i32[0x0840][memory::i32[0x0808]] = 0;
+        }
+        memory::i32[0x0900][0] = 11;
+        memory::i32[0x0900][1] = 9;
+        memory::i32[0x0900][2] = 5;
+        memory::i32[0x0900][3] = 4;
+        memory::i32[0x0900][4] = 63;
+        memory::i32[0x0918] = 0;
+        memory::i32[0x091C] = 0;
+        result = native::spawn_event(630);
+        native::create_confirmed_circle_trigger(610, 9, 0, 0, -576, 4380, 480, 185, 100);
+        native::create_confirmed_circle_trigger(611, 9, 0, 0, 0, 4380, 480, 185, 100);
+        native::create_confirmed_circle_trigger(612, 9, 0, 0, 576, 4380, 480, 185, 100);
+    };
+    return;
+}
+
+// Two moving points of light leave fading trails on opposite sides of
+// each pillar. A selected current streams into the leader's hands.
+// 0918 is the pull towards the leader, 091C the pull into the orb.
+pub task currents() {
+    memory::i32[0x0920] = 0;
+    memory::i32[0x094C] = 0;
+    loop while (memory::i32[0x0820] == 0) {
+        if (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionY) > 3020) {
+            memory::i32[0x0920] = (memory::i32[0x0920] + 5) % 360;
+            memory::i32[0x094C] = (memory::i32[0x094C] + 4) % 360;
+            for (memory::i32[0x0924] = 0; memory::i32[0x0924] < 5; memory::i32[0x0924]++) {
+                memory::i32[0x0928] = memory::i32[0x0840][memory::i32[0x0924]] * 576 - 576;
+                memory::i32[0x092C] = 4720;
+                memory::i32[0x0930] = 573 + memory::i32[0x0924] * 103;
+                memory::i32[0x0934] = 178 - memory::i32[0x0924] * 27;
+                memory::i32[0x0938] = memory::i32[0x0920] + memory::i32[0x0924] * 41;
+                if (memory::i32[0x0924] == memory::i32[0x0804]) {
+                    memory::i32[0x0928] += (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionX) - memory::i32[0x0928]) * memory::i32[0x0918] / 18;
+                    memory::i32[0x092C] += (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionY) - 4720) * memory::i32[0x0918] / 18;
+                    memory::i32[0x0930] += (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionZ) + 145 - memory::i32[0x0930]) * memory::i32[0x0918] / 18;
+                    memory::i32[0x0934] += (70 - memory::i32[0x0934]) * memory::i32[0x0918] / 18;
+                };
+                if (memory::i32[0x091C] > 0) {
+                    memory::i32[0x0930] += (1120 - memory::i32[0x0930]) * memory::i32[0x091C] / 45;
+                    memory::i32[0x0934] = memory::i32[0x0934] * (45 - memory::i32[0x091C]) / 45;
+                };
+                memory::i32[0x093C] = native::cos_degrees(memory::i32[0x0938]) * memory::i32[0x0934] / 4096;
+                memory::i32[0x0940] = native::sin_degrees(memory::i32[0x0938]) * memory::i32[0x0934] / 4096;
+                memory::i32[0x0944] = native::sin_degrees(memory::i32[0x0938] * 3 - memory::i32[0x094C]) * 15 / 4096;
+                memory::i32[0x0948] = native::create_particle(scenario::ParticleRecipe::Orb, 38,
+                    memory::i32[0x0928] + memory::i32[0x093C], memory::i32[0x092C] + memory::i32[0x0940], memory::i32[0x0930] + memory::i32[0x0944],
+                    0, 0, 0, 51, 153, -4, memory::i32[0x0900][memory::i32[0x0924]], 0);
+                result = native::set_effect_property(memory::i32[0x0948], scenario::EffectProperty::Blend, 1);
+                memory::i32[0x0948] = native::create_particle(scenario::ParticleRecipe::Orb, 38,
+                    memory::i32[0x0928] - memory::i32[0x093C], memory::i32[0x092C] - memory::i32[0x0940], memory::i32[0x0930] - memory::i32[0x0944],
+                    0, 0, 0, 51, 153, -4, memory::i32[0x0900][memory::i32[0x0924]], 0);
+                result = native::set_effect_property(memory::i32[0x0948], scenario::EffectProperty::Blend, 1);
+            }
+        };
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    end;
+}
+
+pub task west() {
+    memory::i32[0x0800] = 0;
+    call operate;
+    end;
+}
+
+pub task middle() {
+    memory::i32[0x0800] = 1;
+    call operate;
+    end;
+}
+
+pub task east() {
+    memory::i32[0x0800] = 2;
+    call operate;
+    end;
+}
+
+// 0800 is the selected pillar, 0804 the selected band (-1 for none).
+// Count the bands on the pillar (0810) and remember the narrowest (0814).
+pub task operate() {
+    call wide_shot;
+    native::disable_mapped_input();
+    memory::i32[0x0810] = 0;
+    memory::i32[0x0814] = -1;
+    for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 5; memory::i32[0x0808]++) {
+        if (memory::i32[0x0840][memory::i32[0x0808]] == memory::i32[0x0800]) {
+            memory::i32[0x0814] = memory::i32[0x0808];
+            memory::i32[0x0810]++;
+        };
+    }
+    if (memory::i32[0x0804] == -1) {
+        if (memory::i32[0x0814] >= 0) {
+            memory::i32[0x0804] = memory::i32[0x0814];
+            for (memory::i32[0x0918] = 0; memory::i32[0x0918] < 18; memory::i32[0x0918]++) {
+                native::yield_command(scenario::WaitCondition::Ticks, 1);
+            }
+        };
+    } else {
+        if (memory::i32[0x0814] <= memory::i32[0x0804]) {
+            // Selecting the source again releases the current without a move.
+            if (memory::i32[0x0814] != memory::i32[0x0804]) {
+                memory::i32[0x0810]++;
+            };
+            memory::i32[0x0840][memory::i32[0x0804]] = memory::i32[0x0800];
+            loop while (memory::i32[0x0918] > 0) {
+                memory::i32[0x0918]--;
+                native::yield_command(scenario::WaitCondition::Ticks, 1);
+            }
+            memory::i32[0x0804] = -1;
+            if (memory::i32[0x0800] == 2 && memory::i32[0x0810] == 5) {
+                call condense;
+            };
+        };
+    }
+    native::enable_mapped_input();
+    return;
+}
+
+pub task condense() {
+    native::remove_confirmed_triggers(610);
+    native::remove_confirmed_triggers(611);
+    native::remove_confirmed_triggers(612);
+    native::yield_command(scenario::WaitCondition::Ticks, 20);
+    loop while (memory::i32[0x091C] < 45) {
+        memory::i32[0x091C]++;
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    memory::i32[0x0820] = 1;
+    // The block puzzle in the adjoining temple room uses this same cue.
+    native::play_sound_simple("audio/sounds/effects/cue-0319", 0);
+    call orb;
+    native::set_actor_position(82, 576, 4720, 1120);
+    native::yield_command(scenario::WaitCondition::Ticks, 24);
+    // Drop into the open space between the last two pillars, clear of the leader.
+    for (memory::i32[0x0808] = 1; memory::i32[0x0808] <= 48; memory::i32[0x0808]++) {
+        native::set_actor_position(82, 576 - 6 * memory::i32[0x0808], 4720 - 4 * memory::i32[0x0808],
+            1120 - 620 * memory::i32[0x0808] * memory::i32[0x0808] / 2304);
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    for (memory::i32[0x0808] = 1; memory::i32[0x0808] <= 16; memory::i32[0x0808]++) {
+        native::set_actor_position(82, 288, 4528, 500 + memory::i32[0x0808] * (16 - memory::i32[0x0808]) / 2);
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    native::set_event_bit(OrbWaiting);
+    call offer_orb;
+    return;
+}
+
+pub task offer_orb() {
+    native::set_actor_position(82, 288, 4528, 500);
+    native::create_confirmed_circle_trigger(607, 20, 0, 0, 288, 4528, 480, 95, 100);
+    result = native::spawn_event(608);
+    return;
+}
+
+pub task glint() {
+    loop while (native::test_event_bit(OrbWaiting)) {
+        memory::i32[0x0950] = native::create_particle(scenario::ParticleRecipe::Orb, 40,
+            288, 4528, 504, 0, 0, 0, 92, 80, -2, 29, 0);
+        result = native::set_effect_property(memory::i32[0x0950], scenario::EffectProperty::Blend, 1);
+        memory::i32[0x0950] = native::create_particle(scenario::ParticleRecipe::Star, 27,
+            278, 4518, 513, 0, 0, 1, 60, 216, -8, 24, 0);
+        result = native::set_effect_property(memory::i32[0x0950], scenario::EffectProperty::Blend, 1);
+        native::yield_command(scenario::WaitCondition::Ticks, 42);
+    }
+    end;
+}
+
+pub task pick_up() {
+    native::disable_mapped_input();
+    native::remove_confirmed_triggers(607);
+    native::clear_event_bit(OrbWaiting);
+    native::despawn_actor(82);
+    result = native::change_item_count(Orb, 1);
+    native::play_sound_simple(effects::EffectId::TreasureReward, 0);
+    native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::Green,
+        scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(empty), u16(received));
+    call wait_line;
+    call enable_block;
+    native::enable_mapped_input();
+    end;
+}

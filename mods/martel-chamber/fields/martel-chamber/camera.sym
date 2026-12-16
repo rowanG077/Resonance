@@ -1,0 +1,28 @@
+pub task frame_towers() {
+    call wide_shot;
+    end;
+}
+
+pub task wide_shot() {
+    native::set_camera_orbit(331, 0, 0, 2200);
+    native::set_camera_target_offset(0, 180, 214);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMinX, -190);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMaxX, 190);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMinX, -190);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMaxX, 190);
+    return;
+}
+
+pub task follow() {
+    call exploration_camera;
+    end;
+}
+
+pub task exploration_camera() {
+    native::reset_camera_bounds();
+    native::set_camera_target_actor(scenario::ActorSelector::Controlled);
+    native::set_camera_target_offset(0, 105, 100);
+    native::set_camera_orbit(314, 0, 0, 2240);
+    result = native::set_camera_property(scenario::CameraProperty::FovHundredths, 3900);
+    return;
+}

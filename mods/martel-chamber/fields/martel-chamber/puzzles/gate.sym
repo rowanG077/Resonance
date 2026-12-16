@@ -1,0 +1,108 @@
+// Restore each light independently. The grille and its collision box
+// stay fully raised until both seals have been pressed.
+pub task gate() {
+    // A polygon tests the leader's feet. Only the small turquoise inlay is live.
+    if (native::test_event_bit(WestSeal)) {
+        call light_west;
+    } else {
+        native::create_area_trigger(622, -1350, 2430, 240, -1290, 2430, 240, -1290, 2370, 240, -1350, 2370, 240, 130);
+    }
+    if (native::test_event_bit(EastSeal)) {
+        call light_east;
+    } else {
+        native::create_area_trigger(623, 1290, 2430, 240, 1350, 2430, 240, 1350, 2370, 240, 1290, 2370, 240, 130);
+    }
+    if (!native::test_event_bit(WestSeal) || !native::test_event_bit(EastSeal)) {
+        native::spawn_actor(84, 0, 3280, 240, 0, "models/field/martel-chamber/grille", scenario::ActorBehavior::Stationary, 0);
+        result = native::set_actor_property(84, scenario::ActorProperty::HeadingLock, 1);
+        result = native::set_actor_property(84, scenario::ActorProperty::DisableGrounding, 1);
+        result = native::set_actor_property(84, scenario::ActorProperty::DisableCollision, 1);
+        result = native::set_actor_property(84, scenario::ActorProperty::DisableShadow, 1);
+        result = native::set_actor_property(84, scenario::ActorProperty::DisableInteraction, 1);
+        native::spawn_collision_actor(85, 0, 3280, 240, 0, "models/field/props/model-326", scenario::ActorBehavior::Stationary, 0);
+        result = native::set_actor_property(85, scenario::ActorProperty::ScaleX, 560);
+        result = native::set_actor_property(85, scenario::ActorProperty::ScaleY, 75);
+        result = native::set_actor_property(85, scenario::ActorProperty::ScaleZ, 350);
+    };
+    return;
+}
+
+pub task west_seal() {
+    if (!native::test_event_bit(WestSeal)) {
+        native::set_event_bit(WestSeal);
+        call light_west;
+        call press_seal;
+    };
+    end;
+}
+
+pub task east_seal() {
+    if (!native::test_event_bit(EastSeal)) {
+        native::set_event_bit(EastSeal);
+        call light_east;
+        call press_seal;
+    };
+    end;
+}
+
+pub task light_west() {
+    memory::i32[0x0874] = -1;
+    memory::i32[0x0878] = 10004;
+    call light_seal;
+    return;
+}
+
+pub task light_east() {
+    memory::i32[0x0874] = 1;
+    memory::i32[0x0878] = 10005;
+    call light_seal;
+    return;
+}
+
+pub task light_seal() {
+    native::create_effect_emitter(memory::i32[0x0878], memory::i32[0x0874] * 1320, 2400, 248,
+        0, scenario::EmitterRecipe::Column, 0, 0, 48, 260, 12, 14, 0, 3, 0, 0, 0, 0);
+    native::create_effect_emitter(memory::i32[0x0878] + 2, memory::i32[0x0874] * 146, 3160, 248,
+        0, scenario::EmitterRecipe::Column, 0, 0, 48, 118, 9, 16, 0, 3, 0, 0, 0, 0);
+    return;
+}
+
+pub task press_seal() {
+    native::play_sound_simple(effects::EffectId::MechanismSignal, 0);
+    if (!native::test_event_bit(WestSeal) || !native::test_event_bit(EastSeal)) {
+        return;
+    };
+    native::disable_mapped_input();
+    // Measure the offset from the threshold to the current follow shot.
+    memory::i32[0x0880] = native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionX);
+    memory::i32[0x0884] = native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionY) + 105 - 3280;
+    native::configure_camera_parameters(0, 0, 0, 0, 0, 0, 1, 1);
+    native::set_camera_target_actor(85);
+    for (memory::i32[0x087C] = 5; memory::i32[0x087C] <= 180; memory::i32[0x087C] += 5) {
+        call frame_gate;
+    }
+    // The stone door in Martel Temple's hall uses this grinding sound.
+    native::play_sound("audio/sounds/effects/cue-0241", 0, 85, scenario::SoundBinding::Unbound);
+    native::move_actor(84, 0, 3280, -160, -2147483648 | 80);
+    native::yield_command(scenario::WaitCondition::ActorMotion, 84);
+    native::despawn_actor(84);
+    native::yield_command(scenario::WaitCondition::Ticks, 8);
+    for (memory::i32[0x087C] = 175; memory::i32[0x087C] >= 0; memory::i32[0x087C] -= 5) {
+        call frame_gate;
+    }
+    native::configure_camera_parameters(0, 0, 0, 0, 0, 0, 11, 11);
+    call exploration_camera;
+    native::despawn_actor(85);
+    native::enable_mapped_input();
+    return;
+}
+
+// A half cosine eases into and out of both pans. The camera stays still
+// while the grille moves. At 0 degrees we are back over the leader.
+pub task frame_gate() {
+    memory::i32[0x0888] = 4096 + native::cos_degrees(memory::i32[0x087C]);
+    native::set_camera_target_offset(memory::i32[0x0880] * memory::i32[0x0888] / 8192,
+        memory::i32[0x0884] * memory::i32[0x0888] / 8192, 100);
+    native::yield_command(scenario::WaitCondition::Ticks, 1);
+    return;
+}
