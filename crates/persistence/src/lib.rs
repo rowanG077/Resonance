@@ -1,4 +1,4 @@
-//! Shared JSON files and independent slots for player saves and legacy save data.
+//! JSON files and independent slots for player saves.
 mod slots;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -6,23 +6,8 @@ pub use slots::{SlotId, Store, WriteTask, default_directory, read_bounded};
 
 pub const MAX_FILE_BYTES: usize = 1024 * 1024;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Save,
-    /// Legacy data directory retained for compatibility; the player has no quicksave controls.
-    Quicksave,
-}
-impl Kind {
-    pub fn directory(self) -> &'static str {
-        match self {
-            Self::Save => "saves",
-            Self::Quicksave => "quicksaves",
-        }
-    }
-}
-
 /// Version of the serialized save state, independent of asset contents.
-pub const VERSION: u32 = 30;
+pub const VERSION: u32 = 31;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -34,6 +19,8 @@ pub struct Header {
     pub saved_unix_seconds: u64,
 }
 impl Header {
+    pub const MAX_TEXT_BYTES: usize = 256;
+
     fn validate(&self) -> Result<()> {
         ensure!(
             self.version == VERSION,
@@ -41,7 +28,7 @@ impl Header {
             self.version
         );
         ensure!(
-            self.label.len() <= 256 && self.location.len() <= 256,
+            self.label.len() <= Self::MAX_TEXT_BYTES && self.location.len() <= Self::MAX_TEXT_BYTES,
             "invalid save metadata"
         );
         Ok(())
