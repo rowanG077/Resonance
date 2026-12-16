@@ -1,0 +1,9 @@
+{
+  "bindings": [
+    {
+      "actors": ["models/field/traveller/lloyd"],
+      "parts": [0],
+      "motion": "models/field/characters/lloyd/nobleman/animations/motion-112.glb"
+    }
+  ]
+}
