@@ -108,38 +108,51 @@ impl Menu {
         &self.party().members[self.member_index()]
     }
     pub fn titles(&self) -> Vec<resonance_content::titles::Key> {
-        let Some(resources) = &self.resources else {
-            return self.member().titles.iter().cloned().collect();
-        };
-        self.member()
-            .ordered_titles(&resources.data.titles)
+        self.titles_for(self.member())
             .into_iter()
             .cloned()
             .collect()
     }
+    fn titles_for<'a>(&self, member: &'a Member) -> Vec<&'a resonance_content::titles::Key> {
+        let Some(resources) = &self.resources else {
+            return member.titles.iter().collect();
+        };
+        member.ordered_titles(&resources.data.titles)
+    }
+    fn title_choices(&self, member: &Member) -> Vec<Choice> {
+        self.titles_for(member)
+            .into_iter()
+            .cloned()
+            .map(Choice::Title)
+            .collect()
+    }
     /// Default appearance followed by unique costumes unlocked by owned titles.
     pub fn costumes(&self) -> Vec<Choice> {
+        if self.resources.is_none() {
+            return vec![Choice::Default];
+        }
+        self.costume_choices(self.member()).0
+    }
+    fn costume_choices(&self, member: &Member) -> (Vec<Choice>, Option<Choice>) {
         let mut costumes = vec![Choice::Default];
         let Some(resources) = &self.resources else {
-            return costumes;
+            return (costumes, None);
         };
+        let mut selected = None;
         let mut seen = std::collections::BTreeSet::new();
-        for key in self.member().ordered_titles(&resources.data.titles) {
-            if let Some(costume) = resources
-                .data
-                .titles
-                .get(key)
-                .and_then(|title| title.costume.as_ref())
-                && seen.insert(costume.clone())
+        let titles = &resources.data.titles;
+        for key in member.ordered_titles(titles) {
+            if let Some(costume) = titles.get(key).and_then(|title| title.costume.as_ref())
+                && seen.insert(costume)
             {
-                costumes.push(Choice::Title(key.clone()));
+                let choice = Choice::Title(key.clone());
+                if *costume == member.costume {
+                    selected = Some(choice.clone());
+                }
+                costumes.push(choice);
             }
         }
-        costumes
-    }
-    fn costume_title(&self) -> Option<resonance_content::titles::Key> {
-        self.member()
-            .costume_title(&self.resources.as_ref()?.data.titles)
+        (costumes, selected)
     }
     fn default_costume(&self, member: &Member) -> Option<&resonance_content::costumes::Key> {
         let resources = self.resources.as_ref()?;
@@ -157,13 +170,10 @@ impl Menu {
         let Some(role) = role else {
             return Some(default);
         };
-        let bindings = namespace
-            .document::<std::collections::BTreeMap<
-                resonance_content::characters::Key,
-                resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
-            >>("bindings/costumes.jsonc")
-            .ok()?;
-        let Some(bindings) = bindings.get(owner) else {
+        let Some(bindings) = owner
+            .bindings::<resonance_content::costumes::Entry>(namespace)
+            .ok()?
+        else {
             return Some(default);
         };
         let progress = self.checkpoint.as_ref()?.progress();
@@ -179,18 +189,20 @@ impl Menu {
     }
     /// None means an event selected an outfit that has no selectable entry.
     pub fn status_choices(&self) -> (Vec<Choice>, Option<Choice>) {
+        self.status_choices_for(self.member())
+    }
+    pub fn status_choices_for(&self, member: &Member) -> (Vec<Choice>, Option<Choice>) {
         if self.status.focus == Focus::Costume {
-            (
-                self.costumes(),
-                self.costume_title().map(Choice::Title).or_else(|| {
-                    self.wearing_default_costume(self.member())
-                        .then_some(Choice::Default)
-                }),
-            )
+            let (choices, equipped) = self.costume_choices(member);
+            let selected = equipped.or_else(|| {
+                self.wearing_default_costume(member)
+                    .then_some(Choice::Default)
+            });
+            (choices, selected)
         } else {
             (
-                self.titles().into_iter().map(Choice::Title).collect(),
-                Some(Choice::Title(self.member().title.clone())),
+                self.title_choices(member),
+                Some(Choice::Title(member.title.clone())),
             )
         }
     }
@@ -252,16 +264,23 @@ impl Menu {
                 None
             }
             Page::Titles => {
-                let costumes = self.status.focus == Focus::Costume;
-                let (choices, _) = self.status_choices();
-                let previous = self.status.row;
                 let delta = match input {
                     Some(Up) => -1,
                     Some(Down) => 1,
                     Some(PageUp | PreviousTab) => -(VISIBLE_TITLES as isize),
                     Some(PageDown | NextTab) => VISIBLE_TITLES as isize,
-                    _ => 0,
+                    Some(Confirm) => 0,
+                    _ => return None,
                 };
+                let costumes = self.status.focus == Focus::Costume;
+                let index = self.member_index();
+                let member = &self.party().members[index];
+                let choices: Vec<_> = if costumes {
+                    self.costume_choices(member).0
+                } else {
+                    self.title_choices(member)
+                };
+                let previous = self.status.row;
                 move_list(
                     &mut self.status.row,
                     &mut self.status.title_first,
@@ -270,11 +289,12 @@ impl Menu {
                     delta,
                 );
                 if input == Some(Confirm) {
-                    let index = self.member_index();
                     let choice = choices.get(self.status.row)?;
                     if costumes {
                         let costume = match choice {
-                            Choice::Default => self.default_costume(self.member())?.clone(),
+                            Choice::Default => {
+                                self.default_costume(&self.party().members[index])?.clone()
+                            }
                             Choice::Title(key) => self
                                 .resources
                                 .as_ref()?
