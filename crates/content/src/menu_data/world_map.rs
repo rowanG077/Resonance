@@ -17,49 +17,23 @@ impl crate::resources::Resource for Shop {
     const FAMILY: &'static str = "shop";
     const ROOT: &'static str = "shops";
     const ENTRY: &'static str = "shop.jsonc";
-
-    fn validate(&self) -> Result<()> {
-        let mut seen = std::collections::BTreeMap::new();
-        for (row, entry) in &self.stock {
-            if let Some(previous) = seen.insert(&entry.item, row) {
-                anyhow::bail!("stock rows {previous} and {row} both offer {}", entry.item);
-            }
-        }
-        Ok(())
-    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Stock {
-    pub item: crate::items::Key,
-    pub order: i32,
-}
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Shop {
     pub name: String,
-    pub stock: BTreeMap<String, Stock>,
+    pub stock: BTreeMap<crate::items::Key, i32>,
     #[serde(default)]
     pub visits: std::collections::BTreeSet<ShopKey>,
 }
 impl Shop {
     pub fn items(&self) -> Vec<crate::items::Key> {
-        let mut stock: Vec<_> = self.stock.iter().collect();
-        stock.sort_by_key(|(key, entry)| (entry.order, *key));
-        stock
-            .into_iter()
-            .map(|(_, entry)| entry.item.clone())
-            .collect()
+        crate::resources::ordered_keys(&self.stock)
     }
     pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
-        crate::resources::Resource::validate(self)?;
         ensure!(
-            !self.stock.is_empty()
-                && self
-                    .stock
-                    .values()
-                    .all(|entry| items.contains_key(&entry.item)),
+            !self.stock.is_empty() && self.stock.keys().all(|item| items.contains_key(item)),
             "invalid shop stock"
         );
         Ok(())
@@ -174,14 +148,7 @@ mod tests {
                     key.clone(),
                     Shop {
                         name: format!("Shop {i}"),
-                        stock: [(
-                            "stock".into(),
-                            Stock {
-                                item: crate::items::Key::new("items/test").unwrap(),
-                                order: 0,
-                            },
-                        )]
-                        .into(),
+                        stock: [(crate::items::Key::new("items/test").unwrap(), 0)].into(),
                         visits: if i == 1 {
                             Default::default()
                         } else {
@@ -209,10 +176,12 @@ mod tests {
         data.shops.insert(missing, data.shops[&keys[1]].clone());
         data.validate(&items)?;
         let shop = data.shops.get_mut(&keys[1]).unwrap();
+        let item = crate::items::Key::new("items/test")?;
+        assert_eq!(shop.stock.insert(item.clone(), 42), Some(0));
+        assert_eq!(shop.items(), [item]);
         shop.stock
-            .insert("second-offer".into(), shop.stock["stock"].clone());
-        let error = data.validate(&items).unwrap_err().to_string();
-        assert!(error.contains("second-offer") && error.contains("items/test"));
+            .insert(crate::items::Key::new("items/missing")?, 0);
+        assert!(data.validate(&items).is_err());
         Ok(())
     }
 
@@ -300,7 +269,7 @@ mod tests {
             write(
                 &base,
                 &shop.entry_path(),
-                &json!({"name":format!("Shop {index}"),"stock":{"item":{"item":item,"order":0}}}),
+                &json!({"name":format!("Shop {index}"),"stock":{(item):0}}),
             )?;
         }
         let original = json!({"world":"sylvarant","name":"First","position":[199.75,400.],"radius":40.,"map_listed":true,"shops":[shops[0]]});
@@ -316,7 +285,7 @@ mod tests {
             &json!({"world":"tethe_alla","name":"Other world","position":[1000.,1000.],"radius":50.}),
         )?;
         let capture = || -> Result<Files> {
-            let library = Library::open_paths(&base, &[modified.clone()])?;
+            let library = Library::open_paths(&base, std::slice::from_ref(&modified))?;
             let mut snapshot = library.snapshot();
             snapshot.capture_catalogue::<Landmark>(&|| false)?;
             Files::from_snapshot(snapshot, || false, Diagnostics::new(true))
@@ -364,7 +333,7 @@ mod tests {
         let document = retained.document::<document::Document>(crate::menu_data::WORLD_MAP_PATH)?;
         let source = json!({"names":{},"field_locations":{"fields/place":second}});
         assert_eq!(
-            serde_json::to_value(&document)?,
+            serde_json::to_value(document)?,
             source,
             "prepared locations must not become another editable copy"
         );

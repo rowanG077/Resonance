@@ -3,6 +3,7 @@ use resonance_content::{menu_data::Shop, overworld::Landmark};
 use symphonia_constants::ServiceCue;
 
 pub const LOCATION_ROWS: usize = 9;
+pub const SHOP_ROWS: usize = 8;
 pub const ITEM_ROWS: usize = 8;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
@@ -30,6 +31,7 @@ pub struct WorldMap {
     pub location: usize,
     pub first_location: usize,
     pub shop: usize,
+    pub first_shop: usize,
     pub item: usize,
     pub first_item: usize,
 }
@@ -172,6 +174,7 @@ impl Menu {
                     }
                     self.world_map.focus = Focus::Shops;
                     self.world_map.shop = 0;
+                    self.world_map.first_shop = 0;
                 }
                 Focus::Shops => {
                     let (id, _) = self.map_shop()?;
@@ -192,10 +195,9 @@ impl Menu {
             Focus::Items => self.map_shop()?.1.items().len(),
         };
         let map = &mut self.world_map;
-        let mut unused = 0;
         let (row, first, visible) = match map.focus {
             Focus::Locations => (&mut map.location, &mut map.first_location, LOCATION_ROWS),
-            Focus::Shops => (&mut map.shop, &mut unused, usize::MAX),
+            Focus::Shops => (&mut map.shop, &mut map.first_shop, SHOP_ROWS),
             Focus::Items => (&mut map.item, &mut map.first_item, ITEM_ROWS),
         };
         let old = *row;

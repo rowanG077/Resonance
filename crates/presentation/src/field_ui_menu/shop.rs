@@ -83,9 +83,8 @@ impl Drawing<'_> {
             anchor = self.shop_equipment(shop, party)?;
             anchor[0] += right;
         } else if shop.focus == Focus::Items
-            && shop.selected_item().is_some_and(|id| {
-                data.item_ui(id)
-                    .is_some_and(|item| item.category.inventory_tab() == Some(InventoryTab::Food))
+            && shop.selected_item().is_some_and(|key| {
+                data.items[key].category.inventory_tab() == Some(InventoryTab::Food)
             })
         {
             self.shop_recipes(shop, party)?;
@@ -278,11 +277,7 @@ impl Drawing<'_> {
             .take(rows.count)
             .enumerate()
         {
-            let key = shop
-                .resources
-                .data
-                .item_ui_key(item.id)
-                .context("shop item UI selection is not prepared")?;
+            let key = &item.id;
             let data = shop
                 .resources
                 .data
@@ -290,20 +285,16 @@ impl Drawing<'_> {
                 .get(key)
                 .context("shop item is not prepared")?;
             let y = 88. + row as f32 * 28. - rows.offset;
-            if data.category != ItemCategory::Unclassified {
-                self.sprite_rect(
-                    self.spec.sprite(Sprite::Items, data.category.index() - 1)?,
-                    [32., y, 56., y + 24.],
-                    [1.; 4],
-                );
+            if let Some(sprite) = self.item_sprite(data.category)? {
+                self.sprite_rect(sprite, [32., y, 56., y + 24.], [1.; 4]);
             }
             self.text(
-                &shop.resources.data.item_ui_text(item.id)?.name,
+                &shop.resources.data.item_text(key)?.name,
                 [56., y],
                 14.,
                 WHITE,
             )?;
-            let mut price = shop.unit_price(item.id, party).to_string();
+            let mut price = shop.unit_price(key, party).to_string();
             for at in (1..price.len())
                 .rev()
                 .filter(|&i| (price.len() - i).is_multiple_of(3))
@@ -395,11 +386,11 @@ impl Drawing<'_> {
         let member = party.member_index(owner).map_err(anyhow::Error::msg)?;
         let character = &party.members[member];
         let stats = self.stats.member(data, character);
-        let item = shop
+        let key = shop
             .selected_item()
             .context("shop status has no selected item")?;
         self.portrait(character, [428., 60.])?;
-        self.equipment_marker_data(resources, party, member, item, [468., 100.])?;
+        self.equipment_marker_data(resources, party, member, key, [468., 100.])?;
         self.text(
             character
                 .display_name(data)
@@ -424,9 +415,6 @@ impl Drawing<'_> {
             stats.tp,
             Compact,
         )?;
-        let key = data
-            .item_ui_key(item)
-            .context("shop equipment UI selection is not prepared")?;
         let definition = resources
             .session
             .items
@@ -510,9 +498,6 @@ impl Drawing<'_> {
             .selected_item()
             .context("shop has no selected ingredient")?;
         let data = &shop.resources.data;
-        let item = data
-            .item_ui_key(item)
-            .context("shop ingredient UI selection is not prepared")?;
         let contains = |ingredient: &Ingredient| match ingredient {
             Ingredient::None => false,
             Ingredient::Item(key) => key == item,
@@ -584,19 +569,12 @@ impl Drawing<'_> {
         let character = character.filter(|owner| definition.allowed_characters.contains(owner));
         let stats = self.stats.equipment(item, character);
         let split_attack = item.category == ItemCategory::DualBlades;
-        if session
-            .catalogue::<resonance_content::items::Entry>()?
-            .get(key)?
-            .icon
-            .is_some()
-        {
-            self.catalogue_sprite(
-                Sprite::ItemImages,
-                usize::from(id),
-                [36., 348., 100., 412.],
-                [1.; 4],
-            )?;
-        }
+        self.catalogue_sprite(
+            Sprite::ItemImages,
+            usize::from(id),
+            [36., 348., 100., 412.],
+            [1.; 4],
+        )?;
         for (key, x, y, value) in [
             (
                 if split_attack {

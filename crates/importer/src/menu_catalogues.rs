@@ -5,7 +5,7 @@ use resonance_content::{
     grade::{Benefit, Purchase, Shop},
     menu_data::{
         crafting::{
-            self, Labels, Offer, Recipe as NamedRecipe, Vendor as NamedVendor,
+            self, Labels, Recipe as NamedRecipe, Vendor as NamedVendor,
             document::Document as Crafting,
         },
         document::unique_name,
@@ -47,7 +47,7 @@ fn grade_shop(exe: &[u8]) -> Result<Shop> {
         "no",
     ]
     .into_iter()
-    .zip(dol::slice(exe, GRADE_LABELS, 24)?.chunks_exact(4))
+    .zip(dol::slice(exe, GRADE_LABELS, 24)?.as_chunks::<4>().0)
     .map(|(key, row)| Ok((key.to_owned(), text::string(exe, dol::u32(row, 0)?)?)))
     .collect::<Result<_>>()?;
     for (key, address) in [
@@ -60,7 +60,11 @@ fn grade_shop(exe: &[u8]) -> Result<Shop> {
     }
     let options = Benefit::ALL
         .into_iter()
-        .zip(dol::slice(exe, GRADE_OPTIONS, Benefit::ALL.len() * 12)?.chunks_exact(12))
+        .zip(
+            dol::slice(exe, GRADE_OPTIONS, Benefit::ALL.len() * 12)?
+                .as_chunks::<12>()
+                .0,
+        )
         .map(|(benefit, row)| {
             Ok(Purchase {
                 benefit,
@@ -83,7 +87,7 @@ fn recipe(row: &[u8]) -> Result<Option<NamedRecipe>> {
     if first != 0 {
         ingredients.insert(u16::try_from(first)?, 1);
     }
-    for slot in row[4..].chunks_exact(4) {
+    for slot in row[4..].as_chunks::<4>().0 {
         let id = dol::u16(slot, 0)? as i16;
         if id == 0 {
             break;
@@ -133,7 +137,9 @@ fn crafting(exe: &[u8]) -> Result<NativeCrafting> {
     let mut recipes = BTreeMap::new();
     let mut names = BTreeMap::new();
     for (id, row) in dol::slice(exe, RECIPES, 151 * 20)?
-        .chunks_exact(20)
+        .as_chunks::<20>()
+        .0
+        .iter()
         .enumerate()
     {
         if let Some(recipe) = recipe(row)? {
@@ -153,7 +159,9 @@ fn crafting(exe: &[u8]) -> Result<NativeCrafting> {
         VENDORS,
         symphonia_constants::NATIVE_CRAFTING_VENDOR_COUNT * 48,
     )?
-    .chunks_exact(48)
+    .as_chunks::<48>()
+    .0
+    .iter()
     .enumerate()
     {
         let pointer = dol::u32(row, 0)?;
@@ -172,16 +180,13 @@ fn crafting(exe: &[u8]) -> Result<NativeCrafting> {
             count <= 20,
             "crafting vendor recipe count exceeds its slots"
         );
-        let offered = row[6..6 + count * 2]
-            .chunks_exact(2)
-            .map(|slot| {
-                let recipe = u16::try_from(dol::u16(slot, 0)? as i16)? as usize;
-                names
-                    .get(&recipe)
-                    .cloned()
-                    .context("vendor requests an empty recipe")
-            })
-            .collect::<Result<Vec<_>>>()?;
+        let mut offered = BTreeMap::new();
+        for (order, slot) in row[6..6 + count * 2].as_chunks::<2>().0.iter().enumerate() {
+            let id = usize::from(dol::u16(slot, 0)?);
+            let recipe = names.get(&id).context("vendor requests an empty recipe")?;
+            // Azure Waves lists Masamune twice. Keep one offer at its last slot.
+            offered.insert(recipe.clone(), order as i32);
+        }
         let owner = unique_name(&name, &vendors);
         let key = crafting::VendorKey::new(format!("crafting/vendors/{owner}"))?;
         vendors.insert(
@@ -190,23 +195,7 @@ fn crafting(exe: &[u8]) -> Result<NativeCrafting> {
                 key.clone(),
                 NamedVendor {
                     name,
-                    recipes: offered
-                        .into_iter()
-                        .enumerate()
-                        .map(|(order, recipe)| {
-                            (
-                                recipe
-                                    .as_str()
-                                    .strip_prefix("crafting/recipes/")
-                                    .unwrap()
-                                    .to_owned(),
-                                Offer {
-                                    recipe,
-                                    order: order as i32,
-                                },
-                            )
-                        })
-                        .collect(),
+                    recipes: offered,
                 },
             ),
         );

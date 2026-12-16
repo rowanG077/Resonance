@@ -56,22 +56,12 @@ pub struct Recipe {
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Vendor {
     pub name: String,
-    pub recipes: BTreeMap<String, Offer>,
+    pub recipes: BTreeMap<RecipeKey, i32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
-#[serde(deny_unknown_fields)]
-pub struct Offer {
-    pub recipe: RecipeKey,
-    pub order: i32,
-}
 impl Vendor {
     pub fn recipes(&self) -> Vec<RecipeKey> {
-        let mut rows: Vec<_> = self.recipes.iter().collect();
-        rows.sort_by_key(|(key, offer)| (offer.order, *key));
-        rows.into_iter()
-            .map(|(_, offer)| offer.recipe.clone())
-            .collect()
+        crate::resources::ordered_keys(&self.recipes)
     }
 }
 impl Data {
@@ -95,8 +85,8 @@ impl Data {
                 !vendor.name.is_empty()
                     && vendor
                         .recipes
-                        .values()
-                        .all(|offer| self.recipes.contains_key(&offer.recipe)),
+                        .keys()
+                        .all(|recipe| self.recipes.contains_key(recipe)),
                 "invalid crafting vendor {key}"
             );
         }

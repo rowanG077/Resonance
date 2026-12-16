@@ -50,6 +50,13 @@ pub trait Resource: Serialize + de::DeserializeOwned + Send + Sync + 'static {
     }
 }
 
+/// Present each resource once, breaking equal display orders by full path.
+pub(crate) fn ordered_keys<T: Resource>(order: &BTreeMap<Key<T>, i32>) -> Vec<Key<T>> {
+    let mut keys: Vec<_> = order.iter().collect();
+    keys.sort_unstable_by_key(|&(key, order)| (*order, key));
+    keys.into_iter().map(|(key, _)| key.clone()).collect()
+}
+
 /// A persistent library-relative owner directory. The type identifies its family.
 pub struct Key<T: Resource> {
     path: Arc<str>,

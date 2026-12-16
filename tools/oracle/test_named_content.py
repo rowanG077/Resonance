@@ -59,7 +59,7 @@ def mesh(name):
 class NamedContentTests(unittest.TestCase):
     def test_unison_placement_groups_keep_matching_aliases_and_zero_durations(self):
         thrust, other, spell = (f"battle/artes/{name}" for name in ("thrust", "other-thrust", "spell"))
-        placement = dict(matches=thrust, distance=350, duration=65, altitude=0)
+        placement = dict(distance=350, duration=65, altitude=0)
         with tempfile.TemporaryDirectory() as directory:
             root = library(directory)
             write(root, f"{thrust}/action.jsonc", dict(execution=dict(kind="martial", duration=30, recovery=10, events=[])))
@@ -70,7 +70,7 @@ class NamedContentTests(unittest.TestCase):
                         prelude=dict(first_x=-75, spacing=150, camera_eye=[0,200,1500],
                                      camera_target=[0,75,0], color=[64]*3))
             write(root, "battle/unison.jsonc", dict(host=host, members={}, combinations=[], placements={
-                thrust:placement, other:placement, spell:dict(matches=spell, distance=400, duration=0, altitude=200)}))
+                thrust:placement, other:dict(placement, matches=thrust), spell:dict(distance=400, duration=0, altitude=200)}))
             write(root, "bindings/artes.jsonc", {"1":thrust, "210":other, "9":spell})
             matching = {"10":thrust, "216":spell}
             write(root, "bindings/unison-artes.jsonc", matching)

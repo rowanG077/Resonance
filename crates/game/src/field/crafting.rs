@@ -5,7 +5,10 @@ use crate::{
     menu::{DESCRIPTION_FADE_START, Resources, fade_description},
 };
 use anyhow::{Context, Result};
-use resonance_content::{field_audio::ServiceCue, menu_data::crafting::Recipe};
+use resonance_content::{
+    field_audio::ServiceCue,
+    menu_data::crafting::{Recipe, RecipeKey, VendorKey},
+};
 use resonance_events::input::Button;
 use resonance_events::{
     Operation,
@@ -14,6 +17,7 @@ use resonance_events::{
 use std::sync::Arc;
 
 pub const VISIBLE_ROWS: usize = 9;
+pub const INGREDIENTS_PER_PAGE: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Focus {
@@ -26,8 +30,10 @@ pub enum Focus {
 #[derive(Clone)]
 pub struct Crafting {
     pub resources: Arc<Resources>,
-    pub vendor: resonance_content::menu_data::crafting::VendorKey,
+    pub vendor: VendorKey,
+    recipes: Arc<[RecipeKey]>,
     pub row: usize,
+    pub ingredient_page: usize,
     pub first: usize,
     pub scroll: i8,
     pub focus: Focus,
@@ -40,8 +46,8 @@ pub struct Crafting {
     closing: bool,
     description_fade: u8,
     tick: u32,
-    held: [bool; 4],
-    repeat: [DirectionRepeat; 4],
+    held: [bool; 6],
+    repeat: [DirectionRepeat; 6],
 }
 
 impl Crafting {
@@ -51,21 +57,24 @@ impl Crafting {
         next
     }
     pub fn open(
-        vendor: resonance_content::menu_data::crafting::VendorKey,
+        vendor: VendorKey,
         resources: Arc<Resources>,
         operation: Operation,
     ) -> Result<Self> {
-        resources
+        let recipes = resources
             .data
             .crafting
             .vendors
             .get(&vendor)
-            .context("crafting vendor is not prepared")?;
+            .context("crafting vendor is not prepared")?
+            .recipes();
         Ok(Self {
             resources,
             vendor,
+            recipes: recipes.into(),
             operation,
             row: 0,
+            ingredient_page: 0,
             first: 0,
             scroll: 0,
             focus: Focus::Recipes,
@@ -77,12 +86,12 @@ impl Crafting {
             closing: false,
             description_fade: DESCRIPTION_FADE_START,
             tick: 0,
-            held: [false; 4],
+            held: [false; 6],
             repeat: Default::default(),
         })
     }
-    pub fn recipes(&self) -> Vec<resonance_content::menu_data::crafting::RecipeKey> {
-        self.resources.data.crafting.vendors[&self.vendor].recipes()
+    pub fn recipes(&self) -> &[RecipeKey] {
+        &self.recipes
     }
     pub fn selected(&self) -> Option<&Recipe> {
         self.recipes()
@@ -92,6 +101,11 @@ impl Crafting {
     pub fn selected_item(&self) -> Option<u16> {
         self.selected()
             .and_then(|recipe| self.resources.data.item_ui_handle(&recipe.result).ok())
+    }
+    pub fn ingredient_pages(&self) -> usize {
+        self.selected().map_or(0, |recipe| {
+            recipe.ingredients.len().div_ceil(INGREDIENTS_PER_PAGE)
+        })
     }
     fn availability(&self, party: &Party) -> Focus {
         let result = self
@@ -128,10 +142,9 @@ impl Crafting {
             return Ok(None);
         }
         self.scroll = (self.scroll + self.scroll.signum()) % 5;
-        let [_, _, up, down, page_up, page_down] = input.navigation();
-        let navigation = [up, down, page_up, page_down];
+        let navigation = input.navigation();
         let held = navigation.map(|(held, _)| held);
-        let [up, down, page_up, page_down] = std::array::from_fn(|i| {
+        let [left, right, up, down, page_up, page_down] = std::array::from_fn(|i| {
             self.repeat[i].step(
                 held[i],
                 navigation[i].1 || (held[i] && !self.held[i]),
@@ -195,7 +208,15 @@ impl Crafting {
                             self.scroll = 0;
                         }
                         if old != self.row {
+                            self.ingredient_page = 0;
                             cue = Some(if page_up || page_down { Page } else { Navigate });
+                        } else if delta == 0 && left != right {
+                            let pages = self.ingredient_pages();
+                            if pages > 1 {
+                                let step = if left { pages - 1 } else { 1 };
+                                self.ingredient_page = (self.ingredient_page + step) % pages;
+                                cue = Some(Page);
+                            }
                         }
                     }
                     Focus::Confirm { yes } if input.pressed(Button::Accept) => {

@@ -175,14 +175,13 @@ impl Drawing<'_> {
             let item_text = data.item_ui_text(entry.id)?;
             let x = 48. + (row % 2) as f32 * 296.;
             let y = 88. + (row / 2) as f32 * 26. - layout.rows.offset;
-            if item.category != ItemCategory::Unclassified {
-                let rect = self.spec.sprite(Sprite::Items, item.category.index() - 1)?;
+            if let Some(sprite) = self.item_sprite(item.category)? {
                 let alpha = if entry.urgent {
                     blink_opacity(self.tick, 60, 15)
                 } else {
                     1.
                 };
-                self.sprite_rect(rect, [x, y, x + 24., y + 24.], [1., 1., 1., alpha]);
+                self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1., 1., 1., alpha]);
             }
             self.text(
                 &item_text.name,
@@ -190,7 +189,7 @@ impl Drawing<'_> {
                 16.,
                 if entry.recent { 4 } else { WHITE },
             )?;
-            if item.category != ItemCategory::KeyItem {
+            if item.category != ItemCategory::KeyItem || entry.count > 1 {
                 self.text(&format!(":{:2}", entry.count), [x + 220., y], 16., 5)?;
             }
         }
@@ -676,13 +675,12 @@ impl Drawing<'_> {
         item: u16,
         at: [f32; 2],
     ) -> Result<()> {
-        self.equipment_marker_data(
-            menu.resources.as_ref().unwrap(),
-            menu.party(),
-            member,
-            item,
-            at,
-        )
+        let resources = menu.resources.as_ref().unwrap();
+        let key = resources
+            .data
+            .item_ui_key(item)
+            .context("equipment marker item is unavailable")?;
+        self.equipment_marker_data(resources, menu.party(), member, key, at)
     }
 
     pub(super) fn equipment_marker_data(
@@ -690,13 +688,9 @@ impl Drawing<'_> {
         resources: &resonance_game::menu::Resources,
         party: &resonance_events::party::Party,
         member: usize,
-        item: u16,
+        key: &resonance_content::items::Key,
         at: [f32; 2],
     ) -> Result<()> {
-        let key = resources
-            .data
-            .item_ui_key(item)
-            .context("equipment marker item is unavailable")?;
         let definition = resources
             .session
             .items

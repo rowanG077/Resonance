@@ -161,23 +161,7 @@ fn named_menu_edits_retain_ids_order_and_independent_presets() -> Result<()> {
     let vendor = library.native_key::<crafting::Vendor>(1)?;
     let mut changed_shop = files.catalogue::<world_map::Shop>()?.get(&shop)?.clone();
     changed_shop.name = "A merchant".into();
-    changed_shop.stock = [
-        (
-            "third".into(),
-            world_map::Stock {
-                item: item3.clone(),
-                order: 0,
-            },
-        ),
-        (
-            "first".into(),
-            world_map::Stock {
-                item: item1.clone(),
-                order: 1,
-            },
-        ),
-    ]
-    .into();
+    changed_shop.stock = [(item3.clone(), 0), (item1.clone(), 1)].into();
     let selected = files
         .catalogue::<crafting::Vendor>()?
         .get(&vendor)?
