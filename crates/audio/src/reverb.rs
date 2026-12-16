@@ -291,8 +291,10 @@ pub fn mix_studio<S: Copy + Into<i32>>(
         append(&mut output, studio.process([[0; 2]; 3]));
     }
     let audible = output
-        .chunks_exact(2)
-        .rposition(|frame| frame != [0, 0])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rposition(|frame| *frame != [0, 0])
         .map_or(1, |at| at + 1);
     output.truncate((audible * 2).max(length));
     Ok(output)

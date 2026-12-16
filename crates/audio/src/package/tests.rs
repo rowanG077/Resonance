@@ -820,7 +820,14 @@ fn pan_ramp_moves_continuously_and_surround_is_inert_in_stereo() {
         let frames = &actual.1[ramp_start * 2..];
         let middle = crate::volume::frames_from_millis(45).unwrap() as usize;
         assert!(frames[middle * 2] != frames[0] || frames[middle * 2 + 1] != frames[1]);
-        assert!(actual.1.chunks_exact(2).any(|frame| frame[0] != frame[1]));
+        assert!(
+            actual
+                .1
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .any(|frame| frame[0] != frame[1])
+        );
         assert_eq!(
             actual,
             voice_pcm(
@@ -1906,7 +1913,7 @@ fn pitch_sweeps_combine_independently_and_respect_the_playback_limit() {
         wait_ms: 0,
         from_start: false,
     };
-    let steady = render(&mut loaded, vec![high_note.clone(), wait(100)]);
+    let steady = render(&mut loaded, vec![high_note, wait(100)]);
     let swept = render(
         &mut loaded,
         vec![high_note, sweep(SweepSlot::First, 1000, 8), wait(100)],
@@ -2271,7 +2278,9 @@ fn existing_voices_follow_each_control_quantum_without_backdating_pcm() {
         });
         let output = stream.block_envelope(controls).unwrap().unwrap();
         let levels: Vec<i64> = output
-            .chunks_exact(32)
+            .as_chunks::<32>()
+            .0
+            .iter()
             .map(|quantum| {
                 quantum
                     .iter()

@@ -62,7 +62,7 @@ pub struct LayerEntry {
 pub fn layer_entries(bytes: &[u8]) -> Result<impl Iterator<Item = Result<LayerEntry>> + '_> {
     let count = usize::from(read::u16(bytes, 2)?);
     ensure!(bytes.len() == 4 + count * 12, "invalid layer length");
-    Ok(bytes[4..].chunks_exact(12).map(|entry| {
+    Ok(bytes[4..].as_chunks::<12>().0.iter().map(|entry| {
         Ok(LayerEntry {
             object: read::u16(entry, 0)?,
             minimum_key: entry[2],

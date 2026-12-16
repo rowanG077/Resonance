@@ -27,7 +27,7 @@ fn mips_without_zero_alpha_keep_the_ordinary_encoding() -> Result<()> {
         .collect::<Vec<_>>();
     for transparent_mip in [false, true] {
         if transparent_mip {
-            for pixel in levels[1].rgba.chunks_exact_mut(4).step_by(3) {
+            for pixel in levels[1].rgba.as_chunks_mut::<4>().0.iter_mut().step_by(3) {
                 pixel[3] = 0;
             }
         }
@@ -90,7 +90,7 @@ fn bc7_keeps_zero_alpha_and_fully_opaque_textures_in_every_mip() -> Result<()> {
     for opaque in [false, true] {
         if opaque {
             for level in &mut levels {
-                for pixel in level.rgba.chunks_exact_mut(4) {
+                for pixel in level.rgba.as_chunks_mut::<4>().0 {
                     pixel[3] = 255;
                 }
             }
@@ -100,8 +100,10 @@ fn bc7_keeps_zero_alpha_and_fully_opaque_textures_in_every_mip() -> Result<()> {
         for (source, decoded) in levels.iter().zip(crate::texture::ktx2(&encoded)?) {
             for (pixel, (expected, actual)) in source
                 .rgba
-                .chunks_exact(4)
-                .zip(decoded.rgba.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(decoded.rgba.as_chunks::<4>().0)
                 .enumerate()
             {
                 if expected[3] == 0 || opaque {
@@ -151,8 +153,10 @@ fn native_bc7_keeps_authored_mips_and_rgba_fallback() -> Result<()> {
         assert_eq!((decoded.width, decoded.height), (level.width, level.height));
         for (pixel, (actual, expected)) in decoded
             .rgba
-            .chunks_exact(4)
-            .zip(level.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(level.rgba.as_chunks::<4>().0)
             .enumerate()
         {
             for (channel, (&actual, &value)) in actual.iter().zip(expected).enumerate() {

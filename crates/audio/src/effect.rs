@@ -256,7 +256,7 @@ impl Wave {
 
 pub enum Stream {
     Synthesized(crate::sequence::stream::Stream),
-    Wave(WaveStream),
+    Wave(Box<WaveStream>),
 }
 impl Stream {
     pub fn in_synthesizer(effect: impl Into<Prepared>, synth: &Synthesizer) -> Result<Self> {
@@ -264,11 +264,11 @@ impl Stream {
             Prepared::Synthesized(program) => Self::Synthesized(
                 crate::sequence::stream::Stream::in_synthesizer(program, false, synth)?,
             ),
-            Prepared::Wave(recording) => Self::Wave(WaveStream {
+            Prepared::Wave(recording) => Self::Wave(Box::new(WaveStream {
                 recording,
                 synth: synth.clone(),
                 state: Mutex::new(WaveState::default()),
-            }),
+            })),
         })
     }
     pub fn set_shared_controls(&self, controls: [LiveControls; CONTROLS_PER_BLOCK]) -> Result<()> {

@@ -435,8 +435,10 @@ fn battle_payloads(disc: &Path) -> Result<Vec<Vec<u8>>> {
     let mut offsets = usual
         .get(start..end)
         .context("battle sample directory exceeds source")?
-        .chunks_exact(4)
-        .map(|row| u32::from_be_bytes(row.try_into().unwrap()) as usize)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|row| u32::from_be_bytes(*row) as usize)
         .collect::<Vec<_>>();
     let last = offsets
         .iter()

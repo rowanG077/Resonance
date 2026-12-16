@@ -70,7 +70,7 @@ fn check(decoder: MovieDecoder, frames: u32, value: u8, track: u8) {
                     Duration::from_millis(u64::from(count) * 40)
                 );
                 let rgb = [value + count as u8, 17, 201];
-                for pixel in frame.rgba.chunks_exact(4) {
+                for pixel in frame.rgba.as_chunks::<4>().0 {
                     assert_eq!(pixel[3], 255);
                     assert!(
                         pixel.iter().zip(rgb).all(|(&a, b)| a.abs_diff(b) <= 3),

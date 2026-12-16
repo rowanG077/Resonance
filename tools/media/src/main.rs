@@ -115,8 +115,10 @@ fn encode(levels: &[Pixels], format: Format, transfer: Transfer) -> Result<Vec<u
     ensure!(
         levels.iter().zip(&decoded).all(|(a, b)| a
             .rgba
-            .chunks_exact(4)
-            .zip(b.rgba.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(b.rgba.as_chunks::<4>().0)
             .all(|(a, b)| a[3] != 0 || b[3] == 0)),
         "encoding changed zero alpha"
     );

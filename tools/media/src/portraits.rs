@@ -188,7 +188,13 @@ fn difference(a: &Pixels, b: &Pixels) -> Result<(Pixels, usize)> {
     );
     let mut count = 0;
     let mut rgba = Vec::with_capacity(a.rgba.len());
-    for (a, b) in a.rgba.chunks_exact(4).zip(b.rgba.chunks_exact(4)) {
+    for (a, b) in a
+        .rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.rgba.as_chunks::<4>().0)
+    {
         let error = (0..4).map(|i| a[i].abs_diff(b[i])).max().unwrap();
         count += usize::from(error != 0);
         rgba.extend_from_slice(&[error, error, error, 255]);

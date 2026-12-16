@@ -82,11 +82,11 @@ pub(crate) fn validate_playback(
     Ok(())
 }
 
+type CachedSample = (std::sync::Weak<[u8]>, std::sync::Weak<Sample>);
+
 /// Reuses decoding when programs share the same captured FLAC buffer.
 #[derive(Default)]
-pub struct SampleCache(
-    BTreeMap<(usize, u8, u32, u32), (std::sync::Weak<[u8]>, std::sync::Weak<Sample>)>,
-);
+pub struct SampleCache(BTreeMap<(usize, u8, u32, u32), CachedSample>);
 
 impl SampleCache {
     pub fn prune(&mut self) {

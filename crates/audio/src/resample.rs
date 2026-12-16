@@ -17,9 +17,9 @@ impl Coefficients {
             .iter_mut()
             .flatten()
             .flatten()
-            .zip(bytes.chunks_exact(2))
+            .zip(bytes.as_chunks::<2>().0)
         {
-            *value = i16::from_be_bytes(bytes.try_into()?);
+            *value = i16::from_be_bytes(*bytes);
         }
         Ok(Self(tables))
     }
