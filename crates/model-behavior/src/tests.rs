@@ -55,12 +55,7 @@ fn sources(source: &str, model: &ModelPreview) -> BTreeMap<String, String> {
     ])
 }
 fn prepare(source: &str, model: &ModelPreview) -> Result<PreparedBehavior> {
-    PreparedBehavior::prepare(
-        &mut PreparationCache::default(),
-        &sources(source, model),
-        &binding(),
-        model,
-    )
+    PreparedBehavior::prepare(&sources(source, model), &binding(), model)
 }
 
 #[test]
@@ -127,18 +122,17 @@ fn names_resolve_body_and_outline_and_each_evaluation_starts_without_overrides()
 }
 
 #[test]
-fn immutable_sources_reuse_programs_and_missing_names_fail_when_requested() -> Result<()> {
+fn fresh_preparations_resolve_nodes_again_and_preserve_running_programs() -> Result<()> {
     let source = "script model; use model; use std::nodes; use game::story;
         pub fn apply() { if story::flag(147) { model::node(nodes::Tail); } }";
     let model = preview(0.);
     let mut sources = sources(source, &model);
-    let mut cache = PreparationCache::default();
-    let first = PreparedBehavior::prepare(&mut cache, &sources, &binding(), &model)?;
-    let reused = PreparedBehavior::prepare(&mut cache, &sources, &binding(), &model)?;
-    assert!(Arc::ptr_eq(&first.module, &reused.module));
+    let first = PreparedBehavior::prepare(&sources, &binding(), &model)?;
+    let next = PreparedBehavior::prepare(&sources, &binding(), &model)?;
+    assert!(!Arc::ptr_eq(&first.program, &next.program));
     let mut different = model.clone();
     different.parts[0].scene.bone_names[1] = "wings".into();
-    let changed = PreparedBehavior::prepare(&mut cache, &sources, &binding(), &different)?;
+    let changed = PreparedBehavior::prepare(&sources, &binding(), &different)?;
     assert_eq!(changed.evaluate(|_| false)?, PoseOverrides::default());
     let error = changed.evaluate(|_| true).unwrap_err().to_string();
     assert!(error.contains("unknown or ambiguous model node"), "{error}");
@@ -147,7 +141,7 @@ fn immutable_sources_reuse_programs_and_missing_names_fail_when_requested() -> R
         "{error}"
     );
     sources.remove("std::nodes");
-    assert!(PreparedBehavior::prepare(&mut cache, &sources, &binding(), &model).is_err());
+    assert!(PreparedBehavior::prepare(&sources, &binding(), &model).is_err());
     assert_eq!(first.evaluate(|_| false)?, PoseOverrides::default());
     Ok(())
 }

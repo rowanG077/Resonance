@@ -287,12 +287,13 @@ mod tests {
             }
         }
         let sources = resonance_script_content::modules();
-        let services = crate::authored::FieldServices::prepare(
-            &mut Default::default(),
-            &sources,
-            &mut Resources(library.clone()),
-        )
-        .unwrap();
+        let services =
+            crate::authored::FieldServices::prepare(&sources, &mut Resources(library.clone()))
+                .unwrap();
+        assert!(Arc::ptr_eq(
+            services.memory_tutorial.program(),
+            services.memory_unlock.program()
+        ));
         let program = Arc::new(
             symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap(),
         );

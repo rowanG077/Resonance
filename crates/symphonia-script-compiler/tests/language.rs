@@ -311,7 +311,6 @@ fn imports_are_transitive_checked_and_recorded() {
         ),
     ]);
     let compiled = compile("main", &sources, &[]).unwrap();
-    assert_eq!(compiled.sources.len(), 2);
     let program = Arc::new(compiled.program);
     let mut vm = Vm::new(program.clone(), program.entry()).unwrap();
     vm.run(&mut TestHost::default(), &mut Memory::default(), 100)

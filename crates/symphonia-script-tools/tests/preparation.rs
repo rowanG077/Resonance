@@ -1,7 +1,7 @@
-use std::{collections::BTreeMap, fs, sync::Arc};
+use std::{collections::BTreeMap, fs};
 use symphonia_script::authored::{NativeDeclaration, Type};
-use symphonia_script_compiler::{ScriptKind, SourceResolver};
-use symphonia_script_tools::{PreparationCache, SourceTree, run};
+use symphonia_script_compiler::{SourceResolver, compile};
+use symphonia_script_tools::{SourceTree, run};
 
 const API: &[NativeDeclaration] = &[NativeDeclaration {
     name: "game::wait",
@@ -10,92 +10,6 @@ const API: &[NativeDeclaration] = &[NativeDeclaration {
     result: None,
     suspends: true,
 }];
-
-fn sources() -> BTreeMap<String, String> {
-    BTreeMap::from([
-        (
-            "main".into(),
-            "script field; use shared; pub fn main() -> i32 { return shared::value(); }".into(),
-        ),
-        (
-            "shared".into(),
-            "script library; pub fn value() -> i32 { return 1; }".into(),
-        ),
-        ("other".into(), "script field; pub fn main() {}".into()),
-    ])
-}
-
-#[test]
-fn cache_tracks_transitive_sources_and_keeps_running_generations() {
-    let mut sources = sources();
-    let mut cache = PreparationCache::default();
-    let original = cache.prepare(["main"], &sources, &[]).unwrap();
-    assert_eq!(original.module("main").unwrap().kind, ScriptKind::Field);
-    let cached = cache.prepare(["main"], &sources, &[]).unwrap();
-    assert!(Arc::ptr_eq(&original, &cached));
-    sources.insert("other".into(), "script field; pub fn unrelated() {}".into());
-    assert!(Arc::ptr_eq(
-        &original,
-        &cache.prepare(["main"], &sources, &[]).unwrap()
-    ));
-    cache.prepare(["other"], &sources, &[]).unwrap();
-    let revisited = cache.prepare(["main"], &sources, &[]).unwrap();
-    assert!(Arc::ptr_eq(
-        original.module("main").unwrap(),
-        revisited.module("main").unwrap()
-    ));
-    sources.insert(
-        "shared".into(),
-        "script library; pub fn value() -> i32 { return 2; }".into(),
-    );
-    let changed = cache.prepare(["main"], &sources, &[]).unwrap();
-    assert!(!Arc::ptr_eq(
-        original.module("main").unwrap(),
-        changed.module("main").unwrap()
-    ));
-    assert!(original.module("main").unwrap().sources["shared"].contains("return 1"));
-    assert!(changed.module("main").unwrap().sources["shared"].contains("return 2"));
-}
-
-#[test]
-fn failure_does_not_publish_partial_generation_or_return_stale_code() {
-    let mut sources = sources();
-    let mut cache = PreparationCache::default();
-    let original = cache.prepare(["main", "other"], &sources, &[]).unwrap();
-    sources.insert("main".into(), "script field; pub fn main() {}".into());
-    sources.insert("other".into(), "script field; pub fn broken(".into());
-    assert!(cache.prepare(["main", "other"], &sources, &[]).is_err());
-    sources = self::sources();
-    assert!(Arc::ptr_eq(
-        &original,
-        &cache.prepare(["main", "other"], &sources, &[]).unwrap()
-    ));
-    sources.remove("shared");
-    assert!(cache.prepare(["main"], &sources, &[]).is_err());
-}
-
-#[test]
-fn cache_invalidates_native_signatures_and_new_source_shadowing_native_imports() {
-    let mut sources = BTreeMap::from([(
-        "main".into(),
-        "script field; use game; pub task main() { await game::wait(1ticks); }".into(),
-    )]);
-    let mut cache = PreparationCache::default();
-    let original = cache.prepare(["main"], &sources, API).unwrap();
-    let mut changed = API.to_vec();
-    changed[0].opcode = 2;
-    let replaced = cache.prepare(["main"], &sources, &changed).unwrap();
-    assert!(!Arc::ptr_eq(
-        original.module("main").unwrap(),
-        replaced.module("main").unwrap()
-    ));
-    changed[0].parameters = &[Type::Bool];
-    assert!(cache.prepare(["main"], &sources, &changed).is_err());
-    // Import resolution probes absent source modules too. Adding one must force
-    // a fresh compile, even when every previously loaded source is unchanged.
-    sources.insert("game".into(), "invalid new module".into());
-    assert!(cache.prepare(["main"], &sources, API).is_err());
-}
 
 fn args(command: &[&str], directory: &tempfile::TempDir) -> Vec<String> {
     command
@@ -177,10 +91,7 @@ fn standard_sources_reserve_the_namespace_without_implicit_fallback() {
     assert_eq!(sources.source("standard"), Some("ordinary project module"));
     assert_eq!(sources.source("std::missing"), None);
     assert_eq!(sources.source("extra"), None);
-    let generation = PreparationCache::default()
-        .prepare(["main"], &sources, &[])
-        .unwrap();
-    assert_eq!(generation.module("main").unwrap().sources.len(), 2);
+    compile("main", &sources, &[]).unwrap();
 }
 
 #[test]

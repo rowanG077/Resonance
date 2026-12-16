@@ -5,9 +5,9 @@ use resonance_content::{
     model_preview::ModelPreview,
 };
 use std::{collections::BTreeMap, sync::Arc};
+use symphonia_script::Program;
 use symphonia_script::authored::{NativeDeclaration, Type};
 use symphonia_script_compiler::{ScriptKind, SourceResolver};
-use symphonia_script_tools::{PreparationCache, PreparedModule};
 use symphonia_script_vm::{Host, Memory, NativeBindings, NativeResult, RunEvent, Vm};
 
 const NODE: Type = Type::Handle("model::Node");
@@ -130,7 +130,7 @@ pub fn node_names(bones: &[String]) -> Vec<String> {
 
 #[derive(Debug, Clone)]
 pub struct PreparedBehavior {
-    module: Arc<PreparedModule>,
+    program: Arc<Program>,
     entry: u32,
     nodes: Vec<Vec<Node>>,
     elevation: f32,
@@ -138,19 +138,14 @@ pub struct PreparedBehavior {
 impl PreparedBehavior {
     /// Resolve interned node names once; native calls then use indexed handles.
     pub fn prepare(
-        cache: &mut PreparationCache,
         sources: &impl SourceResolver,
         binding: &ModelBehaviorBinding,
         preview: &ModelPreview,
     ) -> Result<Self> {
         binding.validate()?;
         preview.validate()?;
-        let generation =
-            cache.prepare([binding.module.as_str()], sources, &native_declarations())?;
-        let module = generation
-            .module(&binding.module)
-            .context("missing prepared behavior module")?
-            .clone();
+        let module =
+            symphonia_script_compiler::compile(&binding.module, sources, &native_declarations())?;
         ensure!(
             module.kind == ScriptKind::Model,
             "model behavior requires `script model;`"
@@ -212,7 +207,7 @@ impl PreparedBehavior {
             .collect();
         let entry = function.entry;
         Ok(Self {
-            module,
+            program: Arc::new(module.program),
             entry,
             nodes,
             elevation: preview.elevation,
@@ -224,7 +219,6 @@ impl PreparedBehavior {
         let mut host = ModelHost {
             nodes: &self.nodes,
             names: &self
-                .module
                 .program
                 .authored()
                 .context("expected authored model behavior")?
@@ -233,11 +227,11 @@ impl PreparedBehavior {
             flags: &flags,
             pose: Default::default(),
         };
-        let mut vm = Vm::new(self.module.program.clone(), self.entry)?;
+        let mut vm = Vm::new(self.program.clone(), self.entry)?;
         let outcome = vm
             .run(&mut host, &mut Memory::default(), INSTRUCTION_BUDGET)
             .map_err(|error| {
-                let location = self.module.program.authored().and_then(|m| {
+                let location = self.program.authored().and_then(|m| {
                     m.locations
                         .range(..=error.pc)
                         .next_back()
@@ -258,10 +252,6 @@ impl PreparedBehavior {
             "model behavior unexpectedly suspended"
         );
         Ok(host.pose)
-    }
-
-    pub fn module(&self) -> &PreparedModule {
-        &self.module
     }
 }
 

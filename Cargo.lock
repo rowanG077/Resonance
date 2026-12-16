@@ -4784,7 +4784,6 @@ dependencies = [
  "symphonia-constants",
  "symphonia-script",
  "symphonia-script-compiler",
- "symphonia-script-tools",
  "symphonia-script-vm",
  "tempfile",
 ]
@@ -4870,7 +4869,6 @@ dependencies = [
  "resonance-content",
  "symphonia-script",
  "symphonia-script-compiler",
- "symphonia-script-tools",
  "symphonia-script-vm",
 ]
 
@@ -4942,7 +4940,6 @@ dependencies = [
  "sha2",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-tools",
  "tempfile",
  "time",
  "toml",
