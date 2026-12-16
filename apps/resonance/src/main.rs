@@ -22,6 +22,9 @@ struct Args {
     /// Check metadata, patch scripts and links without launching. Optionally explain one asset.
     #[arg(long, value_name = "ASSET_PATH", conflicts_with_all = ["checkpoint", "record_music", "record_playthrough"])]
     check_mods: Option<Option<String>>,
+    /// Loop a battle particle effect by resource key. R reloads, Space pauses, arrows step.
+    #[arg(long, value_name = "KEY", conflicts_with_all = ["checkpoint", "check_mods", "record_music", "record_playthrough"])]
+    preview_effect: Option<String>,
     /// Directory for player saves.
     #[arg(long)]
     save_directory: Option<PathBuf>,
@@ -208,6 +211,9 @@ fn run(mut args: Args) -> anyhow::Result<()> {
         silent = args.silent, paranoid = args.paranoid, capture = ?args.capture,
         "Launch options"
     );
+    if let Some(key) = args.preview_effect {
+        return resonance_presentation::preview_effect(args.assets, args.mods, key);
+    }
     // Keep the fixture and default save slots alive for this run only. The
     // ordinary checkpoint loader then owns rendering, audio and flight input.
     let _playground = if args.test_overworld {

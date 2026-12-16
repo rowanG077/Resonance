@@ -457,7 +457,7 @@ pub struct RenderTrail {
     pub textures: Vec<Option<(UiTexture, Sampler)>>,
 }
 
-pub(super) fn effects(
+pub fn effects(
     resource: ResourceId,
     source: &Arc<SourceBank>,
     programs: &[u16],

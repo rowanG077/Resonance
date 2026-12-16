@@ -41,7 +41,7 @@ impl LoadedTexture {
     fn load(
         spec: Texture,
         pages: impl IntoIterator<Item = usize>,
-        server: &AssetServer,
+        load_image: &mut impl FnMut(&str) -> Result<Handle<Image>>,
     ) -> Result<Self> {
         let images = pages
             .into_iter()
@@ -50,13 +50,7 @@ impl LoadedTexture {
                     .images
                     .get(page)
                     .context("particle texture page missing")?;
-                let handle = server
-                    .load_builder()
-                    .with_settings(|settings: &mut ImageLoaderSettings| {
-                        settings.sampler = ImageSampler::linear();
-                    })
-                    .load(image.path.clone());
-                Ok((page, handle))
+                Ok((page, load_image(&image.path)?))
             })
             .collect::<Result<_>>()?;
         Ok(Self { spec, images })
@@ -226,6 +220,22 @@ impl Effects {
         server: &AssetServer,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
+        Self::load_with(banks, wings, diagnostics, |path| {
+            Ok(server
+                .load_builder()
+                .with_settings(|settings: &mut ImageLoaderSettings| {
+                    settings.sampler = ImageSampler::linear();
+                })
+                .load(path.to_owned()))
+        })
+    }
+
+    pub(super) fn load_with(
+        banks: Vec<RenderEffect>,
+        wings: Option<&ModelAccessory>,
+        diagnostics: Diagnostics,
+        mut load_image: impl FnMut(&str) -> Result<Handle<Image>>,
+    ) -> Result<Self> {
         let mut prepared = BTreeMap::new();
         for bank in banks {
             if !bank
@@ -279,7 +289,7 @@ impl Effects {
                                 LoadedTexture::load(
                                     spec,
                                     wanted.get(&(slot, index)).into_iter().flatten().copied(),
-                                    server,
+                                    &mut load_image,
                                 )
                             })
                             .collect::<Result<_>>()?;
@@ -316,7 +326,7 @@ impl Effects {
                 .map(|palette| spec.palette_image(0, palette))
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?;
-            let texture = LoadedTexture::load(spec, pages, server)?;
+            let texture = LoadedTexture::load(spec, pages, &mut load_image)?;
             ensure!(
                 prepared
                     .insert(
@@ -382,8 +392,7 @@ impl Effects {
         &mut self,
         commands: &mut Commands,
         mesh: &Handle<Mesh>,
-        surfaces: &mut Assets<TitleSurface>,
-        images: &mut Assets<Image>,
+        (surfaces, images): (&mut Assets<TitleSurface>, &mut Assets<Image>),
         sampled: &mut SampledImages,
         resident: Option<&resident::ResidentBindings>,
         report: &mut gpu::Report,
@@ -1075,8 +1084,7 @@ mod tests {
         encounter.prepare(
             &mut world.commands(),
             &mesh,
-            &mut surfaces,
-            &mut images,
+            (&mut surfaces, &mut images),
             &mut sampled,
             Some(&resident),
             &mut gpu::Report::default(),
@@ -1096,8 +1104,7 @@ mod tests {
         encounter.prepare(
             &mut world.commands(),
             &mesh,
-            &mut surfaces,
-            &mut images,
+            (&mut surfaces, &mut images),
             &mut sampled,
             Some(&resident),
             &mut gpu::Report::default(),

@@ -17,7 +17,7 @@ use anyhow::{Context, Result, ensure};
 pub use preparation::{PrepareOptions, PreparedEnemyMember, PreparedPartyMember};
 pub use render::{
     AccessoryStyle, ModelAccessory, RenderEffect, RenderInstances, RenderModel, RenderTrail,
-    TargetAnchor,
+    TargetAnchor, effects as render_effects,
 };
 use resonance_content::{
     battle_formation::Settings,
