@@ -49,16 +49,7 @@ impl Converter {
         let installed = if mods.is_empty() {
             original.clone()
         } else {
-            Library::open_paths(assets, &mods).with_context(|| {
-                if let Some(path) = mods.iter().find(|path| {
-                    path.ends_with("000100-ghost-wolf")
-                        && path.join(".resonance-arte-mod").symlink_metadata().is_ok_and(|m| m.is_file())
-                }) {
-                    format!("move the old Ghost Wolf directory {} outside the mods directory and reimport to install the current version", path.display())
-                } else {
-                    "open installed mods for save validation".to_owned()
-                }
-            })?
+            Library::open_paths(assets, &mods).context("open installed mods for save validation")?
         };
         let mut snapshot = installed.snapshot();
         preparation::records(&mut snapshot, &|| false)?;

@@ -61,7 +61,10 @@ source formatting or roll back failed writes. Keep authored mods outside its out
 Full imports also install the bundled [Ghost Wolf mod](../mods/ghost-wolf/README.md)
 in `local/mods/000100-ghost-wolf`, which the game loads automatically. Use
 `--mods-directory DIRECTORY` on both executables to choose another mods directory.
-The importer leaves a nonempty Ghost Wolf directory intact, including your edits.
+The importer preserves an existing installation. For the older generated JSON
+format, both a full import and `migrate-saves` first archive the complete mod
+in `.before-ghost-wolf-*/000100-ghost-wolf` under the mods directory and install
+the current version. The importer prints the backup path for recovering edits.
 To install the bundled version again, move that directory outside the mods
 directory before importing. The example guide covers editing the resource
 documents, patches and animation directly.

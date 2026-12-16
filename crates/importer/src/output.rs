@@ -404,7 +404,7 @@ pub(crate) fn inspect(path: &Path) -> Result<()> {
     inspect_files(path, &mut |_| {})
 }
 
-fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path)) -> Result<()> {
+pub(super) fn inspect_files(path: &Path, visit: &mut impl FnMut(&Path)) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
         !metadata.file_type().is_symlink() && (metadata.is_file() || metadata.is_dir()),
