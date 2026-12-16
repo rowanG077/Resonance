@@ -2,10 +2,17 @@
 use super::super::loading::Cache;
 use super::*;
 use resonance_content::prepared::Files;
+use resonance_content::session::GameText;
 use std::collections::BTreeSet;
 mod preparation;
 #[cfg(test)]
 mod tests;
+
+#[derive(Default)]
+pub(crate) struct FieldState<'a> {
+    pub assets: &'a [symphonia_script::authored::AssetReference],
+    pub party: Option<&'a resonance_events::party::Party>,
+}
 
 #[derive(Clone)]
 pub(crate) struct FieldPackage {
@@ -13,8 +20,7 @@ pub(crate) struct FieldPackage {
     pub assets: FieldAssets,
     pub data: Arc<resonance_content::session::SessionData>,
     pub program: resonance_game::field::PreparedProgram,
-    messages: Arc<[symphonia_script::message::Message]>,
-    text: Arc<resonance_content::session::GameText>,
+    text: Arc<GameText>,
     pub skits: Arc<resonance_content::skit::SkitCatalog>,
     effects: resonance_content::effect::FieldEffects,
     pub audio: Arc<super::super::field_audio::Assets>,
@@ -25,11 +31,6 @@ pub(crate) struct FieldPackage {
     movies: BTreeSet<resonance_content::movie::Key>,
 }
 
-pub(crate) struct PreparedScripts {
-    pub(crate) assets: Vec<symphonia_script::authored::AssetReference>,
-    pub(crate) authored: Option<resonance_game::authored::FieldEvent>,
-    pub(crate) services: Arc<resonance_game::authored::FieldServices>,
-}
 impl FieldPackage {
     pub fn prepare(
         root: &Path,
@@ -74,8 +75,7 @@ impl FieldPackage {
             cancelled,
             diagnostics,
             &mut |_, _| Ok(()),
-            &[],
-            None,
+            FieldState::default(),
         )
     }
 
@@ -87,15 +87,15 @@ impl FieldPackage {
         cancelled: impl Fn() -> bool + Sync,
         diagnostics: resonance_content::diagnostics::Diagnostics,
         captured: &mut dyn FnMut(&resonance_content::library::Snapshot, &FieldAssets) -> Result<()>,
-        state_assets: &[symphonia_script::authored::AssetReference],
-        party: Option<&resonance_events::party::Party>,
+        FieldState {
+            assets: state_assets,
+            party,
+        }: FieldState<'_>,
     ) -> Result<Self> {
         use resonance_content::{field::document, preparation, skit};
         let common = cache.common.get().cloned();
         let mut snapshot = cache.snapshot(library)?;
-        // Adjacent fields share most inputs. The departing field still owns its
-        // captured bytes while its successor is prepared; nothing else keeps them.
-        // Edited files are therefore only guaranteed to be reread after a restart.
+        // Adjacent fields can share media. Each preparation reads scripts afresh.
         if let Some(files) = cache.previous.upgrade().filter(|files| {
             files
                 .library()
@@ -104,46 +104,21 @@ impl FieldPackage {
             snapshot.reuse(files)?;
         }
         let definition = document::Definition::read(&mut snapshot, field)?;
-        let (sources, skits) = match &common {
+        let (skits, data, text) = match &common {
             Some(common) => (
-                definition
-                    .entry
-                    .as_ref()
-                    .map(|_| preparation::scripts(&mut snapshot, &cancelled))
-                    .transpose()?,
                 common.skits.clone(),
+                common.data.clone(),
+                common.text.clone(),
             ),
             None => {
-                let sources = preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
+                preparation::records(&mut snapshot, &cancelled)?;
+                preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
                 preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-                (
-                    Some(sources),
-                    Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?),
-                )
-            }
-        };
-        let PreparedScripts {
-            authored,
-            services,
-            assets: script_assets,
-        } = Self::prepare_from_sources(
-            definition.entry.as_ref(),
-            library,
-            sources.as_ref(),
-            cache,
-            common.as_deref(),
-            |path| {
-                ensure!(!cancelled(), "field script preparation cancelled");
-                snapshot.read(path, preparation::ASSET_LIMIT)
-            },
-        )?;
-        let (data, text) = match &common {
-            Some(common) => (common.data.clone(), common.text.clone()),
-            None => {
+                let skits = Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?);
                 let files = Files::capture_snapshot(&snapshot, &cancelled, diagnostics.clone())?;
                 let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
                 let text = Arc::new(data.game_text(files.diagnostics())?);
-                (data, text)
+                (skits, data, text)
             }
         };
         let initial_party;
@@ -157,7 +132,6 @@ impl FieldPackage {
         let mut models = crate::field_view::party_costume_keys(party, library)?;
         for asset in state_assets
             .iter()
-            .chain(&script_assets)
             .filter(|asset| asset.family == "field_model")
         {
             models.insert(document::ModelKey::new(asset.key.clone())?);
@@ -165,50 +139,47 @@ impl FieldPackage {
         let mut publish = |snapshot: &mut resonance_content::library::Snapshot,
                            assets: &mut FieldAssets| {
             for model in &models {
-                let handle =
-                    u32::try_from(library.catalogue::<document::Model>()?.resolve(model)?)?;
-                if !assets.actors.iter().any(|actor| actor.resource == handle) {
-                    let actors = document::Actors::capture_resource(
-                        snapshot,
-                        assets,
-                        &document::ResourceSelection::Model {
-                            model: model.clone(),
-                            binding: None,
-                        },
-                        &cancelled,
-                    )?;
-                    assets.actors.extend(actors);
-                }
+                document::script::capture_model(snapshot, assets, model, &cancelled)?;
             }
             captured(snapshot, assets)
         };
         let self::preparation::Captured {
             mut snapshot,
             definition,
-            assets,
+            mut assets,
             mut audio,
             program,
+            scripts,
         } = self::preparation::capture(
             snapshot,
-            field,
-            definition,
-            common.as_ref().and_then(|common| common.field.as_ref()),
-            &mut cache.audio,
+            (field, definition),
+            cache,
+            &text,
             &diagnostics,
             &cancelled,
             &mut publish,
         )?;
 
-        cache.audio.augment_named(
-            &mut audio,
-            script_assets
-                .iter()
-                .chain(state_assets.iter().filter(|asset| asset.family == "sound")),
-            &mut snapshot,
-            &cancelled,
-        )?;
+        let self::preparation::Scripts {
+            authored,
+            services,
+            assets: script_assets,
+        } = scripts;
+        let references = script_assets.iter().chain(state_assets);
+        // Existing members use their current outfit, prepared above.
+        let scene_references = references.clone().filter(|asset| {
+            asset.family != "character"
+                || !party
+                    .members
+                    .iter()
+                    .any(|member| member.character.as_str() == asset.key)
+        });
+        document::script::capture(&mut snapshot, &mut assets, scene_references, &cancelled)?;
+        cache
+            .audio
+            .augment_named(&mut audio, references.clone(), &mut snapshot, &cancelled)?;
         let mut movies = definition.movies.clone();
-        for asset in &script_assets {
+        for asset in references {
             if asset.family == "movie" {
                 movies.insert(resonance_content::movie::Key::new(asset.key.clone())?);
             }
@@ -216,10 +187,11 @@ impl FieldPackage {
         let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
         cache.previous = Arc::downgrade(&files);
 
-        let effects = files
+        let mut effects = files
             .document::<resonance_content::field::settings::Settings>(&assets.effects)?
             .effects
             .clone();
+        effects.include_particles(&files)?;
         let attachments =
             resonance_game::field::attachments::prepare(&assets, |path| files.read(path))?;
 
@@ -227,10 +199,7 @@ impl FieldPackage {
         Ok(Self {
             graphics: Default::default(),
             text,
-            program,
-            messages: files
-                .json_or_default::<Vec<_>>(assets.messages.as_deref())?
-                .into(),
+            program: resonance_game::field::PreparedProgram::new(program),
             assets,
             data,
             skits,
@@ -241,46 +210,6 @@ impl FieldPackage {
             services,
             attachments,
             movies,
-        })
-    }
-
-    pub(crate) fn prepare_from_sources(
-        entry: Option<&resonance_content::field::document::EntryTask>,
-        namespace: &resonance_content::library::Library,
-        sources: Option<&std::collections::BTreeMap<String, String>>,
-        cache: &mut Cache,
-        common: Option<&crate::loading::startup::Common>,
-        read: impl FnMut(&str) -> Result<Arc<[u8]>>,
-    ) -> Result<PreparedScripts> {
-        let mut resources = ScriptResources::new(namespace, read);
-        let services = match common {
-            Some(common) => common.services.clone(),
-            None => Arc::new(resonance_game::authored::FieldServices::prepare(
-                &mut cache.service_scripts,
-                sources.context("field service sources were not captured")?,
-                &mut resources,
-            )?),
-        };
-        let authored = entry
-            .map(|entry| {
-                resonance_game::authored::FieldEvent::prepare(
-                    &mut cache.service_scripts,
-                    entry,
-                    sources.context("field entry sources were not captured")?,
-                    &mut resources,
-                )
-            })
-            .transpose()?;
-        let mut assets = common.map_or_else(Vec::new, |common| common.script_assets.clone());
-        for asset in resources.assets {
-            if !assets.contains(&asset) {
-                assets.push(asset);
-            }
-        }
-        Ok(PreparedScripts {
-            assets,
-            authored,
-            services,
         })
     }
 
@@ -299,11 +228,13 @@ impl FieldPackage {
     ) -> Result<(FieldSession, Option<FieldCheckpoint>)> {
         let entry = checkpoint
             .clone()
-            .entry(&self.assets, self.data.clone(), available_fields)?;
+            .entry(&self.assets, self.data.clone(), available_fields)
+            .context(UnplayablePosition)?;
         let kind = entry.kind;
         let mut field = self.enter(entry)?;
         let restored = if kind == resonance_game::field::EntryKind::Restore {
-            initialize_checkpoint(&mut field, checkpoint, &self.data)?;
+            initialize_checkpoint(&mut field, checkpoint, &self.data)
+                .context(UnplayablePosition)?;
             Some(field.checkpoint()?)
         } else {
             None
@@ -355,29 +286,29 @@ impl FieldPackage {
         entry.attachments = self.attachments.clone();
         entry.available_movies = self.movies.clone();
         entry.menu_files = self.files.clone();
-        let mut field = FieldSession::enter_prepared(
-            &self.program,
-            self.messages.to_vec(),
-            &self.assets,
-            entry,
-        )?;
+        let mut field = FieldSession::enter_prepared(&self.program, &self.assets, entry)?;
         field.set_diagnostics(self.files.diagnostics().clone());
-        field.events.world.voice_durations = self.audio.voice_durations();
-        field.events.world.voice_key_durations = self.audio.voice_key_durations();
+        self.audio.install_voice_clocks(&mut field.events.world);
         Ok(field)
     }
 }
 
-pub(crate) struct ScriptResources<R> {
+pub(crate) struct ScriptResources<'a, R> {
     namespace: resonance_content::library::Library,
-    pub(super) assets: Vec<symphonia_script::authored::AssetReference>,
+    text: Option<&'a GameText>,
+    pub(crate) assets: Vec<symphonia_script::authored::AssetReference>,
     read: R,
     font: Option<resonance_content::font::BitmapFont>,
 }
-impl<R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<R> {
-    pub(crate) fn new(namespace: &resonance_content::library::Library, read: R) -> Self {
+impl<'a, R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<'a, R> {
+    pub(crate) fn new(
+        namespace: &resonance_content::library::Library,
+        text: Option<&'a GameText>,
+        read: R,
+    ) -> Self {
         Self {
             namespace: namespace.clone(),
+            text,
             read,
             font: None,
             assets: Vec::new(),
@@ -385,7 +316,7 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<R> {
     }
 }
 impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
-    for ScriptResources<R>
+    for ScriptResources<'_, R>
 {
     fn asset(&mut self, reference: &resonance_game::authored::AssetReference) -> Result<()> {
         let reference = self
@@ -404,16 +335,13 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
         if self.font.is_none() {
             let (_, font) =
                 resonance_content::font::DialogueArt::select(&self.namespace, &mut self.read)?;
-            let image = crate::texture::decode(
+            // The font grid uses logical coordinates even for a higher-resolution atlas.
+            crate::texture::decode(
                 &font.texture,
                 &Default::default(),
                 bevy::image::CompressedImageFormats::all(),
                 (self.read)(&font.texture)?.to_vec(),
             )?;
-            ensure!(
-                image.width() == font.width && image.height() == font.height,
-                "message font texture dimensions differ"
-            );
             self.font = Some(font.clone());
         }
         let font = self.font.as_ref().unwrap();
@@ -430,19 +358,16 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
         if ty == Type::I32 {
             return self.message("0123456789-");
         }
+        let text = self
+            .text
+            .context("message substitution requires game text")?;
         match ty {
             Type::TextReference {
                 kind: TextReferenceKind::Character,
                 ..
             } => {
-                let names: Vec<_> = self
-                    .namespace
-                    .catalogue::<resonance_content::characters::Entry>()?
-                    .values()
-                    .map(|c| c.name.clone())
-                    .collect();
-                for name in names {
-                    self.message(&name)?;
+                for name in text.characters.values() {
+                    self.message(name)?;
                 }
                 // Saved names accept printable ASCII. Validate the whole rename
                 // alphabet, since an active menu may change a name later.
@@ -452,14 +377,8 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
                 kind: TextReferenceKind::Item,
                 ..
             } => {
-                let names = self
-                    .namespace
-                    .catalogue::<resonance_content::items::Entry>()?
-                    .values()
-                    .map(|item| serde_json::from_value::<String>(item.text["name"].clone()))
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                for name in names {
-                    self.message(&name)?;
+                for name in text.items.values() {
+                    self.message(name)?;
                 }
             }
             _ => anyhow::bail!("unsupported message substitution type {ty:?}"),

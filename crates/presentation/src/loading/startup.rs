@@ -8,8 +8,6 @@ pub(crate) struct Common {
     pub data: Arc<resonance_content::session::SessionData>,
     pub text: Arc<resonance_content::session::GameText>,
     pub skits: Arc<resonance_content::skit::SkitCatalog>,
-    pub services: Arc<resonance_game::authored::FieldServices>,
-    pub script_assets: Vec<symphonia_script::authored::AssetReference>,
     pub battle: Option<Arc<resonance_game::battle::encounter::Common>>,
     pub battle_ui: resonance_content::battle_ui::Art,
     pub field: Option<resonance_content::field::document::Common>,
@@ -20,6 +18,7 @@ pub(crate) struct Common {
 }
 
 impl Common {
+    #[cfg(test)]
     pub(crate) fn audio_owners(&self) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
         self._sounds
             .iter()
@@ -63,7 +62,8 @@ impl Common {
                 })
             });
             let mut snapshot = capture.view();
-            let sources = preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
+            preparation::records(&mut snapshot, &cancelled)?;
+            preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
             preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
             let mut battle_view = capture.view();
             let mut field_view = capture.view();
@@ -123,23 +123,6 @@ impl Common {
                 Default::default()
             };
             profile_span!(end startup_profile);
-            profile_span!(startup_profile = "startup service scripts");
-            let scripts = crate::new_game::FieldPackage::prepare_from_sources(
-                None,
-                &library,
-                Some(&sources),
-                &mut Cache::default(),
-                None,
-                |path| {
-                    anyhow::ensure!(!cancelled(), "shared field preparation cancelled");
-                    snapshot.read(path, preparation::ASSET_LIMIT)
-                },
-            )?;
-            anyhow::ensure!(
-                scripts.authored.is_none(),
-                "common services cannot own field event state"
-            );
-            profile_span!(end startup_profile);
             profile_span!(startup_profile = "startup session and skit programs");
             let world = world
                 .join()
@@ -180,8 +163,6 @@ impl Common {
                 data,
                 text,
                 skits,
-                services: scripts.services,
-                script_assets: scripts.assets,
                 battle,
                 battle_ui,
                 field,
@@ -263,14 +244,16 @@ fn capture_cutins(
 #[derive(Resource)]
 enum Startup {
     Cpu(Task<(Arc<Common>, crate::field_audio::Cache)>),
-    Gpu {
-        ui: Option<crate::field_ui::resident::Warm>,
-        field: Option<super::field::Warm>,
-        battle: Option<crate::battle_view::startup::Warm>,
-        worlds: Option<crate::overworld::warm::Warm>,
-    },
+    Gpu(Box<GpuStartup>),
     Ready,
     Failed,
+}
+
+struct GpuStartup {
+    ui: Option<crate::field_ui::resident::Warm>,
+    field: Option<super::field::Warm>,
+    battle: Option<crate::battle_view::startup::Warm>,
+    worlds: Option<crate::overworld::warm::Warm>,
 }
 
 impl Startup {
@@ -314,7 +297,7 @@ pub(crate) fn ready(world: &World) -> bool {
 
 #[cfg(all(test, feature = "preparation-trace"))]
 pub(crate) fn pipelines_building(world: &World) -> bool {
-    matches!(world.get_resource::<Startup>(), Some(Startup::Gpu { battle: Some(battle), .. }) if battle.pipelines_building())
+    matches!(world.get_resource::<Startup>(), Some(Startup::Gpu(gpu)) if gpu.battle.as_ref().is_some_and(|battle| battle.pipelines_building()))
 }
 
 fn poll_optional<T>(
@@ -383,24 +366,25 @@ fn update(world: &mut World) {
                             None
                         }
                     };
-                    Ok(Startup::Gpu {
+                    Ok(Startup::Gpu(Box::new(GpuStartup {
                         ui,
                         field,
                         battle,
                         worlds,
-                    })
+                    })))
                 }
             },
-            Startup::Gpu {
-                mut ui,
-                mut field,
-                mut battle,
-                mut worlds,
-            } => {
+            Startup::Gpu(mut gpu) => {
+                let GpuStartup {
+                    ui,
+                    field,
+                    battle,
+                    worlds,
+                } = gpu.as_mut();
                 let graphics_ready = super::graphics::update(world)?;
                 poll_optional(
                     world,
-                    &mut field,
+                    field,
                     "startup field graphics",
                     super::field::Warm::update,
                     |world, _| super::field::abort(world),
@@ -411,11 +395,11 @@ fn update(world: &mut World) {
                     .transpose()?
                     .unwrap_or(true)
                 {
-                    ui = None;
+                    *ui = None;
                 }
                 poll_optional(
                     world,
-                    &mut battle,
+                    battle,
                     "startup battle graphics",
                     |battle, world| {
                         let ready = super::graphics::prepare_battle(world, battle)?;
@@ -428,7 +412,7 @@ fn update(world: &mut World) {
                 )?;
                 poll_optional(
                     world,
-                    &mut worlds,
+                    worlds,
                     "startup world",
                     crate::overworld::warm::Warm::update,
                     |world, _| crate::overworld::warm::abort(world),
@@ -444,12 +428,7 @@ fn update(world: &mut World) {
                     );
                     Ok(Startup::Ready)
                 } else {
-                    Ok(Startup::Gpu {
-                        ui,
-                        field,
-                        battle,
-                        worlds,
-                    })
+                    Ok(Startup::Gpu(gpu))
                 }
             }
             state => Ok(state),
@@ -541,12 +520,12 @@ mod tests {
             Startup::Cpu(Task::spawn("startup hold test", |_| {
                 anyhow::bail!("unused result")
             })?),
-            Startup::Gpu {
+            Startup::Gpu(Box::new(GpuStartup {
                 ui: None,
                 field: None,
                 battle: None,
                 worlds: None,
-            },
+            })),
             Startup::Failed,
             Startup::Ready,
         ] {

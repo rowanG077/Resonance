@@ -101,14 +101,15 @@ fn yuan_keeps_his_wings_when_the_departure_script_reuses_their_id() -> Result<()
     })?;
     field.advance_until(FieldSession::player_has_control)?;
     assert!(field.events.trigger(2500, false)?);
+    let local = resonance_content::field::LOCAL_MODEL_RESOURCES.start;
     let mut saw_wings = false;
     let mut saw_duplicate = false;
     let battles = field.replay(|field| {
         if let Some(wings) = field.events.world.actors.get(&90025) {
-            assert_eq!(wings.native_resource, Some(0xffee0002));
+            assert_eq!(wings.native_resource, Some(local + 2));
             saw_wings = true;
             saw_duplicate |= field.events.world.actors.iter().any(|(&id, actor)| {
-                id < 0 && actor.wings.is_some() && actor.native_resource == Some(0xffee0000)
+                id < 0 && actor.wings.is_some() && actor.native_resource == Some(local)
             });
         }
         Ok(field.player_has_control() && mission(field, 0x40) == 10_602_000)
@@ -543,7 +544,16 @@ fn thoda_rocks_stay_paused_and_entrance_ambience_is_prepared() -> Result<()> {
 #[test]
 #[ignore = "requires RESONANCE_TEST_ASSETS"]
 fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
-    use resonance_events::{AudioCommand, input::Buttons, ring::SorcerersRing};
+    use resonance_events::{
+        AudioCommand::Named, NamedAudioCommand::Sound, input::Buttons, ring::SorcerersRing,
+    };
+    use symphonia_constants::EffectId;
+    fn played(field: &Scene, first: usize, effect: EffectId) -> Result<bool> {
+        let expected = field.native_sound(effect.raw().into())?;
+        Ok(field.audio.commands[first..].iter().any(
+            |(_, _, command)| matches!(command, Named(Sound {sound, ..}) if sound == &expected),
+        ))
+    }
     fn cast(field: &mut Scene) -> Result<usize> {
         field.ticks(50, Default::default())?;
         let first = field.audio.commands.len();
@@ -581,14 +591,10 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     field.replay(|scene| {
         Ok(scene.player_has_control() && scene.events.world.event_flags.contains(&155))
     })?;
-    for expected in [246, 384] {
+    for expected in [EffectId::MechanismSignal, EffectId::FireAmbience] {
         ensure!(
-            field.audio.commands[first..]
-                .iter()
-                .any(|(_, _, command)| matches!(command,
-            AudioCommand::Sound { id, .. } | AudioCommand::RepeatSound { id, .. }
-                if *id == expected)),
-            "missing torch or puzzle sound {expected}"
+            played(&field, first, expected)?,
+            "missing torch or puzzle sound {expected:?}"
         );
     }
     // Use the Water Ring in front of the central balance.
@@ -598,16 +604,18 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     actor.position = [-1108., -600., 0.];
     actor.face(180.);
     let first = cast(&mut field)?;
+    let rumble = field.native_sound(EffectId::LowRumble.raw().into())?;
     field.replay(|scene| {
         Ok(scene.player_has_control()
             && scene.audio.commands[first..].iter().any(|(_, _, command)| {
                 matches!(
                     command,
-                    AudioCommand::RepeatSound {
-                        id: 181,
+                    Named(Sound {
+                        sound,
+                        repeat: true,
                         volume: 127,
                         ..
-                    }
+                    }) if sound == &rumble
                 )
             }))
     })?;
@@ -621,9 +629,7 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     field.actor_mut(controlled).position = [-2480., -605., -550.];
     field.ticks(80, Default::default())?;
     ensure!(
-        field.audio.commands[first..]
-            .iter()
-            .any(|(_, _, command)| matches!(command, AudioCommand::Sound { id: 366, .. })),
+        played(&field, first, EffectId::TeleportPadActivation)?,
         "missing west door opening sound"
     );
     let first = field.audio.commands.len();
@@ -633,9 +639,7 @@ fn thoda_balance_keeps_scripted_movement_and_puzzle_audio() -> Result<()> {
     );
     field.replay(|scene| Ok(scene.events.world.field_transition.is_some()))?;
     ensure!(
-        field.audio.commands[first..]
-            .iter()
-            .any(|(_, _, command)| matches!(command, AudioCommand::Sound { id: 367, .. })),
+        played(&field, first, EffectId::TeleportDissolve)?,
         "missing west door passage sound"
     );
     Ok(())

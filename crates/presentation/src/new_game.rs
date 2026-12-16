@@ -7,7 +7,7 @@ use super::audio_output::Player as AudioPlayer;
 use super::{Events, PendingAudio, PendingInput, RunOptions, audio, movie};
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
-pub(super) use fields::{FieldPackage, ScriptResources};
+pub(super) use fields::{FieldPackage, FieldState, ScriptResources};
 use resonance_content::{field::FieldAssets, prepared::Files};
 use resonance_game::field::{FieldCheckpoint, FieldEntry, FieldSession};
 #[cfg(test)]
@@ -69,12 +69,24 @@ pub(super) enum Scene {
     World(Box<super::overworld::Scene>, Arc<super::overworld::Package>),
 }
 
+/// A field can still exist after removing a mod but have different collision
+/// or a setup event that now owns the saved position.
+#[derive(Debug)]
+pub(super) struct UnplayablePosition;
+
+impl std::fmt::Display for UnplayablePosition {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cannot resume at the saved field position")
+    }
+}
+
 pub(super) struct FieldScene {
     pub session: FieldSession,
     pub package: Arc<FieldPackage>,
 }
 
 impl Session {
+    #[cfg(test)]
     pub(super) fn audio_assets(&self) -> &Arc<crate::field_audio::Assets> {
         &self.audio_bank
     }
@@ -128,8 +140,10 @@ impl Session {
             cancelled,
             diagnostics,
             &mut |_, _| Ok(()),
-            &assets,
-            party,
+            FieldState {
+                assets: &assets,
+                party,
+            },
         )?;
         Self::load_prepared(Arc::new(package), saved, preferences)
     }
@@ -151,9 +165,6 @@ impl Session {
             .map_or(&initial.data.initial.start_field, |checkpoint| {
                 &checkpoint.field
             });
-        let opening_sequence = saved
-            .as_ref()
-            .is_none_or(FieldCheckpoint::starts_new_game_plus);
         ensure!(
             &initial.assets.key == field,
             "prepared field differs from session start"
@@ -188,7 +199,8 @@ impl Session {
             package: initial,
         })));
         session.restored_checkpoint = restored_checkpoint;
-        session.opening_sequence = opening_sequence;
+        // A clear save keeps its preferences and lets the Grade Shop decide play time.
+        session.opening_sequence = saved.is_none();
         Ok(session)
     }
 
@@ -324,14 +336,20 @@ impl Session {
 
     pub(super) fn load_world_prepared(
         package: Arc<super::overworld::Package>,
-        saved: resonance_game::overworld::Checkpoint,
+        saved: resonance_game::Checkpoint,
         cache: &mut super::loading::Cache,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
         let world = &package.world;
-        let game = saved.restore(&world.resources, |map, persistent| {
-            world.assets(map, persistent)
-        })?;
+        let game = match saved {
+            resonance_game::Checkpoint::World(saved) => saved
+                .restore(&world.resources, |map, persistent| {
+                    world.assets(map, persistent)
+                })?,
+            resonance_game::Checkpoint::Field(field) => {
+                resonance_game::overworld::Session::recover_field(field, world)?
+            }
+        };
         let entry = media::WorldEntry {
             session: game,
             package,
@@ -683,7 +701,7 @@ fn entry_failed(world: &mut World, scope: &str, error: anyhow::Error) {
 
 /// A fully validated candidate can replace the title only after preparation succeeds.
 pub(super) fn activate(world: &mut World, mut session: Session) {
-    if let Some(preferences) = world.get_resource::<super::config::Preferences>() {
+    if let Some(mut preferences) = world.get_resource_mut::<super::config::Preferences>() {
         let new_game = session.opening_sequence;
         preferences.apply(&mut session, new_game);
     }
@@ -837,7 +855,7 @@ pub(super) fn transition(world: &mut World) {
                 world.resource::<super::loading::Resident>(),
                 world.get_resource::<AssetServer>().cloned(),
                 world.resource::<Session>().events().world.party.clone(),
-                world.resource::<Session>().events().assets()?,
+                world.resource::<Session>().events().persistent_assets()?,
             )?;
             world.insert_resource(pending);
             return Ok(());
@@ -909,7 +927,7 @@ fn transition_world(world: &mut World) {
         let library = files
             .library()
             .context("world transition namespace missing")?;
-        let assets = owner.events().assets()?;
+        let assets = owner.events().persistent_assets()?;
         let models = super::overworld::Package::required_models(
             library,
             owner

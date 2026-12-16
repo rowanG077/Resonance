@@ -1,16 +1,89 @@
 use super::*;
 use resonance_content::{
-    diagnostics::Diagnostics, library::Library, overworld::document, preparation, prepared::Files,
+    diagnostics::Diagnostics,
+    library::{Library, Snapshot},
+    overworld::document,
+    preparation,
+    prepared::Files,
     skit,
 };
+#[cfg(test)]
 use std::path::Path;
+use symphonia_script::authored::AssetReference;
+
+fn capture_scripts(
+    snapshot: &mut Snapshot,
+    package: &resonance_content::overworld::Package,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(game::scripts::Programs, Vec<AssetReference>)> {
+    let scenario = resonance_game::screen_resources::capture_program(
+        snapshot,
+        &package.script,
+        diagnostics,
+        cancelled,
+    )?;
+    let programs = game::scripts::Programs::prepare(
+        scenario,
+        &package.landmarks,
+        &preparation::scripts(snapshot, cancelled)?,
+    )?;
+    let text = if programs.iter().any(|program| {
+        program
+            .authored()
+            .is_some_and(|module| !module.templates.is_empty())
+    }) {
+        Some(resonance_content::session::GameText::load(
+            &Files::capture_snapshot(snapshot, cancelled, diagnostics.clone())?,
+        )?)
+    } else {
+        None
+    };
+    let library = snapshot.library().clone();
+    let mut resources = crate::new_game::ScriptResources::new(&library, text.as_ref(), |path| {
+        snapshot.read(path, preparation::ASSET_LIMIT)
+    });
+    for program in programs.iter() {
+        resonance_game::authored::prepare_resources(program, &mut resources)?;
+    }
+    Ok((programs, resources.assets))
+}
 
 impl Package {
+    /// Entry rules can select models absent from the static world, including
+    /// during cinematics. A new capture needs the complete selection.
+    pub(crate) fn entry_model_request(
+        prepared: &game::Prepared,
+        session: &game::Session,
+        assets: &[AssetReference],
+    ) -> Result<Option<std::collections::BTreeSet<ModelKey>>> {
+        let library = prepared
+            .files
+            .library()
+            .context("world namespace missing")?;
+        let party = session
+            .events
+            .world
+            .party
+            .as_ref()
+            .context("world party missing")?;
+        let mut models = Self::required_models(library, party, assets)?;
+        for (_, appearance) in session.locations.visible(session.travel.state().world) {
+            if let Marker::Model(key) = appearance.marker {
+                models.insert(key);
+            }
+        }
+        let missing = models
+            .iter()
+            .any(|key| !prepared.definition.visuals.models.contains_key(key));
+        Ok(missing.then_some(models))
+    }
+
     /// Visible party choices and actual retained model values select one world media closure.
     pub(crate) fn required_models(
         library: &Library,
         party: &resonance_events::party::Party,
-        assets: &[symphonia_script::authored::AssetReference],
+        assets: &[AssetReference],
     ) -> Result<std::collections::BTreeSet<document::ModelKey>> {
         Self::model_closure(library, Scene::character_models(library, party)?, assets)
     }
@@ -18,7 +91,7 @@ impl Package {
     pub(super) fn model_closure(
         library: &Library,
         selected: BTreeMap<Model, ModelKey>,
-        assets: &[symphonia_script::authored::AssetReference],
+        assets: &[AssetReference],
     ) -> Result<std::collections::BTreeSet<ModelKey>> {
         let mut keys = assets
             .iter()
@@ -29,6 +102,7 @@ impl Package {
         document::model_closure(library, &keys)
     }
 
+    #[cfg(test)]
     pub(crate) fn prepare(
         root: &Path,
         cache: &mut crate::loading::Cache,
@@ -59,11 +133,12 @@ impl Package {
         library: &Library,
         cache: &mut crate::loading::Cache,
         cinematic: Option<&document::cinematics::Key>,
-        state_assets: &[symphonia_script::authored::AssetReference],
+        state_assets: &[AssetReference],
         models: &std::collections::BTreeSet<document::ModelKey>,
         cancelled: impl Fn() -> bool,
         diagnostics: Diagnostics,
     ) -> Result<Self> {
+        let mut snapshot = cache.snapshot(library)?;
         if cinematic.is_none()
             && let Some(world) = cache.common.get().and_then(|common| common.world.as_ref())
             && models
@@ -71,16 +146,31 @@ impl Package {
                 .all(|key| world.world.definition.visuals.models.contains_key(key))
         {
             anyhow::ensure!(!cancelled(), "world preparation cancelled");
-            let mut world = world.clone();
-            cache.audio.augment_named(
-                &mut world.audio,
-                state_assets.iter().filter(|asset| asset.family == "sound"),
-                &mut library.snapshot(),
+            let (programs, references) = capture_scripts(
+                &mut snapshot,
+                &world.world.definition,
+                &diagnostics,
                 &cancelled,
             )?;
-            return Ok(world);
+            let mut audio = world.audio.clone();
+            cache.audio.augment_named(
+                &mut audio,
+                references.iter().chain(state_assets),
+                &mut snapshot,
+                &cancelled,
+            )?;
+            let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
+            let world = game::Prepared::with_scripts(
+                world.world.definition.clone(),
+                files,
+                world.world.resources.clone(),
+                programs,
+            );
+            return Ok(Self {
+                world: Arc::new(world),
+                audio,
+            });
         }
-        let mut snapshot = cache.snapshot(library)?;
         let mut inputs =
             Inputs::capture(&mut snapshot, &mut cache.audio, &cancelled, &diagnostics)?;
         if let Some(key) = cinematic {
@@ -94,7 +184,7 @@ impl Package {
                     .filter_map(|a| a.sound())
                     .chain(scene.dialogue.iter().map(|line| &line.voice))
                 {
-                    let reference = symphonia_script::authored::AssetReference {
+                    let reference = AssetReference {
                         family: "sound".into(),
                         key: key.as_str().into(),
                     };
@@ -106,7 +196,7 @@ impl Package {
             cache
                 .audio
                 .augment_named(&mut inputs.audio, &references, &mut snapshot, &cancelled)?;
-            let mut resources = crate::new_game::ScriptResources::new(library, |path| {
+            let mut resources = crate::new_game::ScriptResources::new(library, None, |path| {
                 snapshot.read(path, preparation::ASSET_LIMIT)
             });
             for line in inputs
@@ -122,12 +212,9 @@ impl Package {
         preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
         preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
         let skits = Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?);
-        cache.audio.augment_named(
-            &mut inputs.audio,
-            state_assets.iter().filter(|asset| asset.family == "sound"),
-            &mut snapshot,
-            &cancelled,
-        )?;
+        cache
+            .audio
+            .augment_named(&mut inputs.audio, state_assets, &mut snapshot, &cancelled)?;
         document::capture_models(
             &mut snapshot,
             &mut inputs.package.visuals.models,
@@ -144,7 +231,7 @@ impl Package {
 pub(crate) struct Inputs {
     package: resonance_content::overworld::Package,
     audio: Arc<crate::field_audio::Assets>,
-    programs: resonance_game::screen_resources::Programs,
+    programs: game::scripts::Programs,
 }
 
 impl Inputs {
@@ -155,25 +242,21 @@ impl Inputs {
         diagnostics: &Diagnostics,
     ) -> Result<Self> {
         let (definition, package) = document::capture(snapshot, cancelled)?;
-        let programs = resonance_game::screen_resources::capture(
-            snapshot,
-            std::iter::once(package.script.as_str()),
-            diagnostics,
-            cancelled,
-        )?;
+        let (programs, references) = capture_scripts(snapshot, &package, diagnostics, cancelled)?;
         let choices = definition.audio.resolve(snapshot)?;
         let environment = definition.audio.environment(snapshot)?;
-        let audio = audio.capture_resolved(
+        let mut assets = audio.capture_resolved(
             &environment,
             choices,
             snapshot,
             diagnostics.clone(),
             cancelled,
         )?;
+        audio.augment_named(&mut assets, &references, snapshot, cancelled)?;
         anyhow::ensure!(!cancelled(), "world preparation cancelled");
         Ok(Self {
             package,
-            audio,
+            audio: assets,
             programs,
         })
     }
@@ -185,14 +268,13 @@ impl Inputs {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Package> {
         anyhow::ensure!(!cancelled(), "world preparation cancelled");
-        let programs = self.programs;
         let fields = files.catalogue()?.clone();
         let world = Arc::new(game::Prepared::from_prepared(
             self.package,
             files,
             skits,
             fields,
-            &programs,
+            self.programs,
         )?);
         anyhow::ensure!(!cancelled(), "world preparation cancelled");
         Ok(Package {
