@@ -73,9 +73,7 @@ fn read_defense(
     read: &mut Reader<'_>,
 ) -> Result<DefenseSystem> {
     read(defense::PATH)?;
-    let value = namespace.document::<DefenseSystem>(defense::PATH)?.clone();
-    value.validate_rules()?;
-    Ok(value)
+    Ok(namespace.document::<DefenseSystem>(defense::PATH)?.clone())
 }
 
 pub mod unison;
@@ -89,9 +87,7 @@ fn read_unison(
     read: &mut Reader<'_>,
 ) -> Result<unison_runtime::Catalogue> {
     read(unison_runtime::PATH)?;
-    let value = namespace.document::<Unison>(unison_runtime::PATH)?.clone();
-    value.validate_links(unison_runtime::PATH, namespace)?;
-    Ok(value)
+    Ok(namespace.document::<Unison>(unison_runtime::PATH)?.clone())
 }
 
 fn read_projectiles(
