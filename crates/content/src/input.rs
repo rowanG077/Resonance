@@ -209,7 +209,6 @@ pub enum StandardAction {
     CameraRight,
     CameraDown,
     CameraUp,
-    #[serde(alias = "run")]
     Walk,
     Perspective,
     Fullscreen,

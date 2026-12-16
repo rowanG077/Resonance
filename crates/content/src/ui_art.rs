@@ -130,7 +130,6 @@ pub mod characters {
                     .iter()
                     .map(|name| Field {
                         name: (*name).into(),
-                        aliases: vec![],
                         ty,
                         optional,
                         flatten: false,

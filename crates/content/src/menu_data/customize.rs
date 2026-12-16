@@ -27,9 +27,7 @@ pub const CUSTOMIZE_OPTIONS: usize = 23;
 )]
 #[serde(rename_all = "snake_case")]
 pub enum GraphicsBackend {
-    /// Configurations saved while OpenGL was supported choose automatically.
     #[default]
-    #[serde(alias = "opengl")]
     Automatic,
     Dx12,
     Vulkan,

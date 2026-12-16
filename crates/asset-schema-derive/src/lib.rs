@@ -7,7 +7,6 @@ use syn::{Data, DeriveInput, Fields, LitStr, Type, parse_macro_input};
 #[derive(Default)]
 struct Attrs {
     rename: Option<String>,
-    aliases: Vec<String>,
     rename_all: Option<String>,
     default: Option<Option<syn::Path>>,
     skip: bool,
@@ -52,7 +51,6 @@ fn attrs(attributes: &[syn::Attribute]) -> syn::Result<Attrs> {
                             _ => result.content = Some(value),
                         }
                     }
-                    "alias" => result.aliases.push(meta.value()?.parse::<LitStr>()?.value()),
                     "default" => result.default = Some(if meta.input.peek(syn::Token![=]) { Some(meta.value()?.parse::<LitStr>()?.parse()?) } else { None }),
                     "with" => result.with = Some(meta.value()?.parse::<LitStr>()?.parse()?),
                     "from" | "try_from" | "into" => {
@@ -194,12 +192,11 @@ fn record_fields(
             quote!(None)
         };
         let flatten = attr.flatten;
-        let aliases = &attr.aliases;
         result.push(quote!({
             let ty = #ty;
             let optional = matches!(graph.get(graph.resolve_alias(ty)).shape, ::symphonia_script::schema::Shape::Option(_));
             let default = #default;
-            ::symphonia_script::schema::Field { name: #name.into(), aliases: vec![#(#aliases.into()),*], ty, optional, flatten: #flatten,
+            ::symphonia_script::schema::Field { name: #name.into(),  ty, optional, flatten: #flatten,
                 default: default.or_else(|| optional.then_some(::serde_json::Value::Null)) }
         }));
     }
@@ -245,10 +242,7 @@ fn derive(input: DeriveInput) -> syn::Result<Tokens> {
                 let fields = data
                     .fields
                     .iter()
-                    .filter_map(|field| match attrs(&field.attrs) {
-                        Ok(a) if a.skip => None,
-                        _ => Some(field),
-                    })
+                    .filter(|field| !attrs(&field.attrs).is_ok_and(|attr| attr.skip))
                     .collect::<Vec<_>>();
                 let [field] = fields.as_slice() else {
                     return Err(syn::Error::new_spanned(
@@ -286,14 +280,13 @@ fn derive(input: DeriveInput) -> syn::Result<Tokens> {
                         attr.rename_all.as_deref(),
                         false,
                     )?);
-                    let aliases = variant_attr.aliases.clone();
                     let untagged = variant_attr.untagged;
                     let shape = payload(&variant.fields, &variant_attr, false)?;
                     variants.push(quote!({
                         let ty = graph.reserve(format!("{}::{}::payload",::std::any::type_name::<Self>(),#rust_name));
                         let shape = #shape;
                         graph.define(ty,shape);
-                        ::symphonia_script::schema::Variant {name:#rust_name.into(),wire:#wire_name.into(),aliases:vec![#(#aliases.into()),*],untagged:#untagged,ty}
+                        ::symphonia_script::schema::Variant {name:#rust_name.into(),wire:#wire_name.into(),untagged:#untagged,ty}
                     }));
                 }
                 quote!(::symphonia_script::schema::Shape::Enum {tag:#tag,variants:vec![#(#variants),*]})
