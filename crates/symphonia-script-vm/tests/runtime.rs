@@ -389,8 +389,7 @@ fn legacy_native_branches_can_leave_the_stack_unchanged_before_a_terminal_expres
     struct NoResult;
     impl Host for NoResult {
         const NATIVES: NativeBindings<Self> =
-            NativeBindings::new()
-                .register(0x66, 0, true, |_, _, _| Ok(NativeResult::LegacyNoResult));
+            NativeBindings::new().register(0x66, 0, true, |_, _, _| Ok(NativeResult::NoStackValue));
     }
     let mut memory = Memory::default();
     memory.write(0x20, Width::S32, 77).unwrap();

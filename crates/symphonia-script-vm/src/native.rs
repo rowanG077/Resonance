@@ -19,7 +19,8 @@ pub struct NativeSignature {
 pub enum NativeResult {
     Continue(Option<i32>),
     Resource(NativeValue),
-    LegacyNoResult,
+    /// An original native branch returns without pushing its declared value.
+    NoStackValue,
     /// Immediate fixed-layout authored result, flattened in declaration order.
     Values(Vec<i32>),
     TypedValues(Vec<NativeValue>),

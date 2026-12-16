@@ -19,6 +19,9 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 pub mod calls;
 
+/// Maximum original-VM resource size admitted by the loader and source tools.
+pub const BINARY_LIMIT: usize = 4 * 1024 * 1024;
+
 /// The first sixteen VM words are temporaries. Story globals start after them
 /// and end at the field-local memory boundary.
 pub const STORY_GLOBALS: std::ops::Range<u16> = 0x40..0x400;
@@ -203,6 +206,7 @@ impl Instruction {
         let n = self.operand;
         match self.encoding.opcode {
             Opcode::Push => Op::Push(n),
+            Opcode::Asset => Op::Asset(n as u32),
             Opcode::Load(width) => Op::Load(n as u16, width),
             Opcode::Argument => Op::Argument,
             Opcode::Calculate => Op::Calculate(n as u8),
@@ -315,6 +319,9 @@ impl Analysis {
 
     /// Native messages in this resource's auxiliary table.
     pub fn messages(&self) -> Result<Vec<crate::message::Message>, crate::message::MessageError> {
+        if self.header.auxiliary_words == 0 {
+            return Ok(Vec::new());
+        }
         let region = self
             .data
             .get(self.header.auxiliary_offset()..)
@@ -533,6 +540,7 @@ pub struct Encoding {
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Opcode {
+    Asset,
     Push,
     Load(Width),
     Argument,
@@ -571,6 +579,9 @@ const fn encoding(
         control,
     }
 }
+// Only linked source programs have an asset bank. Never accept this as a retail opcode.
+pub(crate) const ASSET: Encoding = encoding("asset", 0, 0, Operand::U16, Opcode::Asset);
+
 const RAW_WORD: Encoding = encoding(
     ".word",
     0,
@@ -780,7 +791,7 @@ pub fn decode_at(data: &[u8], pc: u32) -> Result<(Instruction, Vec<Diagnostic>),
 
 fn stack_requirement(instruction: &Instruction) -> (i32, Option<i32>) {
     match instruction.encoding.opcode {
-        Opcode::Push | Opcode::Load(_) => (0, Some(1)),
+        Opcode::Push | Opcode::Asset | Opcode::Load(_) => (0, Some(1)),
         Opcode::BranchFalse => (1, Some(0)),
         Opcode::Calculate => crate::semantics::calculator(instruction.operand as u8)
             .map_or((0, None), |spec| {

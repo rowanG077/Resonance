@@ -1830,7 +1830,7 @@ impl NativeHost<'_> {
                 require(a[0] >= 0, "event flag is outside the session")?;
                 if a[0] >= 2048 {
                     return Ok(if op == NativeCall::TestEventBit {
-                        NativeResult::LegacyNoResult
+                        NativeResult::NoStackValue
                     } else {
                         NativeResult::Continue(None)
                     });

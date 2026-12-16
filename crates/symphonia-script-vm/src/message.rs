@@ -86,7 +86,7 @@ pub fn evaluate_value_with_host(
                 let result = match call(function, &args, memory).map_err(Fault::Host)? {
                     NativeResult::Continue(Some(value)) => NativeValue::Scalar(value),
                     NativeResult::Resource(value) => value,
-                    NativeResult::LegacyNoResult => return Ok(None),
+                    NativeResult::NoStackValue => return Ok(None),
                     _ => return Err(Fault::NativeResult),
                 };
                 memory.write_value(0x20, symphonia_script::Width::S32, &result)?;
