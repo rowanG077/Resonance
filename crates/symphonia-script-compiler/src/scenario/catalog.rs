@@ -16,11 +16,17 @@ pub(super) enum Spelling {
 /// Numeric identities are never inferred from an unrelated equal-valued enum.
 #[derive(Default)]
 pub struct Definitions {
+    pub(super) asset_roots: BTreeMap<&'static str, &'static str>,
     symbols: BTreeMap<Arc<str>, i32>,
     domains: BTreeMap<String, BTreeMap<i32, Arc<str>>>,
 }
 
 impl Definitions {
+    /// Let the content schema disambiguate parameters accepting multiple families.
+    pub fn register_asset_root(&mut self, family: &'static str, root: &'static str) {
+        self.asset_roots.insert(family, root);
+    }
+
     pub fn from_sources(sources: &impl SourceResolver) -> Result<Self, Diagnostic> {
         Self::read(|module| sources.source(module))
     }
