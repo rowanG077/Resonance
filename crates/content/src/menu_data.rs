@@ -166,6 +166,15 @@ pub enum TechniqueUse {
     Revive,
 }
 
+impl TechniqueUse {
+    pub fn targets_all(self) -> bool {
+        matches!(
+            self,
+            Self::Recover { party: true, .. } | Self::Cure { party: true }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
     #[serde(with = "menu_category")]
