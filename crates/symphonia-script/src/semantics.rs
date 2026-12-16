@@ -181,6 +181,9 @@ pub struct NativeProcedure {
     pub arguments: Vec<String>,
     #[serde(default)]
     pub argument_types: Vec<String>,
+    /// Allowed resource families per argument. The content schema disambiguates inline paths.
+    #[serde(default)]
+    pub asset_families: Vec<Vec<String>>,
     #[serde(default)]
     pub result_type: Option<String>,
     #[serde(default = "default_true")]

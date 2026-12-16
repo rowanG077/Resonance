@@ -370,7 +370,7 @@ fn node_position_queries_and_setters_use_local_coordinates_and_preserve_rotation
         );
         for axis in 0..3 {
             code.extend([0x1200, 0x100 + (case * 12 + axis * 4) as u16]);
-            native(&mut code, Call::ReadCoordinateRegister, &[axis as i32]);
+            native(&mut code, Call::ReadResultRegister, &[axis as i32]);
             code.extend([0x3010, 0x3000]);
         }
     }
@@ -1296,7 +1296,7 @@ fn named_nodes_use_the_active_costume_for_visibility_and_attachments() {
         arg(&mut code, 9);
         code.extend([0x1200, 0x100, 0x3000, 0x4000]);
         arg(&mut code, 0);
-        code.push(0x2000 | Call::SetActorAnimation as u16);
+        code.push(0x2000 | Call::SetActorNodeVisibility as u16);
         arg(&mut code, 10);
         arg(&mut code, 9);
         code.extend([0x1200, 0x100, 0x3000, 0x4000]);
@@ -1702,9 +1702,9 @@ fn ex_gem_query_returns_the_equipped_skill_and_updates_only_write_the_slot() {
     native(&mut code, Call::ConfigureExGem, &[1, 1, 1, 2]);
     native(&mut code, Call::ConfigureExGem, &[1, 1, 0, 3]);
     code.extend([0x1200, 0x100]);
-    native(&mut code, Call::ReadCoordinateRegister, &[0]);
+    native(&mut code, Call::ReadResultRegister, &[0]);
     code.extend([0x3010, 0x3000, 0x1200, 0x104]);
-    native(&mut code, Call::ReadCoordinateRegister, &[1]);
+    native(&mut code, Call::ReadResultRegister, &[1]);
     // Retail scripts compare the returned skill key to its numeric selector.
     code.extend([0x0200, 1, 0, 0x3020, 0x3010, 0x3000]);
     native(&mut code, Call::YieldCommand, &[0, 1]);
@@ -4104,10 +4104,7 @@ fn world_entrance_preserves_fog_and_fixed_destination_camera_coordinates() {
             &[43, -2852, 434, -53, -1006, 141, 1, 1],
         ),
         (Call::ConfigureCameraParameters, &[0; 8]),
-        (
-            Call::ConfigureCameraAuxiliary,
-            &[1, 1000, 14000, 150, 130, 130],
-        ),
+        (Call::ConfigureCameraFog, &[1, 1000, 14000, 150, 130, 130]),
         (Call::ChangeField, &[29, -360, -424, 11, 0]),
     ]);
     let events = runtime(
@@ -4543,7 +4540,7 @@ fn sparse_attachments_emit_each_tick_with_affine_parents_fractional_rate_and_pos
             arg(&mut code, value);
         }
         for axis in 0..3 {
-            native(&mut code, Call::ReadCoordinateRegister, &[axis]);
+            native(&mut code, Call::ReadResultRegister, &[axis]);
             code.extend([0x3000, 0x4000]);
         }
         for value in [0, 0, 0, 25, 255, 0, 0, 0] {
@@ -4650,7 +4647,7 @@ fn replacing_the_player_releases_its_script_id_for_scene_spawns() {
         }
         code.extend(script(&[
             (Call::SpawnActor, &[1, 40, 50, 0, 0, 1, 0, 0]),
-            (Call::SelectActor, &[1]),
+            (Call::SetCameraTargetActor, &[1]),
             (Call::MoveActor, &[1, 44, 50, 0, 2]),
         ]));
         let mut events = runtime(program(&code, &[0x20ff]), resources, world);
@@ -4829,15 +4826,15 @@ fn a_full_trigger_table_keeps_running_and_accepts_new_triggers_after_removal() {
 fn touch_metadata_updates_the_first_touch_shape_without_changing_activation() {
     let code = script(&[
         (
-            Call::CreateScriptRecordVariant,
+            Call::CreateConfirmedLineTrigger,
             &[42, 18, 0, 330, 0, 0, 0, 10, 10, 0, 200],
         ),
         (
             Call::CreateAreaTrigger,
             &[42, 0, 0, 0, 10, 0, 0, 10, 10, 0, 0, 10, 0, 200],
         ),
-        (Call::CreateScriptRecord, &[42, 0, 0, 0, 10, 10, 0, 200]),
-        (Call::CreateScriptRecord, &[43, 0, 0, 0, 10, 10, 0, 200]),
+        (Call::CreateTouchLineTrigger, &[42, 0, 0, 0, 10, 10, 0, 200]),
+        (Call::CreateTouchLineTrigger, &[43, 0, 0, 0, 10, 10, 0, 200]),
         (Call::SetTouchTriggerMetadata, &[42, 0x10002, -1, -2]),
         (Call::SetTouchTriggerMetadata, &[43, 0, 1, 337]),
         (Call::SetTouchTriggerMetadata, &[99, 1, 2, 3]),
@@ -5239,7 +5236,7 @@ fn capture_isolation_preserves_the_field_poses_held_during_a_movie() {
         (Call::SetActorProperty, &[1, 1, 30]),
         (Call::SetActorProperty, &[2, 1, 30]),
         // Hiding a node retains actor 2's model for the pending presentation.
-        (Call::SetActorAnimation, &[2, 0, 0]),
+        (Call::SetActorNodeVisibility, &[2, 0, 0]),
         (Call::SetActorProperty, &[1, 8, 0]),
         (Call::PlayMovieBlocking, &[8]),
     ]);
@@ -5272,8 +5269,8 @@ fn camera_target_accepts_the_controlled_actor_alias() {
     world.actors.insert(1, Actor::new(1, [0.; 3]));
     world.actors.insert(20, Actor::new(20, [100.; 3]));
     let code = script(&[
-        (Call::SelectActor, &[20]),
-        (Call::SelectActor, &[999_999]),
+        (Call::SetCameraTargetActor, &[20]),
+        (Call::SetCameraTargetActor, &[999_999]),
         (Call::ResetCameraBounds, &[]),
     ]);
     let events = runtime(program(&code, &[0x20ff]), Default::default(), world);
@@ -5327,7 +5324,7 @@ fn absent_background_events_return_zero_without_running_other_event_kinds() {
         native(&mut main, Call::SpawnEvent, &[key]);
         main.extend([0x3010, 0x3000]);
         native(&mut main, Call::ControlEvent, &[0, 51]);
-        native(&mut main, Call::ReleaseResourceInstance, &[0]);
+        native(&mut main, Call::ReleaseEvent, &[0]);
         native(&mut main, Call::SetEventBit, &[7]);
         main.push(0x20ff);
         let child = script(&[(Call::SetEventBit, &[42])]);
@@ -5634,10 +5631,10 @@ fn relative_placements_use_the_displayed_heading_until_the_next_actor_update() {
             let code = script(&[
                 (turn.0, &turn.1),
                 offset,
-                (Call::ReadCoordinateRegister, &[1]),
+                (Call::ReadResultRegister, &[1]),
                 (Call::YieldCommand, &[0, 1]),
                 offset,
-                (Call::ReadCoordinateRegister, &[1]),
+                (Call::ReadResultRegister, &[1]),
             ]);
             let mut events = runtime(program(&code, &[0x20ff]), Default::default(), world);
             let actor = &events.world.actors[&1];
@@ -6371,10 +6368,10 @@ fn actor_attachments_start_hidden_and_script_toggles_are_instance_local() {
         (Call::SetActorProperty, &[7, 18, 1]),
         (Call::YieldCommand, &[0, 1]),
         (Call::SetActorProperty, &[7, 39, -1]),
-        (Call::SetActorAnimation, &[7, 1, 1]),
+        (Call::SetActorNodeVisibility, &[7, 1, 1]),
         (Call::AttachActorToMember, &[8, 7, 0]),
         (Call::YieldCommand, &[0, 1]),
-        (Call::SetActorAnimation, &[7, 0, 0]),
+        (Call::SetActorNodeVisibility, &[7, 0, 0]),
         (Call::SetActorProperty, &[7, 39, -3]),
         (Call::AttachActorToMember, &[8, 7, -1]),
     ]);
@@ -6978,7 +6975,7 @@ fn settled_camera_follows_the_previous_pose_until_a_command_retargets_it() {
     rig.target_rate = 8.;
     rig.snap_follow_view(&world.actors);
     world.field_camera = Some(rig);
-    let child = script(&[(Call::SetCameraPosition, &[0, 0, 80])]);
+    let child = script(&[(Call::SetCameraTargetOffset, &[0, 0, 80])]);
     let mut events = runtime(
         program(&[0x20ff], &child),
         ResourceLibrary::default(),
@@ -7007,12 +7004,8 @@ fn entry_camera_commands_leave_the_presented_camera_alone() {
     code.push(0x3000);
     native(&mut code, Call::SetCameraProperty, &[3, 6]);
     code.push(0x3000);
-    native(
-        &mut code,
-        Call::SetCameraTransitionValues,
-        &[334, 0, 6, 1890],
-    );
-    native(&mut code, Call::SetCameraPosition, &[0, 0, 90]);
+    native(&mut code, Call::SetCameraOrbit, &[334, 0, 6, 1890]);
+    native(&mut code, Call::SetCameraTargetOffset, &[0, 0, 90]);
     for property in 8..=19 {
         native(&mut code, Call::SetCameraProperty, &[property, 123]);
         code.push(0x3000);
@@ -7058,8 +7051,8 @@ fn entry_camera_preserves_explicit_actor_targets() {
     for actor in [1, 20, resonance_events::CONTROLLED_ACTOR] {
         let code = script(&[
             (Call::SelectCamera, &[-1]),
-            (Call::SelectActor, &[20]),
-            (Call::SelectActor, &[actor]),
+            (Call::SetCameraTargetActor, &[20]),
+            (Call::SetCameraTargetActor, &[actor]),
             (Call::ChangeField, &[332, 0, 0, 0, 0]),
         ]);
         let mut world = controlled_world();
@@ -7776,9 +7769,9 @@ fn camera_paths_take_over_tracks_and_new_tracks_restore_playback() {
     let setup = script(&[
         (Call::PlayCameraTrack, &[555, 0, 0]),
         (Call::SelectCamera, &[-2]),
-        (Call::MotionCommand, &[0, 1, 0, 0, 0, 0]),
-        (Call::MotionCommand, &[3, 9, 8, 7, i32::MIN | 1, 0]),
-        (Call::MotionCommand, &[14, 90, 0, 0, i32::MIN | 1, 0]),
+        (Call::CameraPathCommand, &[0, 1, 0, 0, 0, 0]),
+        (Call::CameraPathCommand, &[3, 9, 8, 7, i32::MIN | 1, 0]),
+        (Call::CameraPathCommand, &[14, 90, 0, 0, i32::MIN | 1, 0]),
     ]);
     let resources = ResourceLibrary {
         bindings: [(555, (ResourceKind::Camera, 22))].into(),

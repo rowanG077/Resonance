@@ -34,7 +34,7 @@ macro_rules! bindings {
 }
 impl NativeHost<'_> {
     pub(crate) const SCENARIO_NATIVES: NativeBindings<Self> = bindings! {
-        StageCommand(7) -> i32 = stage;
+        ConfigureBattleCamera(7) -> i32 = stage;
         StageOpcode148(7) -> i32 = stage;
         StageOpcode206(7) -> i32 = stage;
         CloseDialogue(1) -> () = dispatch;
@@ -90,8 +90,8 @@ impl NativeHost<'_> {
         ForgetRecipe(1) -> () = party [values];
         HasRecipe(1) -> i32 = party [values];
         LearnRecipe(1) -> () = party [values];
-        CreateScriptRecord(8) -> () = create_trigger [with TriggerKind::Touch];
-        CreateAutomaticEventTrigger(8) -> () = create_trigger [with TriggerKind::Automatic];
+        CreateTouchLineTrigger(8) -> () = create_trigger [with TriggerKind::Touch];
+        CreateAutomaticLineTrigger(8) -> () = create_trigger [with TriggerKind::Automatic];
         CreateCircleTrigger(6) -> () = create_trigger [with TriggerKind::Touch];
         CreateAutomaticCircleTrigger(6) -> () = create_trigger [with TriggerKind::Automatic];
         CreateConfirmedCircleTrigger(9) -> () = create_trigger [with TriggerKind::Confirmed];
@@ -100,11 +100,11 @@ impl NativeHost<'_> {
         RemoveConfirmedTriggers(1) -> () = field;
         TriggerExists(2) -> i32 = field;
         CreateTriangleTrigger(11) -> () = create_trigger [with TriggerKind::Touch];
-        HealParty(1) -> () = party [values];
-        ReleaseResourceInstance(1) -> () = dispatch;
+        AdjustPartyVitals(1) -> () = party [values];
+        ReleaseEvent(1) -> () = dispatch;
         SpawnEvent(1) -> i32 = dispatch;
         ControlEvent(2) -> () = dispatch;
-        CreateScriptRecordVariant(11) -> () = create_trigger [with TriggerKind::Confirmed];
+        CreateConfirmedLineTrigger(11) -> () = create_trigger [with TriggerKind::Confirmed];
         CreateAreaTrigger(14) -> () = create_trigger [with TriggerKind::Touch];
         CreateConfirmedTriangleTrigger(14) -> () = create_trigger [with TriggerKind::Confirmed];
         CreateConfirmedAreaTrigger(17) -> () = create_trigger [with TriggerKind::Confirmed];
@@ -175,14 +175,14 @@ impl NativeHost<'_> {
         ConfigureSorcerersRing(2) -> i32 = party [values];
         SetPlayerSize(4) -> () = field;
         SnapshotParty(1) -> () = party [values];
-        SetScenarioTimer(3) -> () = field;
+        SetSynopsisRecord(3) -> () = field;
         AdjustCharacterAffinity(2) -> i32 = party [values];
         RankCharacterAffinity(9) -> i32 = party [values];
         DiscardValue(1) -> () = dispatch;
         GetEventActor(0) -> i32 = dispatch;
         ActorExists(1) -> i32 = actor_query [values];
         IsSkitViewed(1) -> i32 = party [values];
-        GetScenarioTimerValue(1) -> i32 = field;
+        GetSynopsisStatus(1) -> i32 = field;
         FieldSystem(2) -> i32 = field_values [values];
         ResolveScriptResource(1) -> i32 = resource_values [values];
         ReleaseScriptResource(1) -> i32 = field;
@@ -198,11 +198,11 @@ impl NativeHost<'_> {
         SetCameraProperty(2) -> i32 = field;
         GetCameraProperty(1) -> i32 = field;
         SetCameraEye(4) -> () = field;
-        SetCameraTransitionValues(4) -> () = field;
-        SelectActor(1) -> () = field;
-        SetCameraPosition(3) -> () = field;
+        SetCameraOrbit(4) -> () = field;
+        SetCameraTargetActor(1) -> () = field;
+        SetCameraTargetOffset(3) -> () = field;
         ConfigureCameraParameters(8) -> () = field;
-        ConfigureCameraAuxiliary(6) -> () = field;
+        ConfigureCameraFog(6) -> () = field;
         ResetCameraBounds(0) -> () = field;
         StopCameraTrack(0) -> () = dispatch;
         PlayCameraTrack(3) -> () = dispatch;
@@ -218,7 +218,7 @@ impl NativeHost<'_> {
         CreateSceneActor(8) -> () = dispatch [0];
         SpawnInteractionActor(8) -> () = dispatch [0];
         FindActorNode(2) -> i32 = dispatch [controlled 0];
-        ReadCoordinateRegister(1) -> i32 = dispatch;
+        ReadResultRegister(1) -> i32 = dispatch;
         ReadActorLocalOffset(9) -> () = dispatch [controlled 1];
         ReadActorOffset(5) -> () = dispatch [controlled 1];
         StartBattleSimple(3) -> i32 = request_battle [values];
@@ -231,7 +231,7 @@ impl NativeHost<'_> {
         ConfigureActorBoneScale(7) -> () = field [controlled 0];
         ConfigureActorHeadNeck(7) -> () = field [controlled 0];
         TurnActorHead(6) -> () = field [controlled 0];
-        SetActorAnimation(3) -> () = field [controlled 0];
+        SetActorNodeVisibility(3) -> () = field [controlled 0];
         RaisePartyMemberLevel(2) -> () = party [values];
         ReadActorAttachment(2) -> () = dispatch [controlled 0];
         CreateParticle(13) -> i32 = dispatch;
@@ -240,7 +240,7 @@ impl NativeHost<'_> {
         CreateEffectEmitter(18) -> () = field [0];
         CreateModelParticle(11) -> i32 = field;
         SetModelParticleProperty(3) -> i32 = field;
-        MotionCommand(6) -> () = field;
+        CameraPathCommand(6) -> () = field;
         PlaySound(4) -> () = media [values];
         PlayActorSound(4) -> () = media [values];
         ConfigureSound(3) -> () = media [values];

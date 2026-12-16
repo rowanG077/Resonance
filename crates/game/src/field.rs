@@ -1921,7 +1921,7 @@ mod tests {
             &[0, 0, 167, 148, 226],
         );
         native(&mut code, NativeCall::YieldCommand, &[0, 2]);
-        native(&mut code, NativeCall::SetActorAnimation, &[1, 0, 0]);
+        native(&mut code, NativeCall::SetActorNodeVisibility, &[1, 0, 0]);
         native(
             &mut code,
             NativeCall::SetEffectSetting,
@@ -3437,7 +3437,7 @@ mod tests {
             let mut words = vec![4, 0, 0, 0];
             if !initial {
                 native(&mut words, NativeCall::YieldCommand, &[0, 2]);
-                native(&mut words, NativeCall::SetActorAnimation, &[1, 0, 0]);
+                native(&mut words, NativeCall::SetActorNodeVisibility, &[1, 0, 0]);
                 native(&mut words, NativeCall::SetActorProperty, &[1, 7, 1]);
                 native(&mut words, NativeCall::SetActorProperty, &[1, 35, 90]);
             }

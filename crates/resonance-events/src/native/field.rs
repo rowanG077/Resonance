@@ -1607,7 +1607,7 @@ impl NativeHost<'_> {
                     }
                 }
             }
-            NativeCall::MotionCommand => self.camera_path(a)?,
+            NativeCall::CameraPathCommand => self.camera_path(a)?,
             NativeCall::MeasureActorGeometry => {
                 // Arguments are operation, first actor, second actor.
                 let query =
@@ -1711,7 +1711,7 @@ impl NativeHost<'_> {
                     }
                 }
             }
-            NativeCall::SetActorAnimation => {
+            NativeCall::SetActorNodeVisibility => {
                 if a[1] != -1
                     && let Some(actor) = self.world.actors.get(&a[0])
                 {
@@ -1845,7 +1845,7 @@ impl NativeHost<'_> {
                     _ => value = Some(i32::from(self.world.event_flags.contains(&flag))),
                 }
             }
-            NativeCall::SetScenarioTimer => {
+            NativeCall::SetSynopsisRecord => {
                 require(
                     (0..=200).contains(&a[0]),
                     "event record is outside the session",
@@ -1881,7 +1881,7 @@ impl NativeHost<'_> {
                     },
                 );
             }
-            NativeCall::GetScenarioTimerValue => {
+            NativeCall::GetSynopsisStatus => {
                 require(
                     (0..=200).contains(&a[0]),
                     "event record is outside the session",
@@ -1954,7 +1954,7 @@ impl NativeHost<'_> {
                 let rig = self.world.field_camera.get_or_insert_default();
                 value = Some(camera_property(rig, a[0], a[1])?);
             }
-            NativeCall::SetCameraTransitionValues => {
+            NativeCall::SetCameraOrbit => {
                 let rig = self.world.field_camera.get_or_insert_default();
                 rig.position_settled = false;
                 if !rig.command_camera().follow {
@@ -1973,7 +1973,7 @@ impl NativeHost<'_> {
                     self.world.controlled_actor,
                 );
             }
-            NativeCall::SelectActor => {
+            NativeCall::SetCameraTargetActor => {
                 // Keep the player selector in the entry camera until the destination is known.
                 let editing_entry = self
                     .world
@@ -1996,7 +1996,7 @@ impl NativeHost<'_> {
                     camera.follow = true;
                 }
             }
-            NativeCall::SetCameraPosition => {
+            NativeCall::SetCameraTargetOffset => {
                 let rig = self.world.field_camera.get_or_insert_default();
                 let offset = [a[0] as f32, a[1] as f32, a[2] as f32];
                 if rig.command_camera().offset != offset {
@@ -2036,7 +2036,7 @@ impl NativeHost<'_> {
                 rig.position_settled = false;
                 rig.target_settled = false;
             }
-            NativeCall::ConfigureCameraAuxiliary => {
+            NativeCall::ConfigureCameraFog => {
                 // Configure GX fog: mode 1 selects exponential-squared
                 // perspective fog (GX type 5), all other modes disable it.
                 let rig = self.world.field_camera.get_or_insert_default();

@@ -1,5 +1,5 @@
 //! Typed IDs for the GQSEAF native-call ABI. Interpreter control-flow opcodes
-//! are separate. Unknown variants identify catalogued calls whose meaning is
+//! are separate. Numbered variants identify catalogued calls whose meaning is
 //! unresolved; having an ID does not imply that a runtime handler is registered.
 
 use crate::semantics::NativeProcedure;
@@ -27,7 +27,7 @@ trait Gqseaf {
         slot: scenario::DialogueSlot,
         flags: scenario::DialogueFlag,
         attachment: scenario::DialogueAnchor,
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         x: i32,
         y: i32,
         primary_message: i32,
@@ -39,16 +39,18 @@ trait Gqseaf {
     fn create_save_point(x: _, y: _, z: _, reserved: _);
     #[native(opcode = 0x0f)]
     fn start_enemy_battle(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         defeat_policy: battle::BattleDefeatPolicy,
     ) -> battle::BattleOutcome;
     #[native(opcode = 0x10)]
     fn spawn_actor(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
         yaw: _,
+        #[asset("field_model")]
+        #[asset("character")]
         resource_id: _,
         movement_kind: _,
         speed_or_emote_duration: _,
@@ -71,42 +73,58 @@ trait Gqseaf {
         arg13: _,
     );
     #[native(opcode = 0x12, writes = [])]
-    fn despawn_actor(actor_id: _);
+    fn despawn_actor(#[asset("character")] actor_id: _);
     #[native(opcode = 0x13)]
-    fn get_actor_heading(actor_id: _) -> _;
+    fn get_actor_heading(#[asset("character")] actor_id: _) -> _;
     #[native(opcode = 0x14)]
-    fn set_actor_heading(actor_id: _, value: _);
+    fn set_actor_heading(#[asset("character")] actor_id: _, value: _);
     #[native(opcode = 0x15)]
-    fn is_actor_moving(actor_id: _) -> _;
+    fn is_actor_moving(#[asset("character")] actor_id: _) -> _;
     #[native(opcode = 0x16, writes = [])]
-    fn move_actor(actor_id: _, x: _, y: _, z: _, speed_or_duration: _);
-    #[native(opcode = 0x17, variant = Unknown17, unknown_return)]
+    fn move_actor(#[asset("character")] actor_id: _, x: _, y: _, z: _, speed_or_duration: _);
+    #[native(opcode = 0x17, unknown_return)]
     fn native_17(arg0: _, arg1: _);
     #[native(opcode = 0x18)]
     fn move_actor_relative(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         heading_degrees: _,
         distance: _,
         speed_or_duration: _,
         facing: _,
     );
     #[native(opcode = 0x19, writes = [])]
-    fn set_actor_position(actor_id: _, x: _, y: _, z: _);
+    fn set_actor_position(#[asset("character")] actor_id: _, x: _, y: _, z: _);
     #[native(opcode = 0x1a)]
-    fn face_actor_after_movement(actor_id: _, heading_degrees: _);
+    fn face_actor_after_movement(#[asset("character")] actor_id: _, heading_degrees: _);
     #[native(opcode = 0x1b)]
-    fn despawn_actor_after_movement(actor_id: _);
+    fn despawn_actor_after_movement(#[asset("character")] actor_id: _);
     #[native(opcode = 0x1c, writes = [])]
-    fn get_actor_property(actor_id: i32, property: scenario::ActorProperty) -> _;
+    fn get_actor_property(
+        #[asset("character")] actor_id: i32,
+        property: scenario::ActorProperty,
+    ) -> _;
     #[native(opcode = 0x1d, writes = [])]
-    fn set_actor_property(actor_id: i32, property: scenario::ActorProperty, value: i32) -> _;
+    fn set_actor_property(
+        #[asset("character")] actor_id: i32,
+        property: scenario::ActorProperty,
+        #[asset("encounter-pool")]
+        #[asset("arena")]
+        value: i32,
+    ) -> _;
     #[native(opcode = 0x1e)]
-    fn set_actor_path_point(actor_id: _, point: _, x: _, y: _, z: _, reverse: _);
+    fn set_actor_path_point(
+        #[asset("character")] actor_id: _,
+        point: _,
+        x: _,
+        y: _,
+        z: _,
+        reverse: _,
+    );
     #[native(opcode = 0x1f)]
     fn spawn_enemy_actor(
-        actor_id: _,
-        encounter_pool_id: _,
-        arena_id: _,
+        #[asset("character")] actor_id: _,
+        #[asset("encounter-pool")] encounter_pool_id: _,
+        #[asset("arena")] arena_id: _,
         x: _,
         y: _,
         z: _,
@@ -114,7 +132,7 @@ trait Gqseaf {
         normal_speed: _,
         alert_speed: _,
         event_key: _,
-        resource_id: _,
+        #[asset("field_model")] resource_id: _,
         behavior: _,
         random_turns: _,
         alert_response: _,
@@ -122,50 +140,65 @@ trait Gqseaf {
         unused: _,
     );
     #[native(opcode = 0x20, writes = [])]
-    fn change_item_count(item_id: items::ItemId, amount: i32) -> _;
+    fn change_item_count(#[asset("item")] item_id: items::ItemId, amount: i32) -> _;
     #[native(opcode = 0x21)]
-    fn get_item_count(item_id: items::ItemId) -> _;
+    fn get_item_count(#[asset("item")] item_id: items::ItemId) -> _;
     #[native(opcode = 0x22)]
-    fn select_party_member(member_or_mode: characters::CharacterId) -> characters::CharacterId;
+    fn select_party_member(
+        #[asset("character")] member_or_mode: characters::CharacterId,
+    ) -> characters::CharacterId;
     #[native(opcode = 0x23)]
-    fn set_player_model(resource: _);
+    fn set_player_model(#[asset("field_model")] resource: _);
     #[native(opcode = 0x24)]
-    fn add_party_member(input_value: characters::CharacterId) -> _;
+    fn add_party_member(#[asset("character")] input_value: characters::CharacterId) -> _;
     #[native(opcode = 0x25)]
-    fn remove_party_member(character_id: characters::CharacterId) -> _;
+    fn remove_party_member(#[asset("character")] character_id: characters::CharacterId) -> _;
     #[native(opcode = 0x26)]
     fn replace_party_member(
         replacement_character: characters::CharacterId,
         old_character: characters::CharacterId,
     ) -> _;
     #[native(opcode = 0x27)]
-    fn find_party_member(character_or_slot: characters::CharacterId) -> _;
+    fn find_party_member(#[asset("character")] character_or_slot: characters::CharacterId) -> _;
     #[native(opcode = 0x28)]
-    fn set_actor_orientation(actor_id: i32, operation: scenario::HeadingOperation, value: i32);
+    fn set_actor_orientation(
+        #[asset("character")] actor_id: i32,
+        operation: scenario::HeadingOperation,
+        value: i32,
+    );
     #[native(opcode = 0x29, writes = [])]
-    fn learn_title(packed_title: characters::TitleId);
+    fn learn_title(#[asset("title")] packed_title: characters::TitleId);
     #[native(opcode = 0x2a)]
-    fn get_title(character: characters::CharacterId, packed_title: characters::TitleId) -> _;
+    fn get_title(
+        #[asset("character")] character: characters::CharacterId,
+        #[asset("title")] packed_title: characters::TitleId,
+    ) -> _;
     #[native(opcode = 0x2b)]
     fn get_equipped_item(
-        character_id: characters::CharacterId,
+        #[asset("character")] character_id: characters::CharacterId,
         slot: items::EquipmentSlot,
     ) -> items::ItemId;
     #[native(opcode = 0x2c)]
-    fn equip_item(character_id: characters::CharacterId, item_id: items::ItemId);
+    fn equip_item(
+        #[asset("character")] character_id: characters::CharacterId,
+        #[asset("item")] item_id: items::ItemId,
+    );
     #[native(opcode = 0x2d)]
-    fn unequip_item(character_id: characters::CharacterId, slot: items::EquipmentSlot);
+    fn unequip_item(
+        #[asset("character")] character_id: characters::CharacterId,
+        slot: items::EquipmentSlot,
+    );
     #[native(opcode = 0x2e)]
     fn learn_technique(
-        character_id: characters::CharacterId,
-        technique_id: techniques::TechniqueId,
+        #[asset("character")] character_id: characters::CharacterId,
+        #[asset("arte")] technique_id: techniques::TechniqueId,
     );
     #[native(opcode = 0x2f)]
     fn has_technique(
-        character_id: characters::CharacterId,
-        technique_id: techniques::TechniqueId,
+        #[asset("character")] character_id: characters::CharacterId,
+        #[asset("arte")] technique_id: techniques::TechniqueId,
     ) -> _;
-    #[native(opcode = 0x30, variant = CreateAutomaticEventTrigger)]
+    #[native(opcode = 0x30)]
     fn create_automatic_line_trigger(
         record_key: _,
         x0: _,
@@ -178,7 +211,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0x31)]
     fn remove_automatic_event_triggers(record_key: _);
-    #[native(opcode = 0x32, variant = CreateScriptRecord)]
+    #[native(opcode = 0x32)]
     fn create_touch_line_trigger(
         record_key: _,
         x0: _,
@@ -192,12 +225,12 @@ trait Gqseaf {
     #[native(opcode = 0x33)]
     fn remove_touch_triggers(record_key: _);
     /// Includes party damage and TP drain as well as rest and revival.
-    #[native(opcode = 0x34, variant = HealParty)]
+    #[native(opcode = 0x34)]
     fn adjust_party_vitals(mode: scenario::PartyVitalsMode);
     #[native(opcode = 0x35)]
     fn create_treasure_chest(
-        treasure_flag: treasure::TreasureFlag,
-        reward: i32,
+        #[asset("flag")] treasure_flag: treasure::TreasureFlag,
+        #[asset("item")] reward: i32,
         kind: treasure::TreasureKind,
         x: i32,
         y: i32,
@@ -205,11 +238,11 @@ trait Gqseaf {
         yaw: i32,
     );
     #[native(opcode = 0x36)]
-    fn is_treasure_opened(treasure_flag: treasure::TreasureFlag) -> _;
+    fn is_treasure_opened(#[asset("flag")] treasure_flag: treasure::TreasureFlag) -> _;
     #[native(opcode = 0x37)]
     fn start_battle_simple(
-        formation_id: battle::FormationId,
-        arena_id: battle::ArenaId,
+        #[asset("formation")] formation_id: battle::FormationId,
+        #[asset("arena")] arena_id: battle::ArenaId,
         defeat_flags: battle::BattleDefeatPolicy,
     ) -> battle::BattleOutcome;
     #[native(opcode = 0x38, unknown_return)]
@@ -217,9 +250,9 @@ trait Gqseaf {
     #[native(opcode = 0x39)]
     fn spawn_event(event_key: _) -> _;
     /// Takes the background event handle returned by spawn_event.
-    #[native(opcode = 0x3a, variant = ReleaseResourceInstance)]
+    #[native(opcode = 0x3a)]
     fn release_event(event_handle: _);
-    #[native(opcode = 0x3b, variant = CreateScriptRecordVariant)]
+    #[native(opcode = 0x3b)]
     fn create_confirmed_line_trigger(
         record_key: _,
         value_10: _,
@@ -275,14 +308,20 @@ trait Gqseaf {
     #[native(opcode = 0x3f)]
     fn control_event(event_handle: i32, command: scenario::EventControl);
     #[native(opcode = 0x40, yields)]
-    fn change_field(field_id: fields::FieldId, x: i32, y: i32, z: i32, yaw: i32);
+    fn change_field(
+        #[asset("field")] field_id: fields::FieldId,
+        #[asset("world_location")] x: i32,
+        y: i32,
+        z: i32,
+        yaw: i32,
+    );
     #[native(opcode = 0x41)]
     fn get_current_field() -> fields::FieldId;
     #[native(opcode = 0x42)]
     fn configure_scenery_animation(
         layer: scenario::SceneryLayer,
         channel: scenario::SceneryAnimationChannel,
-        resource_id: i32,
+        #[asset("animation")] resource_id: i32,
         start_frame: i32,
         rate: i32,
         flags: scenario::AnimationFlag,
@@ -306,18 +345,18 @@ trait Gqseaf {
     );
     #[native(opcode = 0x46)]
     fn configure_rendering(command: scenario::RenderingCommand, value: i32);
-    #[native(opcode = 0x47, variant = Unknown47, unknown_return)]
+    #[native(opcode = 0x47, unknown_return)]
     fn native_47();
     #[native(opcode = 0x48)]
-    fn preload_field(field_id: fields::FieldId);
+    fn preload_field(#[asset("field")] field_id: fields::FieldId);
     #[native(opcode = 0x49)]
-    fn set_treasure_model(kind: treasure::TreasureKind, resource_id: i32);
+    fn set_treasure_model(kind: treasure::TreasureKind, #[asset("field_model")] resource_id: i32);
     #[native(opcode = 0x4a)]
     fn shake_camera(amplitude: _, decay_ticks: _, hold_ticks: _);
     #[native(opcode = 0x4b)]
     fn create_overlay(
-        actor_id: _,
-        resource: _,
+        #[asset("character")] actor_id: _,
+        #[asset("overlay")] resource: _,
         x: _,
         y: _,
         width: _,
@@ -332,9 +371,9 @@ trait Gqseaf {
     );
     #[native(opcode = 0x4c)]
     fn play_world_cinematic(
-        cinematic: _,
-        destination: _,
-        x_or_landmark: _,
+        #[asset("world_cinematic")] cinematic: _,
+        #[asset("field")] destination: _,
+        #[asset("world_location")] x_or_landmark: _,
         y: _,
         z: _,
         heading_or_direction: _,
@@ -351,28 +390,28 @@ trait Gqseaf {
     #[native(opcode = 0x4f)]
     fn set_effect_setting(effect_index: _, selector: _, value0: _, value1: _, value2: _);
     #[native(opcode = 0x50)]
-    fn audio_command(command: music::MusicId);
+    fn audio_command(#[asset("music")] command: music::MusicId);
     #[native(opcode = 0x51, writes = [])]
     fn set_audio_fade(selector: _, limit: _, amount: _);
     #[native(opcode = 0x52, writes = [])]
-    fn play_sound_simple(sound_id: effects::EffectId, pan_offset: i32);
+    fn play_sound_simple(#[asset("sound")] sound_id: effects::EffectId, pan_offset: i32);
     #[native(opcode = 0x53)]
     fn set_actor_ambient_sound(
-        actor_id: i32,
-        sound_id: effects::EffectId,
+        #[asset("character")] actor_id: i32,
+        #[asset("sound")] sound_id: effects::EffectId,
         volume: i32,
         radius: i32,
     );
     #[native(opcode = 0x54)]
-    fn play_movie_blocking(field_or_resource_id: _);
+    fn play_movie_blocking(#[asset("movie")] field_or_resource_id: _);
     #[native(opcode = 0x55, unknown_return)]
     fn play_sound_full_volume(sound_id: effects::EffectId, pan_offset: i32);
     #[native(opcode = 0x56, writes = [])]
-    fn play_voice(media_id: _);
+    fn play_voice(#[asset("sound")] media_id: _);
     #[native(opcode = 0x57, writes = [])]
     fn create_portrait(
         portrait_id: i32,
-        resource_id: skits::PortraitId,
+        #[asset("portrait")] resource_id: skits::PortraitId,
         x: i32,
         y: i32,
         width: i32,
@@ -387,13 +426,23 @@ trait Gqseaf {
         timeline: i32,
     );
     #[native(opcode = 0x58, writes = [])]
-    fn load_portrait(resource_id: skits::PortraitId) -> _;
+    fn load_portrait(#[asset("portrait")] resource_id: skits::PortraitId) -> _;
     #[native(opcode = 0x59, writes = [])]
     fn wait_media_position(position: _);
     #[native(opcode = 0x5a)]
-    fn set_character_costume(character: characters::CharacterId, costume_or_minus_one: i32) -> _;
+    fn set_character_costume(
+        #[asset("character")] character: characters::CharacterId,
+        #[asset("costume")] costume_or_minus_one: i32,
+    ) -> _;
     #[native(opcode = 0x5c)]
-    fn create_ring_station(actor_id: _, x: _, y: _, z: _, unused_4: _, resource_id: _);
+    fn create_ring_station(
+        #[asset("character")] actor_id: _,
+        x: _,
+        y: _,
+        z: _,
+        unused_4: _,
+        #[asset("field_model")] resource_id: _,
+    );
     #[native(opcode = 0x5d)]
     fn return_field_control(action_id: _);
     #[native(opcode = 0x5e, writes = [])]
@@ -418,7 +467,13 @@ trait Gqseaf {
     #[native(opcode = 0x63)]
     fn set_transition_mode(mode: scenario::TransitionMode, duration: i32);
     #[native(opcode = 0x64, yields)]
-    fn yield_command(command: scenario::WaitCondition, value: i32);
+    fn yield_command(
+        command: scenario::WaitCondition,
+        #[asset("character")]
+        #[asset("portrait")]
+        #[asset("sound")]
+        value: i32,
+    );
     #[native(opcode = 0x65, writes = [])]
     fn random_mod(divisor: _) -> _;
     #[native(opcode = 0x66, yields, writes = [0x24])]
@@ -430,13 +485,17 @@ trait Gqseaf {
         flags: i32,
     ) -> _;
     #[native(opcode = 0x67, yields)]
-    fn open_menu(selector: _) -> _;
+    fn open_menu(
+        #[asset("shop")]
+        #[asset("crafting-vendor")]
+        selector: _,
+    ) -> _;
     #[native(opcode = 0x68, writes = [])]
-    fn set_event_bit(bit: story::StoryFlag);
+    fn set_event_bit(#[asset("flag")] bit: story::StoryFlag);
     #[native(opcode = 0x69)]
-    fn clear_event_bit(bit: story::StoryFlag);
+    fn clear_event_bit(#[asset("flag")] bit: story::StoryFlag);
     #[native(opcode = 0x6a)]
-    fn test_event_bit(bit: story::StoryFlag) -> _;
+    fn test_event_bit(#[asset("flag")] bit: story::StoryFlag) -> _;
     #[native(opcode = 0x6b)]
     fn add_gald(amount: _) -> _;
     #[native(opcode = 0x6c)]
@@ -458,7 +517,7 @@ trait Gqseaf {
         wrap_digits: i32,
     ) -> _;
     /// Writes the synopsis status and extra byte, recording the level and timestamp.
-    #[native(opcode = 0x72, variant = SetScenarioTimer)]
+    #[native(opcode = 0x72)]
     fn set_synopsis_record(record_id: _, status: _, extra: _);
     #[native(opcode = 0x73)]
     fn create_circle_trigger(key: _, x: _, y: _, z: _, radius: _, height: _);
@@ -479,7 +538,10 @@ trait Gqseaf {
     #[native(opcode = 0x76)]
     fn adjust_overlimit(character_id: characters::CharacterId, delta: i32) -> _;
     #[native(opcode = 0x77, writes = [])]
-    fn adjust_character_affinity(character_id: characters::CharacterId, delta: i32) -> _;
+    fn adjust_character_affinity(
+        #[asset("character")] character_id: characters::CharacterId,
+        delta: i32,
+    ) -> _;
     #[native(opcode = 0x78)]
     fn configure_sorcerers_ring(
         mode: scenario::SorcerersRingMode,
@@ -513,7 +575,7 @@ trait Gqseaf {
     #[native(opcode = 0x7f)]
     fn read_actor_local_offset(
         space: _,
-        actor: _,
+        #[asset("character")] actor: _,
         angle: _,
         x: _,
         y: _,
@@ -522,14 +584,14 @@ trait Gqseaf {
         yaw: _,
         roll: _,
     );
-    #[native(opcode = 0x80, variant = Unknown80, unknown_return)]
+    #[native(opcode = 0x80, unknown_return)]
     fn native_80(arg0: _, arg1: _, arg2: _);
     #[native(opcode = 0x81)]
     fn configure_ex_gem(
-        character: characters::CharacterId,
+        #[asset("character")] character: characters::CharacterId,
         slot: i32,
         level: i32,
-        skill: characters::ExSkillId,
+        #[asset("ex-skill")] skill: characters::ExSkillId,
     );
     #[native(opcode = 0x82, writes = [])]
     fn set_dialogue_slot_flag(
@@ -538,49 +600,48 @@ trait Gqseaf {
         enabled: i32,
     );
     #[native(opcode = 0x83, yields)]
-    fn play_skit(skit_id: skits::SkitId, skippable: i32, repeat_if_seen: i32);
+    fn play_skit(#[asset("skit")] skit_id: skits::SkitId, skippable: i32, repeat_if_seen: i32);
     #[native(opcode = 0x84)]
-    fn is_skit_viewed(skit: skits::SkitId) -> _;
+    fn is_skit_viewed(#[asset("skit")] skit: skits::SkitId) -> _;
     #[native(opcode = 0x85)]
     fn atan2_degrees(y: _, x: _) -> _;
     #[native(opcode = 0x86)]
     fn forget_technique(
-        character_id: characters::CharacterId,
-        technique_id: techniques::TechniqueId,
+        #[asset("character")] character_id: characters::CharacterId,
+        #[asset("arte")] technique_id: techniques::TechniqueId,
     );
     #[native(opcode = 0x87)]
-    fn forget_title(packed_title: characters::TitleId);
+    fn forget_title(#[asset("title")] packed_title: characters::TitleId);
     #[native(opcode = 0x88)]
-    fn forget_recipe(recipe_id: recipes::RecipeId);
+    fn forget_recipe(#[asset("recipe")] recipe_id: recipes::RecipeId);
     #[native(opcode = 0x89)]
     fn snapshot_party(operation: scenario::PartySnapshotOperation);
     #[native(opcode = 0x8a)]
     fn configure_figurine(
         operation: figurines::FigurineOperation,
-        figurine_id: figurines::FigurineId,
+        #[asset("figurine")] figurine_id: figurines::FigurineId,
     ) -> _;
     #[native(opcode = 0x8b)]
     fn add_grade(amount: _) -> _;
     #[native(opcode = 0x8c)]
     fn set_equipped_title(
-        character_id: characters::CharacterId,
-        title_id: characters::TitleId,
+        #[asset("character")] character_id: characters::CharacterId,
+        #[asset("title")] title_id: characters::TitleId,
     ) -> characters::TitleId;
     #[native(opcode = 0x8d)]
-    fn set_character_name(character: characters::CharacterId, message: i32);
+    fn set_character_name(#[asset("character")] character: characters::CharacterId, message: i32);
     /// Reads the status byte of the saved synopsis record.
-    #[native(opcode = 0x8e, variant = GetScenarioTimerValue)]
+    #[native(opcode = 0x8e)]
     fn get_synopsis_status(record_id: _) -> _;
-    #[native(opcode = 0x8f, variant = Unknown8F, unknown_return)]
+    #[native(opcode = 0x8f, unknown_return)]
     fn native_8f();
     #[native(opcode = 0x90, writes = [])]
-    fn actor_exists(actor_id: _) -> _;
+    fn actor_exists(#[asset("character")] actor_id: _) -> _;
     #[native(opcode = 0x91, unknown_return, yields)]
     fn open_rename_menu(character_id: characters::CharacterId);
     #[native(opcode = 0x92)]
-    fn field_system(command: fields::FieldSystemCommand, argument: i32) -> _;
-    /// The public Rust ID predates the identification of this camera command.
-    #[native(opcode = 0x93, variant = StageCommand)]
+    fn field_system(command: fields::FieldSystemCommand, #[asset("character")] argument: i32) -> _;
+    #[native(opcode = 0x93)]
     fn configure_battle_camera(
         command: _,
         arg0: _,
@@ -626,28 +687,39 @@ trait Gqseaf {
     #[native(opcode = 0x97)]
     fn get_event_actor() -> _;
     #[native(opcode = 0x98)]
-    fn resolve_script_resource(packed_resource: _) -> _;
+    fn resolve_script_resource(
+        #[asset("animation")]
+        #[asset("camera")]
+        #[asset("overlay")]
+        #[asset("field_model")]
+        packed_resource: _,
+    ) -> _;
     #[native(opcode = 0x99)]
     fn is_script_resource_ready(resource_slot: _) -> _;
     #[native(opcode = 0x9a)]
     fn release_script_resource(encoded_resource: _) -> _;
     #[native(opcode = 0x9b)]
     fn configure_actor_animation(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
+        #[asset("animation")]
+        #[asset("field_model")]
         resource_id: i32,
         resource_index: i32,
         duration_or_frame: i32,
         flags: scenario::AnimationFlag,
     );
     #[native(opcode = 0x9c)]
-    fn set_actor_animation_flags(actor_id: i32, flags: scenario::AnimationFlag);
-    #[native(opcode = 0x9d, variant = Unknown9D)]
+    fn set_actor_animation_flags(
+        #[asset("character")] actor_id: i32,
+        flags: scenario::AnimationFlag,
+    );
+    #[native(opcode = 0x9d)]
     fn native_9d(arg0: _) -> _;
     #[native(opcode = 0x9e)]
-    fn is_actor_animation_finished(actor_id: _) -> _;
+    fn is_actor_animation_finished(#[asset("character")] actor_id: _) -> _;
     #[native(opcode = 0x9f)]
     fn set_actor_animation_property(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         property: scenario::AnimationProperty,
         value: i32,
     ) -> _;
@@ -660,14 +732,14 @@ trait Gqseaf {
     #[native(opcode = 0xa3)]
     fn set_camera_eye(mode: _, x: _, y: _, z: _);
     /// Sets the orbit angles and distance for the active or entry camera.
-    #[native(opcode = 0xa4, variant = SetCameraTransitionValues)]
+    #[native(opcode = 0xa4)]
     fn set_camera_orbit(x_degrees: _, y_degrees: _, z_degrees: _, distance: _);
     #[native(opcode = 0xa5)]
     fn set_camera_orbit_angles(x_degrees: _, y_degrees: _, z_degrees: _);
-    #[native(opcode = 0xa6, variant = SelectActor)]
-    fn set_camera_target_actor(actor_id: _);
+    #[native(opcode = 0xa6)]
+    fn set_camera_target_actor(#[asset("character")] actor_id: _);
     /// Adds this offset to the followed actor's position when computing the target.
-    #[native(opcode = 0xa7, variant = SetCameraPosition)]
+    #[native(opcode = 0xa7)]
     fn set_camera_target_offset(x: _, y: _, z: _);
     #[native(opcode = 0xa8)]
     fn configure_camera_parameters(
@@ -682,40 +754,46 @@ trait Gqseaf {
     );
     #[native(opcode = 0xa9)]
     fn reset_camera_bounds();
-    #[native(opcode = 0xaa, variant = UnknownAA, unknown_return)]
+    #[native(opcode = 0xaa, unknown_return)]
     fn native_aa(arg0: _, arg1: _, arg2: _, arg3: _, arg4: _, arg5: _, arg6: _);
     #[native(opcode = 0xab)]
     fn configure_screen_copy(command: scenario::ScreenCopyCommand, depth_hundredths: i32) -> _;
     /// Mode 1 enables exponential-squared perspective fog. Other modes disable it.
-    #[native(opcode = 0xac, variant = ConfigureCameraAuxiliary)]
+    #[native(opcode = 0xac)]
     fn configure_camera_fog(mode: _, start_distance: _, end_distance: _, red: _, green: _, blue: _);
     #[native(opcode = 0xad)]
     fn play_camera_track(
-        resource_handle: i32,
+        #[asset("camera")] resource_handle: i32,
         start_mode: scenario::CameraTrackStart,
         repeat_mode: scenario::CameraTrackRepeat,
     );
     #[native(opcode = 0xae)]
-    fn configure_camera_track(operation: scenario::CameraTrackCommand, value: i32) -> _;
+    fn configure_camera_track(
+        operation: scenario::CameraTrackCommand,
+        #[asset("character")] value: i32,
+    ) -> _;
     #[native(opcode = 0xaf)]
     fn stop_camera_track();
     #[native(opcode = 0xb0)]
     fn measure_actor_geometry(
         operation: scenario::GeometryQuery,
-        first_actor_id: i32,
-        second_actor_id: i32,
+        #[asset("character")] first_actor_id: i32,
+        #[asset("character")] second_actor_id: i32,
     ) -> _;
     #[native(opcode = 0xb1)]
-    fn wait_actor_animation_frame(actor_id: _, frame: _);
+    fn wait_actor_animation_frame(#[asset("character")] actor_id: _, frame: _);
     #[native(opcode = 0xb2)]
-    fn set_actor_face(actor_id: _, mode: _);
+    fn set_actor_face(#[asset("character")] actor_id: _, mode: _);
     #[native(opcode = 0xb3)]
-    fn set_actor_mouth(actor_id: _, behavior: _);
+    fn set_actor_mouth(#[asset("character")] actor_id: _, behavior: _);
     #[native(opcode = 0xb4)]
-    fn find_actor_body_part(actor_id: i32, body_part: scenario::BodyPartId) -> _;
+    fn find_actor_body_part(
+        #[asset("character")] actor_id: i32,
+        body_part: scenario::BodyPartId,
+    ) -> _;
     #[native(opcode = 0xb5)]
     fn configure_actor_bone_rotation(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         rotation_x: i32,
@@ -723,58 +801,79 @@ trait Gqseaf {
         rotation_y: i32,
     );
     #[native(opcode = 0xb6)]
-    fn turn_actor_head(actor_id: _, neck_slot: _, head_slot: _, x: _, y: _, z: _);
+    fn turn_actor_head(
+        #[asset("character")] actor_id: _,
+        neck_slot: _,
+        head_slot: _,
+        x: _,
+        y: _,
+        z: _,
+    );
     #[native(opcode = 0xb7)]
-    fn attach_actor_to_member(actor_id: _, owner_id: _, member_index: _);
+    fn attach_actor_to_member(
+        #[asset("character")] actor_id: _,
+        #[asset("character")] owner_id: _,
+        member_index: _,
+    );
     #[native(opcode = 0xb8, writes = [])]
     fn read_mapped_input(player: _, mapping: _) -> _;
     #[native(opcode = 0xb9)]
     fn create_scene_actor(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
         heading: _,
-        resource: _,
+        #[asset("field_model")] resource: _,
         behavior: _,
         speed: _,
     );
     #[native(opcode = 0xba)]
     fn spawn_collision_actor(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
         heading: _,
+        #[asset("field_model")]
+        #[asset("character")]
         resource: _,
         behavior: _,
         speed: _,
     );
     #[native(opcode = 0xbb)]
     fn spawn_scenery_actor(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
         heading: _,
+        #[asset("field_model")]
+        #[asset("character")]
         resource: _,
         behavior: _,
         speed: _,
     );
     #[native(opcode = 0xbc)]
-    fn find_actor_node(actor_id: _, name_index: _) -> _;
+    fn find_actor_node(#[asset("character")] actor_id: _, name_index: _) -> _;
     /// Reads one of six per-instance native result registers.
-    #[native(opcode = 0xbd, variant = ReadCoordinateRegister)]
+    #[native(opcode = 0xbd)]
     fn read_result_register(register: scenario::ResultRegister) -> _;
     #[native(opcode = 0xbe)]
-    fn read_actor_offset(command: _, actor: _, heading_offset: _, distance: _, unused: _);
+    fn read_actor_offset(
+        command: _,
+        #[asset("character")] actor: _,
+        heading_offset: _,
+        distance: _,
+        unused: _,
+    );
     #[native(opcode = 0xbf)]
     fn create_effect_emitter(
-        actor: i32,
+        #[asset("character")] actor: i32,
         x: i32,
         y: i32,
         z: i32,
-        model: i32,
+        #[asset("field_model")] model: i32,
         recipe: scenario::EmitterRecipe,
         priority: i32,
         movement_speed: i32,
@@ -796,7 +895,7 @@ trait Gqseaf {
     ) -> _;
     #[native(opcode = 0xc1)]
     fn configure_actor_attachment(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         rotation_x: i32,
@@ -806,7 +905,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xc2)]
     fn configure_actor_head_neck(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         neck_value: _,
         head_value: _,
         x: _,
@@ -816,7 +915,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xc3)]
     fn configure_actor_bone_translation(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         x: i32,
@@ -826,7 +925,7 @@ trait Gqseaf {
     );
     #[native(opcode = 0xc4)]
     fn configure_actor_bone_scale(
-        actor_id: i32,
+        #[asset("character")] actor_id: i32,
         controller_slot: scenario::BoneControllerSlot,
         bone_index: i32,
         scale_x_percent: i32,
@@ -835,14 +934,14 @@ trait Gqseaf {
         duration: i32,
     );
     /// Shows or hides a model node. Node index -1 skips the request.
-    #[native(opcode = 0xc5, variant = SetActorAnimation)]
-    fn set_actor_node_visibility(actor_id: _, node_index: _, visible: _);
+    #[native(opcode = 0xc5)]
+    fn set_actor_node_visibility(#[asset("character")] actor_id: _, node_index: _, visible: _);
     #[native(opcode = 0xc6)]
     fn create_enemy_source(
-        source_actor: _,
-        enemy_actor: _,
-        encounter_pool_id: _,
-        arena: _,
+        #[asset("character")] source_actor: _,
+        #[asset("character")] enemy_actor: _,
+        #[asset("encounter-pool")] encounter_pool_id: _,
+        #[asset("arena")] arena: _,
         x: _,
         y: _,
         z: _,
@@ -850,7 +949,7 @@ trait Gqseaf {
         normal_speed: _,
         alert_speed: _,
         event: _,
-        resource: _,
+        #[asset("field_model")] resource: _,
         behavior: _,
         random_turns: _,
         chase_on_sight: _,
@@ -862,23 +961,33 @@ trait Gqseaf {
         unused_source_parameter_b: _,
     );
     #[native(opcode = 0xc7)]
-    fn has_recipe(recipe_id: recipes::RecipeId) -> _;
+    fn has_recipe(#[asset("recipe")] recipe_id: recipes::RecipeId) -> _;
     #[native(opcode = 0xc8)]
-    fn learn_recipe(recipe_id: recipes::RecipeId);
+    fn learn_recipe(#[asset("recipe")] recipe_id: recipes::RecipeId);
     #[native(opcode = 0xc9)]
     fn get_cooking_rank(character_id: characters::CharacterId, recipe_id: recipes::RecipeId) -> _;
     #[native(opcode = 0xca)]
-    fn raise_party_member_level(character_id: characters::CharacterId, level: i32);
+    fn raise_party_member_level(
+        #[asset("character")] character_id: characters::CharacterId,
+        level: i32,
+    );
     #[native(opcode = 0xcb)]
-    fn transform_actor_node(operation: _, actor_id: _, node: _, x: _, y: _, z: _);
+    fn transform_actor_node(
+        operation: _,
+        #[asset("character")] actor_id: _,
+        node: _,
+        x: _,
+        y: _,
+        z: _,
+    );
     #[native(opcode = 0xcc)]
-    fn read_actor_attachment(actor_id: _, bone_index: _);
+    fn read_actor_attachment(#[asset("character")] actor_id: _, bone_index: _);
     #[native(opcode = 0xcd)]
     fn start_battle(
-        formation_id: battle::FormationId,
-        arena_id: battle::ArenaId,
+        #[asset("formation")] formation_id: battle::FormationId,
+        #[asset("arena")] arena_id: battle::ArenaId,
         defeat_flags: battle::BattleDefeatPolicy,
-        music_id: i32,
+        #[asset("music")] music_id: i32,
         arg4: i32,
         arg5: i32,
         arg6: i32,
@@ -890,11 +999,11 @@ trait Gqseaf {
     ) -> battle::BattleOutcome;
     #[native(opcode = 0xce)]
     fn stage_opcode_206(arg1: _, arg0: _, arg2: _, arg3: _, arg4: _, arg5: _, arg6: _) -> _;
-    #[native(opcode = 0xcf, variant = UnknownCF)]
+    #[native(opcode = 0xcf)]
     fn native_cf(arg0: _, arg1: _) -> _;
     #[native(opcode = 0xd0)]
     fn create_particle(
-        sprite: scenario::ParticleRecipe,
+        #[asset("particle")] sprite: scenario::ParticleRecipe,
         lifetime: i32,
         x: i32,
         y: i32,
@@ -912,10 +1021,10 @@ trait Gqseaf {
     fn set_effect_property(effect_handle: i32, property: scenario::EffectProperty, value: i32)
     -> _;
     #[native(opcode = 0xd2)]
-    fn bind_effect_texture(slot: _, resource: _, image: _);
+    fn bind_effect_texture(slot: _, #[asset("overlay")] resource: _, image: _);
     #[native(opcode = 0xd3)]
     fn create_effect_object(
-        sprite: scenario::ParticleRecipe,
+        #[asset("particle")] sprite: scenario::ParticleRecipe,
         lifetime: i32,
         x: i32,
         y: i32,
@@ -930,7 +1039,7 @@ trait Gqseaf {
         palette: i32,
         variant: i32,
     ) -> _;
-    #[native(opcode = 0xd4, variant = UnknownD4)]
+    #[native(opcode = 0xd4)]
     fn native_d4(
         arg0: _,
         arg1: _,
@@ -946,7 +1055,7 @@ trait Gqseaf {
         arg11: _,
         arg12: _,
     ) -> _;
-    #[native(opcode = 0xd5, variant = UnknownD5)]
+    #[native(opcode = 0xd5)]
     fn native_d5(
         arg0: _,
         arg1: _,
@@ -964,19 +1073,19 @@ trait Gqseaf {
     ) -> _;
     #[native(opcode = 0xd6)]
     fn spawn_interaction_actor(
-        actor_id: _,
+        #[asset("character")] actor_id: _,
         x: _,
         y: _,
         z: _,
         heading: _,
-        resource: _,
+        #[asset("field_model")] resource: _,
         behavior: _,
         speed: _,
     );
-    #[native(opcode = 0xd7, variant = MotionCommand)]
+    #[native(opcode = 0xd7)]
     fn camera_path_command(
         operation: scenario::CameraPathCommand,
-        x_or_value: i32,
+        #[asset("character")] x_or_value: i32,
         y_or_value: i32,
         z_or_value: i32,
         timing_or_offset_z: i32,
@@ -991,10 +1100,10 @@ trait Gqseaf {
     #[native(opcode = 0xdb)]
     fn get_ring_timer() -> _;
     #[native(opcode = 0xdc)]
-    fn mark_treasure_opened(treasure_flag: treasure::TreasureFlag);
+    fn mark_treasure_opened(#[asset("flag")] treasure_flag: treasure::TreasureFlag);
     #[native(opcode = 0xdd)]
     fn create_model_particle(
-        model: _,
+        #[asset("field_model")] model: _,
         lifetime: _,
         x: _,
         y: _,
@@ -1015,11 +1124,21 @@ trait Gqseaf {
     #[native(opcode = 0xdf)]
     fn get_item_stack_limit() -> _;
     #[native(opcode = 0xe0, writes = [])]
-    fn play_sound(sound_id: effects::EffectId, pan_offset: i32, volume: i32, binding_index: i32);
+    fn play_sound(
+        #[asset("sound")] sound_id: effects::EffectId,
+        pan_offset: i32,
+        volume: i32,
+        binding_index: i32,
+    );
     #[native(opcode = 0xe1)]
     fn configure_sound(binding_index: i32, operation: scenario::SoundSlotOperation, value: i32);
     #[native(opcode = 0xe2)]
-    fn play_actor_sound(actor_id: i32, sound_id: effects::EffectId, volume: i32, radius: i32);
+    fn play_actor_sound(
+        #[asset("character")] actor_id: i32,
+        #[asset("sound")] sound_id: effects::EffectId,
+        volume: i32,
+        radius: i32,
+    );
     #[native(opcode = 0xe3)]
     fn reset_scenario_ticks();
     #[native(opcode = 0xe4)]
@@ -1032,8 +1151,8 @@ trait Gqseaf {
     fn configure_battle_rules(rule: scenario::BattleRule, value: i32) -> _;
     #[native(opcode = 0xe8)]
     fn recipe_proficiency(
-        character_id: characters::CharacterId,
-        recipe_id: recipes::RecipeId,
+        #[asset("character")] character_id: characters::CharacterId,
+        #[asset("recipe")] recipe_id: recipes::RecipeId,
         amount: i32,
     ) -> _;
     #[native(opcode = 0xe9)]
@@ -1041,13 +1160,16 @@ trait Gqseaf {
     #[native(opcode = 0xea)]
     fn set_sound_reverb(arg0: _);
     #[native(opcode = 0xeb)]
-    fn configure_monster_knowledge(monster: monsters::MonsterId, flags: i32) -> _;
+    fn configure_monster_knowledge(
+        #[asset("monster")] monster: monsters::MonsterId,
+        flags: i32,
+    ) -> _;
     #[native(opcode = 0xec)]
     fn trigger_exists(kind: scenario::TriggerKind, key: i32) -> _;
     #[native(opcode = 0xed)]
     fn get_replay_skit(index: _) -> _;
     #[native(opcode = 0xee, yields)]
-    fn preview_skit(skit_id: skits::SkitId);
+    fn preview_skit(#[asset("skit")] skit_id: skits::SkitId);
     #[native(opcode = 0xf0)]
     fn get_skit_ticks() -> _;
     #[native(opcode = 0xf1, writes = [])]

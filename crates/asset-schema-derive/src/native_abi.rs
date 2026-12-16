@@ -2,14 +2,11 @@
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote};
 use std::collections::BTreeSet;
-use syn::{
-    Attribute, FnArg, Ident, ItemTrait, LitInt, Pat, ReturnType, TraitItem, Type, ext::IdentExt,
-};
+use syn::{Attribute, FnArg, ItemTrait, LitInt, Pat, ReturnType, TraitItem, Type, ext::IdentExt};
 
 #[derive(Default)]
 struct Native {
     opcode: Option<u8>,
-    variant: Option<Ident>,
     control_flow: bool,
     yields: bool,
     unknown_return: bool,
@@ -38,7 +35,6 @@ impl Native {
                     "opcode" => {
                         result.opcode = Some(meta.value()?.parse::<LitInt>()?.base10_parse()?)
                     }
-                    "variant" => result.variant = Some(meta.value()?.parse()?),
                     "control_flow" => result.control_flow = true,
                     "yields" => result.yields = true,
                     "unknown_return" => result.unknown_return = true,
@@ -127,17 +123,8 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
             .opcode
             .ok_or_else(|| syn::Error::new_spanned(sig, "missing native opcode"))?;
         let control_flow = native.control_flow;
-        if control_flow && native.variant.is_some() {
-            return Err(syn::Error::new_spanned(
-                sig,
-                "control flow has no NativeCall variant",
-            ));
-        }
         if !control_flow {
-            let variant = match native.variant {
-                Some(name) => name,
-                None => format_ident!("{}", super::renamed(&name, Some("PascalCase"), true)?),
-            };
+            let variant = format_ident!("{}", super::renamed(&name, Some("PascalCase"), true)?);
             let docs = method
                 .attrs
                 .iter()
@@ -148,6 +135,7 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
         }
         let mut arguments = Vec::new();
         let mut types = Vec::new();
+        let mut families = Vec::new();
         for arg in &sig.inputs {
             let FnArg::Typed(arg) = arg else {
                 return Err(syn::Error::new_spanned(arg, "unexpected self parameter"));
@@ -155,11 +143,15 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
             let Pat::Ident(pat) = &*arg.pat else {
                 return Err(syn::Error::new_spanned(arg, "expected a parameter name"));
             };
-            if !arg.attrs.is_empty()
-                || pat.by_ref.is_some()
-                || pat.mutability.is_some()
-                || pat.subpat.is_some()
-            {
+            let mut kinds = Vec::new();
+            for attr in &arg.attrs {
+                if !attr.path().is_ident("asset") {
+                    return Err(syn::Error::new_spanned(attr, "expected #[asset(...)]"));
+                }
+                kinds.push(attr.parse_args::<syn::LitStr>()?);
+            }
+            families.push(quote!(strings(&[#(#kinds),*])));
+            if pat.by_ref.is_some() || pat.mutability.is_some() || pat.subpat.is_some() {
                 return Err(syn::Error::new_spanned(
                     arg,
                     "expected a plain native parameter",
@@ -202,6 +194,7 @@ pub(super) fn expand(catalog: ItemTrait) -> syn::Result<TokenStream> {
                 name: #name.into(),
                 arguments: strings(&[#(#arguments),*]),
                 argument_types: strings(&[#(#types),*]),
+                asset_families: vec![#(#families),*],
                 result_type: #result,
                 authoring_available: #available,
                 returns_value: #returns,
