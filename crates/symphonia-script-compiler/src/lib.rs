@@ -17,7 +17,7 @@ pub enum ScriptKind {
     Field,
     Model,
     Library,
-    /// Readable original-game bytecode, retaining the legacy memory/native ABI.
+    /// Readable scenario bytecode with the original memory and native ABI.
     Scenario,
 }
 
@@ -109,10 +109,10 @@ pub fn compile(
     let (program, analysis) = scenario::compile_body(input, &definitions)?;
     Ok(Compilation {
         kind: ScriptKind::Scenario,
+        assets: program.assets().to_vec(),
+        scenario_bytes: program.assets().is_empty().then_some(analysis.data),
         program,
-        assets: Vec::new(),
         sources: inputs,
-        scenario_bytes: Some(analysis.data),
     })
 }
 

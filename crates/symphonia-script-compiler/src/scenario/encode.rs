@@ -5,7 +5,9 @@ use crate::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 use symphonia_script::{
-    Program, scenario,
+    Program,
+    authored::AssetDeclaration,
+    scenario,
     semantics::{self, NativeRegistry},
 };
 
@@ -23,7 +25,13 @@ pub(super) fn assemble_source(
     definitions: &Definitions,
 ) -> Result<(Vec<u8>, Location), Diagnostic> {
     let tokens = syntax::lex(file, source)?;
-    Parser::new(scenario_body(&tokens)?, definitions, false).module()
+    let output = Parser::new(scenario_body(&tokens)?, definitions, false).module()?;
+    if !output.assets.is_empty() {
+        return Err(output
+            .at
+            .error("original scenario binaries cannot encode named assets"));
+    }
+    Ok((output.bytes, output.at))
 }
 
 fn scenario_body(tokens: &[Token]) -> Result<Cursor<'_>, Diagnostic> {
@@ -48,8 +56,9 @@ pub(crate) fn compile_body(
     input: Cursor<'_>,
     definitions: &Definitions,
 ) -> Result<(Program, scenario::Analysis), Diagnostic> {
-    let (bytes, at) = Parser::new(input, definitions, false).module()?;
-    Program::decode_with_analysis(&bytes).map_err(|e| at.error(e.to_string()))
+    let output = Parser::new(input, definitions, false).module()?;
+    Program::link_scenario(&output.bytes, output.assets, &output.offsets)
+        .map_err(|e| output.at.error(e.to_string()))
 }
 
 pub(crate) fn validate_syntax(input: Cursor<'_>) -> Result<(), Diagnostic> {
@@ -58,7 +67,17 @@ pub(crate) fn validate_syntax(input: Cursor<'_>) -> Result<(), Diagnostic> {
         .map(|_| ())
 }
 
+struct Assembly {
+    bytes: Vec<u8>,
+    at: Location,
+    assets: Vec<AssetDeclaration>,
+    offsets: Vec<usize>,
+}
+
 struct Parser<'a> {
+    assets: Vec<AssetDeclaration>,
+    named: BTreeMap<String, u32>,
+    offsets: Vec<usize>,
     input: Cursor<'a>,
     definitions: &'a Definitions,
     registry: &'static NativeRegistry,
@@ -88,6 +107,9 @@ impl<'a> Parser<'a> {
             registry: NativeRegistry::gqseaf(),
             syntax_only,
             bytes: Vec::new(),
+            named: BTreeMap::new(),
+            assets: Vec::new(),
+            offsets: Vec::new(),
             code_base: None,
             labels: BTreeMap::new(),
             fixups: Vec::new(),
@@ -263,7 +285,85 @@ impl<'a> Parser<'a> {
         }
         Ok(())
     }
-    fn module(mut self) -> Result<(Vec<u8>, Location), Diagnostic> {
+    fn asset(&mut self, kind: String) -> Result<u32, Diagnostic> {
+        let Kind::Text(path) = self.input.token().kind.clone() else {
+            return Err(self.input.at().error("expected resource path"));
+        };
+        if path.contains(['\\', ':']) || path.split('/').any(|p| matches!(p, "" | "." | "..")) {
+            return Err(self
+                .input
+                .at()
+                .error(format!("invalid resource path '{path}'")));
+        }
+        let index = u16::try_from(self.assets.len())
+            .map_err(|_| self.input.at().error("too many assets"))?;
+        self.assets.push(AssetDeclaration {
+            index: index.into(),
+            kind,
+            path,
+        });
+        self.input.advance();
+        Ok(index.into())
+    }
+
+    fn emit_asset(&mut self, index: u32) -> Result<(), Diagnostic> {
+        self.offsets.push(self.bytes.len());
+        self.emit("push.u16", index)
+    }
+
+    fn argument(
+        &mut self,
+        native: &semantics::NativeProcedure,
+        i: usize,
+    ) -> Result<(), Diagnostic> {
+        let kinds = native
+            .asset_families
+            .get(i)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let index = match &self.input.token().kind {
+            Kind::Text(path) => {
+                let roots = &self.definitions.asset_roots;
+                let kind = kinds
+                    .iter()
+                    .filter_map(|kind| {
+                        let root = *roots.get(kind.as_str())?;
+                        path.strip_prefix(root)
+                            .filter(|suffix| suffix.starts_with('/'))
+                            .map(|_| (root.len(), kind))
+                    })
+                    .max_by_key(|(len, _)| *len)
+                    .map(|(_, kind)| kind)
+                    .or_else(|| kinds.first())
+                    .ok_or_else(|| {
+                        self.input.at().error(format!(
+                            "{} argument {} requires a scalar",
+                            native.name,
+                            i + 1
+                        ))
+                    })?;
+                self.asset(kind.clone())?
+            }
+            Kind::Word(name) if self.named.contains_key(name) => {
+                let index = self.named[name];
+                let kind = &self.assets[index as usize].kind;
+                if !kinds.contains(kind) {
+                    return Err(self.input.at().error(format!(
+                        "{} argument {} does not accept {kind}",
+                        native.name,
+                        i + 1
+                    )));
+                }
+                self.input.advance();
+                index
+            }
+            _ => return self.evaluate(),
+        };
+        self.emit_asset(index)?;
+        self.emit("calc", 0)
+    }
+
+    fn module(mut self) -> Result<Assembly, Diagnostic> {
         while !matches!(self.input.token().kind, Kind::End) {
             if self.input.take("use") {
                 let path = self.input.path()?;
@@ -274,6 +374,28 @@ impl<'a> Parser<'a> {
                         .error("scenario imports must name a generated std module"));
                 };
                 self.imports.insert(module.into());
+                self.input.expect(";")?;
+            } else if self.input.take("asset") {
+                let name = self.input.name()?;
+                self.input.expect(":")?;
+                let ty = self.input.name()?;
+                let kind = self
+                    .registry
+                    .iter()
+                    .flat_map(|proc| proc.asset_families.iter().flatten())
+                    .find(|kind| {
+                        **kind == ty || kind.replace(['_', '-'], "").eq_ignore_ascii_case(&ty)
+                    })
+                    .ok_or_else(|| {
+                        self.input
+                            .at()
+                            .error(format!("unknown scenario resource type '{ty}'"))
+                    })?;
+                self.input.expect("=")?;
+                let index = self.asset(kind.clone())?;
+                if self.named.insert(name, index).is_some() {
+                    return Err(self.input.at().error("duplicate asset declaration"));
+                }
                 self.input.expect(";")?;
             } else if self.input.take("events") {
                 self.events()?;
@@ -369,7 +491,12 @@ impl<'a> Parser<'a> {
                     })?;
             }
         }
-        Ok((self.bytes, at.clone()))
+        Ok(Assembly {
+            bytes: self.bytes,
+            at: at.clone(),
+            assets: self.assets,
+            offsets: self.offsets,
+        })
     }
     fn data(&mut self) -> Result<(), Diagnostic> {
         self.input.expect("{")?;
@@ -650,6 +777,12 @@ impl<'a> Parser<'a> {
                 )));
             }
             Some(actual)
+        } else if let Kind::Word(name) = &self.input.token().kind
+            && let Some(&index) = self.named.get(name)
+        {
+            self.input.advance();
+            self.emit_asset(index)?;
+            None
         } else if self.input.take("globals") {
             self.input.expect("[")?;
             let index = self.integer()?;
@@ -704,7 +837,7 @@ impl<'a> Parser<'a> {
                                 .error(format!("unexpected parameter '{parameter}' in '{name}'")));
                         }
                     }
-                    self.evaluate()?;
+                    self.argument(native, count)?;
                     self.emit("arg", 0)?;
                     count += 1;
                     if self.input.take(")") {
