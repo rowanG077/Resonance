@@ -153,7 +153,7 @@ fn catalogue(
     selected: Option<u16>,
 ) -> Result<BTreeMap<u16, (String, PathBuf)>> {
     let mut songs = BTreeMap::new();
-    for row in dol::slice(exe, SONGS, 113 * 8)?.chunks_exact(8) {
+    for row in dol::slice(exe, SONGS, 113 * 8)?.as_chunks::<8>().0 {
         let id = dol::u16(row, 0)?;
         if id == u16::MAX {
             break;

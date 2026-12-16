@@ -107,7 +107,7 @@ fn read_member(file: &mut fs::File, member: &Member) -> Result<Vec<u8>> {
 
 fn archive_bases(exe: &[u8]) -> Result<BTreeMap<String, u32>> {
     let mut found = BTreeMap::new();
-    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;
@@ -539,7 +539,7 @@ pub fn cook_event_speech(root: &Path, library: &Path, selected: Option<u32>) -> 
         fields: BTreeMap::new(),
     };
     let mut archives = Vec::new();
-    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;
@@ -641,7 +641,7 @@ impl BattleNames {
 pub fn cook_battle_speech(root: &Path, library: &Path, selected: Option<u32>) -> Result<Mappings> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let mut declaration = None;
-    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;
@@ -746,7 +746,7 @@ pub fn cook(root: &Path, library: &Path) -> Result<()> {
 fn native_voice_archives(exe: &[u8]) -> Result<(BTreeMap<u32, String>, u32)> {
     let mut archives = BTreeMap::new();
     let mut battle_base = None;
-    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;

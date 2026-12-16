@@ -68,7 +68,13 @@ fn encode_uncached(levels: &[crate::texture::Pixels]) -> Result<Vec<u8>> {
     let mut blocks = Vec::with_capacity(levels.len());
     for level in levels {
         let mut settings = Settings::new(Format::Bc7, Effort::Quality);
-        if level.rgba.chunks_exact(4).any(|pixel| pixel[3] == 0) {
+        if level
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] == 0)
+        {
             settings = settings.with_alpha(AlphaPolicy::PreserveZeroAlpha);
         }
         let (w, h) = (level.width, level.height);
@@ -107,7 +113,7 @@ pub(crate) fn decode_level(width: u32, height: u32, bytes: &[u8]) -> Result<Vec<
         "invalid GPU block payload"
     );
     let mut pixels = vec![0; (width * height * 4) as usize];
-    for (index, block) in bytes.chunks_exact(BLOCK_BYTES).enumerate() {
+    for (index, block) in bytes.as_chunks::<BLOCK_BYTES>().0.iter().enumerate() {
         let (bx, by) = (index as u32 % columns * 4, index as u32 / columns * 4);
         let mut decoded = [0; 64];
         bcdec_rs::bc7(block, &mut decoded, 16);

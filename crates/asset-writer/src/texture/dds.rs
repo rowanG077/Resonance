@@ -83,7 +83,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
         if block == 0 {
             rgba.copy_from_slice(payload);
             if matches!(format, 87 | 91) {
-                for pixel in rgba.chunks_exact_mut(4) {
+                for pixel in rgba.as_chunks_mut::<4>().0 {
                     pixel.swap(0, 2);
                 }
             }
@@ -108,7 +108,7 @@ pub fn decode(bytes: &[u8]) -> Result<Vec<Pixels>> {
             }
         }
         if opaque {
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }

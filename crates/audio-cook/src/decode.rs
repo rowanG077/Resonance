@@ -49,7 +49,7 @@ pub fn programs(
             "invalid instrument {id} length"
         );
         let mut program = Vec::new();
-        for (pc, bytes) in bytes.chunks_exact(8).enumerate() {
+        for (pc, bytes) in bytes.as_chunks::<8>().0.iter().enumerate() {
             let command = command(bank, read::u32(bytes, 0)?, read::u32(bytes, 4)?, sustains)
                 .with_context(|| format!("instrument {id}, instruction {pc}"))?;
             match command {
@@ -1028,7 +1028,9 @@ mod tests {
             assert!(voices.iter().any(|voice| voice.macro_id == program));
             let commands = bank
                 .object(ObjectKind::Macro, program)?
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|bytes| {
                     command(
                         &bank,
@@ -1090,7 +1092,9 @@ mod tests {
             assert!(voices.iter().any(|voice| voice.macro_id == program));
             let commands = bank
                 .object(ObjectKind::Macro, program)?
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|bytes| {
                     command(
                         &bank,
@@ -1120,7 +1124,9 @@ mod tests {
         }
         let commands = bank
             .object(ObjectKind::Macro, 840)?
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|bytes| {
                 command(
                     &bank,

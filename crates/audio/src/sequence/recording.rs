@@ -252,7 +252,9 @@ impl Replay {
             let mut bytes = vec![0u8; count * 24];
             scratch.read_exact(&mut bytes)?;
             self.buffer = bytes
-                .chunks_exact(24)
+                .as_chunks::<24>()
+                .0
+                .iter()
                 .map(|frame| {
                     std::array::from_fn(|bus| {
                         std::array::from_fn(|channel| {

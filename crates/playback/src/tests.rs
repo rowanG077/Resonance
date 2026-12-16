@@ -357,7 +357,7 @@ fn replacing_output_replays_unheard_pcm_without_restarting_the_source() {
     let mut callback = Callback::new(ring.clone(), false);
     let mut samples = [0.; 512];
     callback.render(&mut samples, 2, Duration::ZERO, |s| s);
-    for (index, frame) in samples.chunks_exact(2).enumerate() {
+    for (index, frame) in samples.as_chunks::<2>().0.iter().enumerate() {
         assert_eq!(frame, &[(100 + index) as f32 / 4000.; 2]);
     }
     assert_eq!(handle.epoch, 1);

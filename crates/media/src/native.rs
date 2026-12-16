@@ -134,11 +134,16 @@ fn rgba(frame: h4m::Frame<'_>) -> Vec<u8> {
     for (row, line) in y.data().chunks_exact(y.width()).enumerate() {
         let chroma = row / 2 * u.width();
         let dst = &mut pixels[row * y.width() * 4..];
-        for (x, pair) in line.chunks_exact(2).enumerate() {
+        for (x, pair) in line.as_chunks::<2>().0.iter().enumerate() {
             let u = usize::from(u.data()[chroma + x]);
             let v = usize::from(v.data()[chroma + x]);
             let (r, g, b) = (VR[v], VG[v] + UG[u], UB[u]);
-            for (pixel, &luma) in dst[x * 8..][..8].chunks_exact_mut(4).zip(pair) {
+            for (pixel, &luma) in dst[x * 8..][..8]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(pair)
+            {
                 let y = Y[usize::from(luma)] + 2;
                 let channel = |c: i16| ((y + c) >> 2).clamp(0, 255) as u8;
                 pixel.copy_from_slice(&[channel(r), channel(g), channel(b), 255]);

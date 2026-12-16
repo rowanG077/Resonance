@@ -100,6 +100,10 @@ impl StreamReader {
         }
     }
 
+    pub fn is_empty(&self) -> io::Result<bool> {
+        Ok(self.len()? == 0)
+    }
+
     pub fn identity(&self) -> io::Result<Option<StreamIdentity>> {
         Ok(match self.source.as_ref() {
             Source::File(file) => FileIdentity::new(&file.metadata()?)

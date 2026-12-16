@@ -155,7 +155,7 @@ impl Flac {
 }
 
 enum Audio {
-    H4m(native::Audio),
+    H4m(Box<native::Audio>),
     Flac(Box<Flac>),
 }
 
@@ -173,7 +173,7 @@ impl AudioReader {
                 Ok(Self {
                     sample_rate: audio.metadata().sample_rate(),
                     frames: None,
-                    audio: Audio::H4m(audio),
+                    audio: Audio::H4m(Box::new(audio)),
                 })
             }
             VideoReader::Mjpeg(_) => {
@@ -192,7 +192,9 @@ impl AudioReader {
             Audio::Flac(reader) => reader.next_block(start, cancelled),
             Audio::H4m(reader) => Ok(reader.next_block()?.map(|pcm| {
                 // The game's movie soundtrack swaps the decoder's stereo channels.
-                pcm.chunks_exact(2)
+                pcm.as_chunks::<2>()
+                    .0
+                    .iter()
                     .flat_map(|pair| [pair[1], pair[0]])
                     .map(|s| f32::from(s) / 32768.)
                     .collect()
