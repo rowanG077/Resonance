@@ -17,9 +17,7 @@ impl Preferences {
     pub fn load(file: PathBuf) -> Result<Self> {
         let load_error = || {
             format!(
-                "Cannot load {}. Back it up first. If it has an obsolete button_map array \
-                 containing 0 through 6 in order, remove just that entry through its closing ] \
-                 and restart. See Upgrade your preferences in the installation guide.",
+                "Cannot load {}. Run resonance-import migrate-saves to upgrade older button_map settings. See Upgrade your preferences in the installation guide.",
                 file.display()
             )
         };
