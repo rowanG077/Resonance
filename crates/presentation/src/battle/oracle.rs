@@ -1181,7 +1181,8 @@ impl Oracle {
             })
         };
         let mut inputs = Assets::capture_fixture(
-            &mut (&self.retained)
+            &mut self
+                .retained
                 .library()
                 .context("named library is required")?
                 .snapshot(),
@@ -1192,7 +1193,6 @@ impl Oracle {
                 route: event_route.as_ref().map_or([0; 5], |event| event.route),
                 encounter: Encounter::Formation(formation.clone()),
                 arena: arena.clone(),
-                native_arena: Some(native_arena),
                 defeat: if event_route.is_some() {
                     DefeatPolicy::GameOver
                 } else {
@@ -1207,7 +1207,7 @@ impl Oracle {
                     })
                     .transpose()?,
             },
-            (&self.retained).diagnostics().clone(),
+            self.retained.diagnostics().clone(),
             &(|| false),
         )?;
         #[derive(Deserialize)]
@@ -1386,9 +1386,7 @@ impl Oracle {
                         actor.hp = field(observed, "hp")?;
                         actor.equipment.max_tp = field(observed, "max_tp")?;
                         actor.tp = field(observed, "tp")?;
-                        // Older accepted fixtures required every observed charge to be zero.
-                        let charge = optional_field(observed, "overlimit_charge")?
-                            .unwrap_or(0);
+                        let charge = field(observed, "overlimit_charge")?;
                         if observed.get("overlimit_remaining").is_some() {
                             ensure!(charge == 0, "active Over Limit retains saved charge");
                             resonance_battle::OverLimit::active(field(
@@ -1401,22 +1399,10 @@ impl Oracle {
                         actor.overlimit = resonance_battle::OverLimit::new(charge)?;
                         actor.position = field(observed, "position")?;
                         actor.heading = field(observed, "heading")?;
-                        actor.facing_direction =
-                            resonance_battle::direction_from_heading(actor.heading);
-                        actor.movement.direction = actor.facing_direction;
-                        actor.movement.target_direction = actor.facing_direction;
-                        for (name, direction) in [
-                            ("facing_direction", &mut actor.facing_direction),
-                            ("movement_direction", &mut actor.movement.direction),
-                            ("target_direction", &mut actor.movement.target_direction),
-                        ] {
-                            if observed.get(name).is_some() {
-                                *direction = field(observed, name)?;
-                            }
-                        }
-                        if observed.get("reaction_direction").is_some() {
-                            actor.reaction.direction = field(observed, "reaction_direction")?;
-                        }
+                        actor.facing_direction = field(observed, "facing_direction")?;
+                        actor.movement.direction = field(observed, "movement_direction")?;
+                        actor.movement.target_direction = field(observed, "target_direction")?;
+                        actor.reaction.direction = field(observed, "reaction_direction")?;
                         let stats = &observed["stats"];
                         actor.equipment.stats = resonance_battle::CombatStats {
                             slash: field(stats, "slash")?,
@@ -2322,16 +2308,11 @@ impl Oracle {
                             .context("unmapped recipient target")?;
                         core.restore_fixture_target(actor, ActorId::from_index(target)?)?;
                     }
-                    if setup["actors"][index].get("motion").is_some() {
-                        core.restore_fixture_motion(
-                            actor,
-                            field(&setup["actors"][index], "motion")?,
-                        )?;
-                        frame.actors[index].state = core.actors()[index].clone();
-                        trace.setup["actors"][index]["motion"] = json!(
-                            resonance_battle::FixtureMotion::observe(&core.actors()[index])
-                        );
-                    }
+                    core.restore_fixture_motion(actor, field(&setup["actors"][index], "motion")?)?;
+                    frame.actors[index].state = core.actors()[index].clone();
+                    trace.setup["actors"][index]["motion"] = json!(
+                        resonance_battle::FixtureMotion::observe(&core.actors()[index])
+                    );
                     if setup["actors"][index].get("movement_speed").is_some() {
                         core.restore_fixture_forward_speed(
                             actor,
@@ -2618,12 +2599,9 @@ impl Oracle {
                         trace.setup["actors"][actor.index()]["overlimit_remaining"] =
                             json!(core.actors()[actor.index()].overlimit.remaining());
                     }
-                    if observed.get("effect_clock").is_some() {
-                        effects
-                            .restore_fixture_actor_clock(actor, field(observed, "effect_clock")?)?;
-                        trace.setup["actors"][actor.index()]["effect_clock"] =
-                            json!(effects.actor_effect_ticks()[actor.index()]);
-                    }
+                    effects.restore_fixture_actor_clock(actor, field(observed, "effect_clock")?)?;
+                    trace.setup["actors"][actor.index()]["effect_clock"] =
+                        json!(effects.actor_effect_ticks()[actor.index()]);
                 }
             }
             let contact_damage = core.take_fixture_contact_damage();
@@ -3389,24 +3367,14 @@ fn setup_actors(source: &[resonance_battle::Actor], observed: &Value) -> Value {
         if observed[index].get("time_stop").is_some() {
             value["time_stop"] = json!(actor.time_stop);
         }
-        if observed[index].get("overlimit_charge").is_some() {
-            value["overlimit_charge"] = json!(actor.overlimit.charge());
-        }
+        value["overlimit_charge"] = json!(actor.overlimit.charge());
         if observed[index].get("overlimit_remaining").is_some() {
             value["overlimit_remaining"] = json!(actor.overlimit.remaining());
         }
-        if observed[index].get("reaction_direction").is_some() {
-            value["reaction_direction"] = json!(actor.reaction.direction);
-        }
-        for (name, direction) in [
-            ("facing_direction", actor.facing_direction),
-            ("movement_direction", actor.movement.direction),
-            ("target_direction", actor.movement.target_direction),
-        ] {
-            if observed[index].get(name).is_some() {
-                value[name] = json!(direction);
-            }
-        }
+        value["reaction_direction"] = json!(actor.reaction.direction);
+        value["facing_direction"] = json!(actor.facing_direction);
+        value["movement_direction"] = json!(actor.movement.direction);
+        value["target_direction"] = json!(actor.movement.target_direction);
         value["stats"] = json!({"slash":actor.equipment.stats.slash,"thrust":actor.equipment.stats.thrust,
             "defense":actor.equipment.stats.defense,"intelligence":actor.equipment.stats.intelligence,
             "accuracy":actor.equipment.stats.accuracy,"evasion":actor.equipment.stats.evasion,"level":actor.equipment.stats.level,
