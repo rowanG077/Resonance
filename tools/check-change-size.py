@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate raw-LF growth against frozen main; --json emits the complete audit ledger."""
+"""Check the historical budget or report tracked growth since the upstream merge base."""
 import argparse
 import collections
 import functools
@@ -105,10 +105,15 @@ def literal(node):
     )
 
 
-@functools.lru_cache(maxsize=128)
-def constant_ranges(data):
+def parse_rust(data):
     tree = json.loads(subprocess.check_output(["rust-analyzer", "parse", "--json"], input=data))
     require(tree["kind"] == "SOURCE_FILE" and tree["end"][0] == len(data), "incomplete Rust parse")
+    return tree
+
+
+@functools.lru_cache(maxsize=128)
+def constant_ranges(data):
+    tree = parse_rust(data)
     credited = set()
     # Only top-level data items in the actual constants modules qualify.
     # In particular, never descend into test, trait, impl, fn or macro bodies.
@@ -154,8 +159,9 @@ def stamp(path):
     require(stat.S_ISREG(info.st_mode), f"non-regular file: {path}")
     return info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_ino
 
-def current():
-    names = git("ls-files", "-z", "--cached", "--others", "--exclude-standard").split(b"\0")
+def current(tracked_only=False):
+    extra = [] if tracked_only else ["--others", "--exclude-standard"]
+    names = git("ls-files", "-z", "--cached", *extra).split(b"\0")
     return sorted({os.fsdecode(p) for p in names if p and os.path.lexists(ROOT / os.fsdecode(p))})
 
 
@@ -180,11 +186,83 @@ def describe(path, data):
             "sha256": hashlib.sha256(data).hexdigest()}
 
 
+@functools.cache
+def rust_partition(data):
+    """Count inline test spans once and follow test gates into out-of-line modules."""
+    tests, modules = set(), []
+
+    def source(node):
+        return data[node["start"][0]:node["end"][0]].decode()
+
+    def visit(node, scope=(), gated=False):
+        if node["type"] == "Token":
+            return
+        children = node.get("children", [])
+        attrs = [re.sub(r"\s+", "", source(c)) for c in children if c["kind"] == "ATTR"]
+        if not gated and any(a in ("#[test]", "#[bench]", "#[tokio::test]") or
+                             re.match(r'#!?\[cfg\((?!not\().*(?:\btest\b|test-support)', a) for a in attrs):
+            gated = True
+            tests.update(range(node["start"][1], node["end"][1] + (node["end"][2] > 0)))
+        if node["kind"] == "MODULE":
+            name = next(source(c) for c in children if c["kind"] == "NAME")
+            if any(c["kind"] == "SEMICOLON" for c in children):
+                path = next((a.split('"')[1] for a in attrs if a.startswith('#[path="')), None)
+                modules.append((scope, name, path, gated))
+            scope = (*scope, name)
+        for child in children:
+            visit(child, scope, gated)
+
+    visit(parse_rust(data))
+    return len(tests), modules
+
+
+def upstream_counts(files):
+    counts, owners = collections.Counter(), collections.Counter()
+    tests, edges, lines = set(), collections.defaultdict(list), {}
+    for path, data in files.items():
+        row = describe(path, data)
+        counts["text_lines"] += row["lines"]
+        counts["binary_bytes"] += 0 if row["text"] else row["bytes"]
+        if not row["rust"] or path.startswith(CONSTANTS):
+            continue
+        file = Path(path)
+        if {"tests", "benches"}.intersection(file.parts):
+            tests.add(path)
+        inline, modules = rust_partition(data)
+        lines[path] = row["lines"] - inline
+        base = file.parent if file.stem in ("lib", "main", "mod") else file.with_suffix("")
+        for scope, name, override, gated in modules:
+            stem = base.joinpath(*scope, name)
+            choices = ([file.parent / override, stem.parent / override, base / override] if override else
+                       [stem.with_suffix(".rs"), stem / "mod.rs", file.parent / (name + ".rs")])
+            for candidate in choices:
+                child = os.path.normpath(candidate)
+                if child in files:
+                    edges[path].append(child)
+                    if gated:
+                        tests.add(child)
+                    break
+    pending = list(tests)
+    while pending:
+        for child in edges[pending.pop()]:
+            if child not in tests:
+                tests.add(child)
+                pending.append(child)
+    for path in lines.keys() - tests:
+        owners["/".join(path.split("/")[:2])] += lines[path]
+    counts["non_test_rust_outside_constants"] = sum(owners.values())
+    counts.update({"rust/" + owner: lines for owner, lines in owners.items()})
+    return counts
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--upstream", nargs="?", const="origin/main", metavar="REF",
+                        help="report tracked text, binaries and non-test Rust by owner, without applying the frozen gate")
     args = parser.parse_args()
-    entries = [r.split(b"\t", 1) for r in git("ls-tree", "-rz", BASE).split(b"\0") if r]
+    base = git("merge-base", "HEAD", args.upstream).decode().strip() if args.upstream else BASE
+    entries = [r.split(b"\t", 1) for r in git("ls-tree", "-rz", base).split(b"\0") if r]
     baseline = {}
     batch = subprocess.Popen(["git", "-C", str(ROOT), "cat-file", "--batch"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     for header, rawpath in entries:
@@ -195,11 +273,24 @@ def main():
         baseline[os.fsdecode(rawpath)] = batch.stdout.read(size)
         require(batch.stdout.read(1) == b"\n", "invalid git batch record")
     batch.stdin.close(); require(batch.wait() == 0, "could not read baseline blobs")
-    names, snapshots, worktree = current(), {}, {}
+    names, snapshots, worktree = current(bool(args.upstream)), {}, {}
     for path in names:
         snapshots[path] = stamp(ROOT / path)
         worktree[path] = (ROOT / path).read_bytes()
         require(stamp(ROOT / path) == snapshots[path], f"changed while reading: {path}")
+    if args.upstream:
+        before, after = upstream_counts(baseline), upstream_counts(worktree)
+        require(current(True) == names and all(stamp(ROOT / p) == s for p, s in snapshots.items()), "worktree changed during measurement; rerun")
+        delta = after.copy()
+        delta.subtract(before)
+        if args.json:
+            print(json.dumps({"merge_base": base, "baseline": before, "current": after, "net": delta}, indent=2, sort_keys=True))
+        else:
+            print(f"Tracked changes since {base} (test estimates use Rust attributes and module paths)")
+            for name in sorted(delta):
+                if delta[name] or not name.startswith("rust/"):
+                    print(f"{name:42} {before[name]:>12,} -> {after[name]:>12,} ({delta[name]:+,})")
+        return 0
     sides = {"baseline": {p: describe(p, b) for p, b in baseline.items()},
              "current": {p: describe(p, b) for p, b in worktree.items()}}
     totals = {}
