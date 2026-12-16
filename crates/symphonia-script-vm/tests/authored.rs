@@ -679,8 +679,8 @@ fn authored_native_signatures_reject_legacy_resultless_branches() {
     };
     struct NoResult;
     impl Host for NoResult {
-        const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::new()
-            .register_typed(MISSING, |_, _, _| Ok(NativeResult::LegacyNoResult));
+        const AUTHORED_NATIVES: NativeBindings<Self> =
+            NativeBindings::new().register_typed(MISSING, |_, _, _| Ok(NativeResult::NoStackValue));
     }
     let shared = Arc::new(
         Program::from_authored(Module {

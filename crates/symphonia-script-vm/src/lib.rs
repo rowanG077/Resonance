@@ -207,7 +207,7 @@ pub struct Vm {
     arguments_ready: bool,
     // Retail arg/branch read the slot just popped by expression_end.
     expression: Option<NativeValue>,
-    legacy_no_result: bool,
+    native_left_stack_unchanged: bool,
     trace_limit: usize,
     trace: VecDeque<TraceEntry>,
 }
@@ -215,7 +215,7 @@ impl Vm {
     pub fn new(program: Arc<Program>, entry: u32) -> Result<Self, VmError> {
         Self::with_arguments(program, entry, &[])
     }
-    /// Start an authored function with flattened parameters. Legacy entries take none.
+    /// Start an authored function with flattened parameters. Scenario entries take none.
     pub fn with_arguments(
         program: Arc<Program>,
         entry: u32,
@@ -292,13 +292,13 @@ impl Vm {
             frames,
             arguments_ready: false,
             expression: None,
-            legacy_no_result: false,
+            native_left_stack_unchanged: false,
             trace_limit: 0,
             trace: VecDeque::new(),
         })
     }
-    pub fn legacy_return_stack(&self) -> &[u32] {
-        &self.calls
+    pub fn scenario_return_stack(&self) -> Option<&[u32]> {
+        self.program.authored().is_none().then_some(&self.calls)
     }
 
     pub fn pc(&self) -> u32 {
@@ -679,16 +679,12 @@ impl Vm {
             });
         }
         self.pc = next;
-        let no_result = std::mem::take(&mut self.legacy_no_result);
+        let no_result = std::mem::take(&mut self.native_left_stack_unchanged);
         match op {
             Op::Managed(op) => self.managed_op(op)?,
             Op::Push(n) => self.push(Value::scalar(n))?,
             Op::Asset(index) => {
-                let declaration = self
-                    .program
-                    .authored()
-                    .and_then(|m| m.assets.get(index as usize))
-                    .ok_or(Fault::Pc)?;
+                let declaration = self.program.assets().get(index as usize).ok_or(Fault::Pc)?;
                 let asset = host.resolve_asset(declaration).map_err(Fault::Host)?;
                 host.validate_asset(&asset, &declaration.kind)
                     .map_err(Fault::Host)?;
@@ -790,10 +786,10 @@ impl Vm {
                             Some(&check_resource),
                         )?;
                     }
-                    NativeResult::LegacyNoResult if !is_authored => {
-                        self.legacy_no_result = true;
+                    NativeResult::NoStackValue if !is_authored => {
+                        self.native_left_stack_unchanged = true;
                     }
-                    NativeResult::LegacyNoResult => return Err(Fault::NativeResult),
+                    NativeResult::NoStackValue => return Err(Fault::NativeResult),
                     NativeResult::Values(values) => self.return_aggregate(
                         values.into_iter().map(NativeValue::from),
                         result_type,

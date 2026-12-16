@@ -7,29 +7,42 @@ impl Host for EmptyHost {}
 
 #[test]
 fn edited_expressions_share_script_arithmetic_reference_and_write_semantics() {
-    let expression: Expression = serde_json::from_str(
-        r#"{
-        "add":[{"post_increment":[{"state_i16":100}]},{"state_i16":100}]
-    }"#,
-    )
-    .unwrap();
+    use Expression::{Calculate, Constant, State};
+    let op = |name, arguments| Calculate {
+        operator: symphonia_script::semantics::calculator_by_name(name)
+            .unwrap()
+            .opcode,
+        arguments,
+    };
+    let value = State {
+        offset: 100,
+        width: Width::S16,
+    };
+    let expression = op(
+        "add",
+        vec![op("post_increment", vec![value.clone()]), value.clone()],
+    );
     let mut memory = Memory::default();
     memory.write(100, Width::S16, 32767).unwrap();
     assert_eq!(evaluate(&expression, &mut memory).unwrap(), -1);
     assert_eq!(memory.read(100, Width::S16).unwrap(), -32768);
     // Indexing uses the referenced value's signed width and an element offset.
-    let expression: Expression =
-        serde_json::from_str(r#"{"assign":[{"indexed_reference":[{"state_i16":100},2]},123]}"#)
-            .unwrap();
+    let expression = op(
+        "assign",
+        vec![
+            op("indexed_reference", vec![value, Constant(2)]),
+            Constant(123),
+        ],
+    );
     assert_eq!(evaluate(&expression, &mut memory).unwrap(), 123);
     assert_eq!(memory.read(104, Width::S16).unwrap(), 123);
-    for (text, expected) in [
-        (r#"{"divide":[-7,0]}"#, -1),
-        (r#"{"add":[2147483647,1]}"#, i32::MIN),
-        (r#"{"shift_left":[1,32]}"#, 0),
-        (r#"{"shift_right":[-4,32]}"#, -1),
+    for (name, left, right, expected) in [
+        ("divide", -7, 0, -1),
+        ("add", i32::MAX, 1, i32::MIN),
+        ("shift_left", 1, 32, 0),
+        ("shift_right", -4, 32, -1),
     ] {
-        let expression = serde_json::from_str(text).unwrap();
+        let expression = op(name, vec![Constant(left), Constant(right)]);
         assert_eq!(evaluate(&expression, &mut memory).unwrap(), expected);
     }
 }
@@ -57,8 +70,6 @@ fn all_imported_message_expressions_match_the_original_vm() {
     for row in audit["expressions"].as_array().unwrap() {
         let bytes: Vec<u8> = serde_json::from_value(row["bytes"].clone()).unwrap();
         let expression = Expression::from_native(&bytes).unwrap();
-        let encoded = serde_json::to_vec(&expression).unwrap();
-        let expression: Expression = serde_json::from_slice(&encoded).unwrap();
         let mut source = vec![0, 4, 0, 0, 0, 0, 0, 0];
         source.extend_from_slice(&bytes);
         let program = Arc::new(Program::decode(&source).unwrap());
@@ -166,7 +177,7 @@ fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
     memory.write(0x20, Width::S32, 77).unwrap();
     assert_eq!(
         evaluate_with_host(&call, &mut memory, &mut |_, _, _| Ok(
-            NativeResult::LegacyNoResult
+            NativeResult::NoStackValue
         ))
         .unwrap(),
         -1
@@ -178,7 +189,7 @@ fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
     };
     assert!(matches!(
         evaluate_with_host(&nested, &mut memory, &mut |_, _, _| Ok(
-            NativeResult::LegacyNoResult
+            NativeResult::NoStackValue
         )),
         Err(Fault::ValueUnderflow)
     ));

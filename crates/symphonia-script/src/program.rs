@@ -56,8 +56,9 @@ pub struct Program {
     entry: u32,
     events: BTreeMap<(u32, u32), u32>,
     code: Arc<BTreeMap<u32, scenario::Instruction>>,
-    auxiliary: Vec<u8>,
     authored: Option<crate::authored::Module>,
+    scenario_assets: Vec<crate::authored::AssetDeclaration>,
+    messages: Arc<[crate::message::Message]>,
 }
 
 #[derive(Debug, Error)]
@@ -72,7 +73,7 @@ impl scenario::Analysis {
     /// Admit the same executable instructions as the VM without materializing a Program.
     pub fn decode(bytes: &[u8]) -> Result<Self, ProgramError> {
         // Header/code PCs are 16-bit word offsets; bound analysis allocations.
-        if bytes.len() > 4 * 1024 * 1024 {
+        if bytes.len() > scenario::BINARY_LIMIT {
             return Err(ProgramError::Invalid("resource exceeds 4 MiB".into()));
         }
         let analysis = scenario::analyze(bytes)?;
@@ -134,7 +135,35 @@ impl Program {
 
     /// Decode a runtime program and retain the same instruction analysis for source tools.
     pub fn decode_with_analysis(bytes: &[u8]) -> Result<(Self, scenario::Analysis), ProgramError> {
-        let analysis = scenario::Analysis::decode(bytes)?;
+        Self::link_scenario(bytes, Vec::new(), &[])
+    }
+
+    /// Relocate asset operands before sharing the instruction graph with the VM
+    /// and dependency analysis. An index is local to this program, never a selector.
+    pub fn link_scenario(
+        bytes: &[u8],
+        assets: Vec<crate::authored::AssetDeclaration>,
+        offsets: &[usize],
+    ) -> Result<(Self, scenario::Analysis), ProgramError> {
+        let mut analysis = scenario::Analysis::decode(bytes)?;
+        for &offset in offsets {
+            let instruction = analysis.at_offset(offset).copied().ok_or_else(|| {
+                ProgramError::Invalid(format!("asset outside executable code at {offset:#x}"))
+            })?;
+            if instruction.encoding.mnemonic != "push.u16"
+                || !assets
+                    .get(instruction.operand as usize)
+                    .is_some_and(|a| a.index == instruction.operand as u32)
+            {
+                return Err(ProgramError::Invalid(format!(
+                    "invalid asset operand at {offset:#x}"
+                )));
+            }
+            Arc::make_mut(&mut analysis.instructions)
+                .get_mut(&instruction.pc)
+                .unwrap()
+                .encoding = &scenario::ASSET;
+        }
         let header = analysis.header;
         let mut events = BTreeMap::new();
         for record in analysis.records.iter().filter(|r| r.active()) {
@@ -147,17 +176,19 @@ impl Program {
             entry,
             events,
             code: Arc::clone(&analysis.instructions),
-            auxiliary: if header.auxiliary_words == 0 {
-                vec![]
-            } else {
-                bytes[header.auxiliary_offset()..].to_vec()
-            },
             authored: None,
+            scenario_assets: assets,
+            messages: match analysis.messages() {
+                Ok(messages) => messages.into(),
+                // A raw auxiliary section may hold data other than a string table.
+                Err(crate::message::MessageError::Table) => Arc::default(),
+                Err(error) => return Err(ProgramError::Invalid(format!("message table: {error}"))),
+            },
         };
         Ok((program, analysis))
     }
 
-    /// PCs in authored modules are instruction indices, independent of legacy bytes.
+    /// PCs in authored modules are instruction indices, independent of scenario byte offsets.
     pub fn from_authored(module: crate::authored::Module) -> Result<Self, ProgramError> {
         let invalid = |message: &str| ProgramError::Invalid(message.into());
         if module.functions.is_empty() && !module.code.is_empty() {
@@ -206,16 +237,14 @@ impl Program {
             }
             if let crate::authored::ValueLayout::Scalar(crate::authored::Type::Asset(kind)) =
                 state.layout
-            {
-                if !module
+                && !module
                     .assets
                     .get(state.initial as usize)
                     .is_some_and(|asset| asset.kind == kind)
-                {
-                    return Err(invalid(
-                        "persistent asset default is absent from the program bank",
-                    ));
-                }
+            {
+                return Err(invalid(
+                    "persistent asset default is absent from the program bank",
+                ));
             }
         }
         let valid_pc = |pc: u32| (pc as usize) < module.code.len();
@@ -325,7 +354,7 @@ impl Program {
                 | Op::Call(_)
                 | Op::Return
                 | Op::BranchFalse(_) => {
-                    return Err(invalid("legacy instruction in authored module"));
+                    return Err(invalid("scenario instruction in authored module"));
                 }
                 _ => {}
             }
@@ -342,9 +371,21 @@ impl Program {
             entry,
             events: BTreeMap::new(),
             code: Arc::default(),
-            auxiliary: Vec::new(),
             authored: Some(module),
+            scenario_assets: Vec::new(),
+            messages: Arc::default(),
         })
+    }
+
+    pub fn assets(&self) -> &[crate::authored::AssetDeclaration] {
+        self.authored
+            .as_ref()
+            .map_or(&self.scenario_assets, |m| &m.assets)
+    }
+
+    /// The scenario owns its dialogue and identifiers for its entire lifetime.
+    pub fn messages(&self) -> &[crate::message::Message] {
+        &self.messages
     }
 
     pub fn authored(&self) -> Option<&crate::authored::Module> {
@@ -396,12 +437,10 @@ impl Program {
                 .get(usize::from(index))
                 .map(|s| s.as_str().into());
         }
-        let offset = usize::from(index) * 4;
-        let start =
-            u32::from_be_bytes(self.auxiliary.get(offset..offset + 4)?.try_into().ok()?) as usize;
-        let bytes = self.auxiliary.get(start..)?;
-        let bytes = &bytes[..bytes.iter().position(|b| *b == 0)?];
-        let (text, _, invalid) = encoding_rs::SHIFT_JIS.decode(bytes);
-        (!invalid).then_some(text)
+        match self.messages.get(usize::from(index))?.tokens.as_slice() {
+            [] => Some("".into()),
+            [crate::message::Token::Text { text }] => Some(text.as_str().into()),
+            _ => None,
+        }
     }
 }

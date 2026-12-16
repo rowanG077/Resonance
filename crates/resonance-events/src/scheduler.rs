@@ -383,9 +383,8 @@ impl EventRuntime {
                     handle: instance.handle,
                     key: instance.key,
                     program_entry: instance.program.entry(),
-                    legacy_program: instance.program.authored().is_none(),
                     pc: instance.vm.pc(),
-                    legacy_return_stack: instance.vm.legacy_return_stack().to_vec(),
+                    scenario_return_stack: instance.vm.scenario_return_stack().map(<[_]>::to_vec),
                     value_depth: instance.vm.value_depth(),
                     argument_depth: instance.vm.argument_depth(),
                     expression: instance.vm.expression_value().cloned(),
@@ -420,7 +419,7 @@ impl EventRuntime {
                 instance.join,
                 instance.wait,
                 instance.registers,
-                instance.vm.legacy_return_stack()
+                instance.vm.scenario_return_stack()
             )?;
         }
         Ok(())
