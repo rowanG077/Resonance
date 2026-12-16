@@ -17,6 +17,20 @@ pub enum OperatorForm {
     CompoundAssignment,
 }
 
+/// Scalar result before any reference write or postfix restoration.
+#[must_use]
+pub fn calculator_unary_value(op: u8, value: i32) -> Option<i32> {
+    Some(match op {
+        1 | 3 => value.wrapping_add(1),
+        2 | 4 => value.wrapping_sub(1),
+        5 => value.wrapping_neg(),
+        6 => value,
+        7 => !value,
+        8 => i32::from(value == 0),
+        _ => return None,
+    })
+}
+
 /// Value computation shared by the original VM and constant source encodings.
 /// Reference writes for assignment operations are performed by the VM caller.
 #[must_use]

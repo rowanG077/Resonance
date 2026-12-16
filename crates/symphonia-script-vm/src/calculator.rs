@@ -61,15 +61,13 @@ pub(crate) fn calculate(
     if (1..=8).contains(&op) {
         let value = values.last_mut().ok_or(Fault::ValueUnderflow)?;
         let old = value.native_value()?;
-        let n = if op == 8 { 0 } else { number(&old, resolver)? };
-        let changed = match op {
-            1 | 3 => n.wrapping_add(1),
-            2 | 4 => n.wrapping_sub(1),
-            5 => n.wrapping_neg(),
-            6 => n,
-            7 => !n,
-            8 => i32::from(!truth(&old, resolver)?),
-            _ => unreachable!(),
+        // Logical negation compares asset identity to zero without requiring
+        // a unique numeric projection. Arithmetic does require one.
+        let changed = if op == 8 && matches!(old, NativeValue::Asset(_)) {
+            i32::from(!truth(&old, resolver)?)
+        } else {
+            semantics::calculator_unary_value(op, number(&old, resolver)?)
+                .ok_or(Fault::Calculator(op))?
         };
         value.payload = crate::Payload::Native(NativeValue::Scalar(changed));
         if op <= 4 {

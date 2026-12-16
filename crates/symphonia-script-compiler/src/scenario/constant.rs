@@ -3,13 +3,9 @@
 use symphonia_script::semantics;
 
 pub(super) fn unary(op: u8, value: i32) -> Option<i32> {
-    Some(match op {
-        5 => value.wrapping_neg(),
-        6 => value,
-        7 => !value,
-        8 => i32::from(value == 0),
-        _ => return None,
-    })
+    // A constant expression cannot perform a reference write.
+    semantics::calculator(op).filter(|spec| !spec.writes_reference)?;
+    semantics::calculator_unary_value(op, value)
 }
 
 pub(super) fn binary(op: u8, left: i32, right: i32) -> Option<i32> {
