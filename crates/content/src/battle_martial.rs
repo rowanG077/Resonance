@@ -532,7 +532,7 @@ mod authored_tests {
             reference.encode(&crate::animation::Skeleton::single("mo6-hips"))?,
         )?;
         assert!(!root.join(imported_artwork).exists());
-        let library = Library::open_paths(base.path(), &[root.clone()])?;
+        let library = Library::open_paths(base.path(), std::slice::from_ref(&root))?;
         let key = Key::new("battle/artes/ghost-wolf")?;
         let technique = library
             .catalogue::<crate::arte::document::Entry>()?
@@ -541,12 +541,11 @@ mod authored_tests {
         assert_eq!(
             library
                 .catalogue::<crate::characters::Learning>()?
-                .get(&Key::new("characters/lloyd")?)?["ghost-wolf"]
-                .arte,
-            key
+                .get(&Key::new("characters/lloyd")?)?[&key],
+            260000
         );
         let unison = library.document::<crate::battle_rules::Unison>("battle/unison.jsonc")?;
-        assert_eq!(unison.placements[&key].matches, key);
+        assert_eq!(unison.ingredient(&key).unwrap().0, &key);
         let mut snapshot = library.snapshot();
         let captured = action::capture(&mut snapshot, &technique.action, &|| false)?;
         let action = captured.definition;

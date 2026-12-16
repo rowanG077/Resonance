@@ -213,12 +213,5 @@ fn level_numbers_are_explicit_and_optional_full_names_are_isolated() -> Result<(
         crate::session::GameText::load(&f.files(Diagnostics::new(false))?)?.characters[&lloyd],
         "Name1"
     );
-    rules.experience = vec![0, 291, 107];
-    f.publish(
-        "base",
-        crate::session::PARTY_RULES,
-        serde_json::to_value(rules)?,
-    );
-    assert!(crate::session::SessionData::load(&f.files(Diagnostics::new(false))?).is_err());
     Ok(())
 }

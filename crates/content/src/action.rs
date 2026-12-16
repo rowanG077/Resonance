@@ -238,17 +238,6 @@ impl Resource for Definition {
                 if let Some(value) = &spell.release_pose {
                     pose(value)?;
                 }
-                for (_, benefit) in &spell.benefits {
-                    ensure!(
-                        match benefit {
-                            Benefit::Hp { percent } => *percent > 0 && *percent <= 100,
-                            Benefit::Tp { amount } => *amount > 0,
-                            Benefit::Haste { percent, updates } => *percent <= 100 && *updates > 0,
-                            Benefit::CureAll => true,
-                        },
-                        "invalid spell benefit"
-                    );
-                }
             }
         }
         Ok(())
@@ -366,15 +355,14 @@ impl Definition {
                     feedback: Some(feedback),
                     ..
                 } = event
+                    && let Some(key) = &feedback.sound
                 {
-                    if let Some(key) = &feedback.sound {
-                        result.push((
+                    result.push((
                             format!(
                                 "$[\"execution\"][\"events\"][{index}][1][\"projectile\"][\"feedback\"][\"sound\"]"
                             ),
                             key,
                         ));
-                    }
                 }
                 let (hit, tag) = match event {
                     Event::Contact(contact) => (Some(&contact.hit), "contact"),

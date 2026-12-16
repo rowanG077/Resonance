@@ -91,8 +91,7 @@ impl Artwork {
     }
 }
 
-/// Assemble from already captured bytes. This also serves the runtime reader;
-/// it never needs a synthetic legacy descriptor inserted into the file store.
+/// Assemble a source bank from the captured documents.
 pub fn read(
     path: &str,
     diagnostics: &Diagnostics,

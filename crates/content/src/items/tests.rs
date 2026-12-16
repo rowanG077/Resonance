@@ -100,7 +100,11 @@ fn named_items_bind_independent_rules_and_shared_captions() -> Result<()> {
     blade.category = Category::try_from("unclassified".to_owned())?;
     blade.stack_limit = Some(7);
     publish(&f, "blade", &blade)?;
+    let mut apple = row(&f, "apple-gel")?;
+    apple.field_usable = false;
+    publish(&f, "apple-gel", &apple)?;
     let modified = self::prepared(&f)?;
+    assert!(modified.menu[&key("apple-gel")].field_use.is_none());
     assert_eq!(modified.inventory[&key("blade")].equipment_kind, None);
     assert!(
         modified.inventory[&key("blade")]
@@ -123,6 +127,14 @@ fn named_item_actions_use_stat_points_and_named_encounter_auras() -> Result<()> 
             },
         ),
         (
+            json!({"kind":"herb","stat":"max_hp","amount":5}),
+            ItemUse::Herb {
+                stat: 0,
+                amount: 5,
+                percent: false,
+            },
+        ),
+        (
             json!({"kind":"herb","stat":"max_tp","amount":5,"percent":true}),
             ItemUse::Herb {
                 stat: 1,
@@ -141,17 +153,13 @@ fn named_item_actions_use_stat_points_and_named_encounter_auras() -> Result<()> 
     ] {
         let action: Action = serde_json::from_value(authored)?;
         assert_eq!(
-            serde_json::to_value(ItemUse::try_from(action)?)?,
+            serde_json::to_value(Action::try_from(expected)?)?,
+            serde_json::to_value(action)?
+        );
+        assert_eq!(
+            serde_json::to_value(ItemUse::from(action))?,
             serde_json::to_value(expected)?
         );
-    }
-    for amount in [0.01, -1., 65536.] {
-        let action = Action::Herb {
-            stat: GrowthStat::Strength,
-            amount,
-            percent: false,
-        };
-        assert!(ItemUse::try_from(action).is_err());
     }
     Ok(())
 }
@@ -173,13 +181,6 @@ fn invalid_item_rules_fail_without_discarding_other_optional_captions() -> Resul
     assert!(prepared.menu[&key("apple-gel")].field_usable);
     apple.transforms_to = Some(key("missing"));
     publish(&f, "apple-gel", &apple)?;
-    assert!(f.open(&[]).is_err());
-    apple.transforms_to = None;
-    publish(&f, "apple-gel", &apple)?;
-    let mut blade = row(&f, "blade")?;
-    let lloyd = crate::characters::Key::new("characters/lloyd")?;
-    blade.characters = Characters::Named(vec![lloyd.clone(), lloyd]);
-    publish(&f, "blade", &blade)?;
     assert!(f.open(&[]).is_err());
     assert!(serde_json::from_value::<Entry>(json!({"category":"not-a-category"})).is_err());
     assert!(

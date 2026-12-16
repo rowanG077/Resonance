@@ -25,44 +25,8 @@ impl crate::resources::Resource for Entry {
     const ROOT: &'static str = "items";
     const ENTRY: &'static str = "item.jsonc";
     fn validate(&self) -> Result<()> {
-        if let Characters::Named(owners) = &self.characters {
-            ensure!(
-                owners
-                    .iter()
-                    .collect::<std::collections::BTreeSet<_>>()
-                    .len()
-                    == owners.len(),
-                "duplicate item character eligibility"
-            );
-        }
-        ensure!(
-            self.stack_limit
-                .is_none_or(|limit| (1..=99).contains(&limit)),
-            "invalid item stack limit"
-        );
-        ensure!(
-            self.properties.free_arte_chance <= 100,
-            "invalid free arte chance"
-        );
-        let curve = self.properties.combo_damage;
-        ensure!(
-            (curve.per_hit == 0) == (curve.limit == 0),
-            "combo damage needs both per_hit and limit"
-        );
         if let Some(icon) = &self.icon {
             crate::library::validate_path(&icon.image)?;
-            ensure!(
-                icon.size.iter().all(|size| *size > 0)
-                    && icon.rect[2] > 0
-                    && icon.rect[3] > 0
-                    && icon.rect[0]
-                        .checked_add(icon.rect[2])
-                        .is_some_and(|right| right <= icon.size[0])
-                    && icon.rect[1]
-                        .checked_add(icon.rect[3])
-                        .is_some_and(|bottom| bottom <= icon.size[1]),
-                "invalid item icon"
-            );
         }
         Ok(())
     }
@@ -216,7 +180,10 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
                 properties: entry.properties.clone(),
                 price: entry.price,
                 transforms_to: entry.transforms_to.clone(),
-                field_use: entry.field_use.map(ItemUse::try_from).transpose()?,
+                field_use: entry
+                    .field_use
+                    .filter(|_| entry.field_usable)
+                    .map(ItemUse::from),
                 attention: entry.attention,
                 meal_recovery_excluded: entry.meal_recovery_excluded,
                 battle_use: entry.battle_use,

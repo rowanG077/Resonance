@@ -13,8 +13,8 @@ pub struct Art<Font = BitmapFont> {
     pub font: Font,
     /// Character IDs 1–9; four vertically stacked 64×64 expressions each.
     /// Portrait sampling is linear with repeated edges.
-    #[serde(default)]
-    #[serde(with = "crate::ui_art::portraits")]
+    /// Decoded separately so one bad optional portrait cannot hide the others.
+    #[serde(default, with = "crate::ui_art::portraits")]
     pub portraits: [Option<UiTexture>; 9],
     pub meters: MeterColors,
     pub damage: DamageNumbers,
@@ -46,14 +46,12 @@ pub struct Art<Font = BitmapFont> {
     pub feedback: FeedbackArt,
 }
 
-/// A palette-colored region placed on a shared HUD sheet. Older artwork uses
-/// a whole image in the original coordinate space, with no translation.
+/// A palette-colored region placed on a shared HUD sheet.
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HudImage {
     #[serde(flatten)]
     pub texture: UiTexture,
-    #[serde(default)]
     pub offset: [i16; 2],
 }
 
@@ -188,15 +186,9 @@ pub struct NoticeArt {
     #[serde(with = "crate::ui_art::notices")]
     pub icon_origins: [[u16; 2]; 4],
     pub defeated: String,
-    /// Older cooked libraries predate the escape outcome notice.
-    #[serde(default = "escaped_notice")]
     pub escaped: String,
     #[serde(with = "crate::ui_art::characters")]
     pub faces: [HudImage; 9],
-}
-
-fn escaped_notice() -> String {
-    "Escaped".into()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]

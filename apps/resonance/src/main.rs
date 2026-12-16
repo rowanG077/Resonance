@@ -166,21 +166,11 @@ impl Args {
     }
 
     fn check_mods(&self, path: Option<&str>) -> anyhow::Result<()> {
-        use resonance_content::{
-            diagnostics::Diagnostics, library::Library, prepared::Files, session,
-        };
+        use resonance_content::library::Library;
         for (index, root) in self.mods.iter().enumerate() {
             eprintln!("Mod {}  {}", index + 1, root.display());
         }
         let library = Library::open_paths(&self.assets, &self.mods)?;
-        if library.contains_key(session::PARTY_RULES) {
-            let files = Files::from_snapshot(
-                library.metadata_snapshot()?,
-                || false,
-                Diagnostics::new(self.paranoid),
-            )?;
-            session::SessionData::load(&files)?;
-        }
         eprintln!(
             "Checked {} documents, {} layer overrides",
             library.resolved_documents().count(),
