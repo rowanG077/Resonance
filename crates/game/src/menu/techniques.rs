@@ -6,7 +6,7 @@ pub use resonance_battle::TechniqueTarget as TargetKind;
 use resonance_battle::{ActorId, Battle, PreparedTechnique};
 use resonance_content::{arte::document::Key as ArteKey, characters::Key as CharacterKey};
 use resonance_content::{
-    menu_data::{MenuData, TechniqueUse},
+    menu_data::{MenuData, Technique, TechniqueUse, ui_handle},
     session::SessionData,
 };
 use resonance_events::party::{Member, Party, TechniqueShortcut};
@@ -164,20 +164,43 @@ pub struct EditResult {
     pub cue: Option<ServiceCue>,
 }
 
+fn shortcut(party: &Party, member: usize, slot: usize) -> Option<(&CharacterKey, &ArteKey)> {
+    let owner = party.members.get(member)?;
+    if slot >= 4 {
+        let assist = owner.assist_shortcuts.get(slot - 4)?.as_ref()?;
+        return Some((&assist.character, &assist.technique));
+    }
+    Some((&owner.character, owner.shortcuts[slot].as_ref()?))
+}
+
 pub(crate) fn shortcut_selection(
     party: &Party,
     member: usize,
     slot: usize,
 ) -> Option<TechniqueShortcut> {
-    let owner = party.members.get(member)?;
-    if slot >= 4 {
-        return owner.assist_shortcuts.get(slot - 4).cloned().flatten();
-    }
-    let technique = owner.shortcuts[slot].clone()?;
+    let (character, technique) = shortcut(party, member, slot)?;
     Some(TechniqueShortcut {
-        character: owner.character.clone(),
-        technique,
+        character: character.clone(),
+        technique: technique.clone(),
     })
+}
+
+/// The handle is local to this menu catalogue. Saves and edits use the key.
+pub(super) struct ArteRow<'a> {
+    pub id: u16,
+    pub key: &'a ArteKey,
+    pub tech: &'a Technique,
+}
+
+impl<'a> ArteRow<'a> {
+    pub fn get(data: &'a MenuData, key: &ArteKey) -> Option<Self> {
+        let (index, key, tech) = data.techniques.get_full(key)?;
+        Some(Self {
+            id: ui_handle(index).ok()?,
+            key,
+            tech,
+        })
+    }
 }
 
 pub(crate) fn shortcut_choice(
@@ -309,26 +332,36 @@ impl<'a> Page<'a> {
         }
     }
 
+    pub fn member_at(self, slot: usize) -> Result<&'a Member> {
+        self.party
+            .member(self.owner(slot))
+            .ok_or_else(|| anyhow::anyhow!("technique target is absent"))
+    }
+
     pub fn target_stats(
         self,
         field: super::stats::Projection<'_>,
     ) -> Result<resonance_events::party::Stats> {
-        let index = self
-            .party
-            .member_index(self.owner(self.state.target))
-            .map_err(anyhow::Error::msg)?;
-        let member = &self.party.members[index];
-        match self.context {
-            Context::Field { .. } => Ok(field.member(self.data, member)),
+        Ok(self.target_with_stats(field)?.1)
+    }
+
+    pub fn target_with_stats(
+        self,
+        field: super::stats::Projection<'_>,
+    ) -> Result<(&'a Member, resonance_events::party::Stats)> {
+        let member = self.member_at(self.state.target)?;
+        let stats = match self.context {
+            Context::Field { .. } => field.member(self.data, member),
             Context::Battle { battle, actors, .. } => {
                 let actor = actors[self.state.target].0;
-                Ok(super::stats::equipped_stats(
+                super::stats::equipped_stats(
                     self.data,
                     member,
                     &battle.actors()[actor.index()].equipment,
-                ))
+                )
             }
-        }
+        };
+        Ok((member, stats))
     }
 
     pub fn battle(self) -> bool {
@@ -398,76 +431,123 @@ impl<'a> Page<'a> {
     pub fn tech_columns(self) -> usize {
         1
     }
-    pub fn technique_list(self) -> Vec<u16> {
-        let index = self.tech_member_index();
+    fn technique_rows(self, index: usize) -> impl Iterator<Item = ArteRow<'a>> {
         let member = &self.party.members[index];
+        let both = self.party.settings.preferences.learn_both_arte_paths;
         self.session.characters[&member.character]
             .allowed_techniques
             .iter()
-            .filter(|id| {
-                member.techniques.contains(*id)
-                    || self.data.techniques.get(*id).is_some_and(|tech| {
-                        tech.level <= u16::from(member.level)
-                            && match tech.route {
-                                0 => true,
-                                1 => {
-                                    self.party.settings.preferences.learn_both_arte_paths
-                                        || member.technique_balance <= 0
-                                }
-                                2 => {
-                                    self.party.settings.preferences.learn_both_arte_paths
-                                        || member.technique_balance > 0
-                                }
-                                _ => false,
-                            }
-                    })
+            .filter_map(move |key| ArteRow::get(self.data, key))
+            .filter(move |row| {
+                let tech = row.tech;
+                member.techniques.contains(row.key)
+                    || tech.level <= u16::from(member.level)
+                        && match tech.route {
+                            0 => true,
+                            1 => both || member.technique_balance <= 0,
+                            2 => both || member.technique_balance > 0,
+                            _ => false,
+                        }
             })
-            .filter_map(|key| self.data.arte_ui_handle(key).ok())
+    }
+    pub fn technique_list(self) -> Vec<u16> {
+        self.technique_rows(self.tech_member_index())
+            .map(|row| row.id)
             .collect()
     }
-    pub fn selected_technique(self) -> Option<TechniqueShortcut> {
-        if self.state.focus == Focus::Shortcuts {
-            shortcut_selection(self.party, self.member_index(), self.state.slot)
-        } else if matches!(
+    /// Draw the list and its description from the same set of visible artes.
+    pub fn displayed_techniques(
+        self,
+        index: usize,
+    ) -> (Vec<&'a ArteKey>, Option<TechniqueShortcut>) {
+        let list: Vec<_> = self.technique_rows(index).map(|row| row.key).collect();
+        let selection = if self.has_selection() {
+            self.selection(index, || list.get(self.state.row).copied())
+        } else {
+            None
+        };
+        (list, selection)
+    }
+    fn has_selection(self) -> bool {
+        !matches!(
             self.state.focus,
             Focus::Character | Focus::Control | Focus::AssistCharacter
-        ) {
-            None
+        )
+    }
+    fn selected_for(self, index: usize) -> Option<TechniqueShortcut> {
+        self.selection(index, || {
+            self.technique_rows(index)
+                .nth(self.state.row)
+                .map(|row| row.key)
+        })
+    }
+    fn selection(
+        self,
+        index: usize,
+        row: impl FnOnce() -> Option<&'a ArteKey>,
+    ) -> Option<TechniqueShortcut> {
+        match self.state.focus {
+            Focus::Shortcuts => shortcut_selection(self.party, index, self.state.slot),
+            _ => Some(TechniqueShortcut {
+                character: self.party.members[index].character.clone(),
+                technique: row()?.clone(),
+            }),
+        }
+    }
+    pub fn selected_technique(self) -> Option<TechniqueShortcut> {
+        if !self.has_selection() {
+            return None;
+        }
+        self.selected_for(self.tech_member_index())
+    }
+    fn command_row(self, member: usize) -> Option<(&'a CharacterKey, ArteRow<'a>)> {
+        if self.state.focus == Focus::Shortcuts {
+            let (character, key) = shortcut(self.party, member, self.state.slot)?;
+            Some((character, ArteRow::get(self.data, key)?))
         } else {
-            self.technique_list()
-                .get(self.state.row)
-                .map(|&technique| TechniqueShortcut {
-                    character: self.party.members[self.tech_member_index()]
-                        .character
-                        .clone(),
-                    technique: self
-                        .data
-                        .arte_ui_key(technique)
-                        .expect("listed Tech arte")
-                        .clone(),
-                })
+            Some((
+                &self.party.members[member].character,
+                self.technique_rows(member).nth(self.state.row)?,
+            ))
         }
     }
     pub fn tech_description(self) -> Option<TechniqueShortcut> {
+        if self.tech_target_visible() {
+            return None;
+        }
         self.selected_technique()
-            .filter(|_| !self.tech_target_visible())
     }
     pub fn tech_targets_all(self) -> bool {
-        self.selected_technique().is_some_and(|s| {
-            matches!(
-                self.data.techniques[&s.technique].field_use,
-                Some(
-                    TechniqueUse::Recover { party: true, .. } | TechniqueUse::Cure { party: true }
-                )
-            )
-        })
+        self.has_selection()
+            && self
+                .command_row(self.tech_member_index())
+                .and_then(|(_, row)| row.tech.field_use)
+                .is_some_and(TechniqueUse::targets_all)
+    }
+    pub fn targets_all(self, key: &ArteKey) -> bool {
+        self.data.techniques[key]
+            .field_use
+            .is_some_and(TechniqueUse::targets_all)
     }
     pub fn battle_party_target(self) -> bool {
-        self.selected_technique().is_some_and(|selected| {
+        self.selected_technique()
+            .is_some_and(|selected| self.party_target(&selected.character, &selected.technique))
+    }
+    fn party_target(self, character: &CharacterKey, key: &ArteKey) -> bool {
+        self.context
+            .prepared(self.session, character, key)
+            .is_some_and(|(_, row)| row.capabilities.target == TargetKind::Ally)
+    }
+    fn ready_battle_target(self, member: usize, key: &ArteKey) -> Option<TargetKind> {
+        let Context::Battle { battle, .. } = self.context else {
+            return None;
+        };
+        let (actor, prepared) =
             self.context
-                .prepared(self.session, &selected.character, &selected.technique)
-                .is_some_and(|(_, row)| row.capabilities.target == TargetKind::Ally)
-        })
+                .prepared(self.session, &self.party.members[member].character, key)?;
+        battle
+            .technique_queue_admitted(actor, prepared.action)
+            .then_some(prepared.capabilities.target)
     }
     pub fn character_name(self, member: usize) -> &'a str {
         self.party.members[member]
@@ -475,37 +555,29 @@ impl<'a> Page<'a> {
             .expect("prepared character name")
     }
     pub fn technique_cost(self, member: usize, id: u16) -> Option<u32> {
-        if !self.battle() {
-            return Some(u32::from(self.party.members.get(member)?.technique_cost(
+        self.arte_cost(member, self.data.arte_ui_key(id)?)
+    }
+    pub fn arte_cost(self, member: usize, key: &ArteKey) -> Option<u32> {
+        let member = self.party.members.get(member)?;
+        match self.context {
+            Context::Field { at_save_point, .. } => Some(u32::from(member.technique_cost(
                 self.data,
-                self.data.arte_ui_key(id)?,
-                self.at_save_point(),
-            )));
+                key,
+                at_save_point,
+            ))),
+            Context::Battle { battle, .. } => {
+                let (actor, prepared) =
+                    self.context
+                        .prepared(self.session, &member.character, key)?;
+                battle.technique_tp_cost(actor, prepared.action)
+            }
         }
-        let (actor, prepared) = self.context.prepared(
-            self.session,
-            &self.party.members[member].character,
-            self.data.arte_ui_key(id)?,
-        )?;
-        let Context::Battle { battle, .. } = self.context else {
-            return None;
-        };
-        battle.technique_tp_cost(actor, prepared.action)
     }
     pub fn ready(self, member: usize, id: u16) -> bool {
-        if let Context::Battle { battle, .. } = self.context {
-            self.context
-                .prepared(
-                    self.session,
-                    &self.party.members[member].character,
-                    match self.data.arte_ui_key(id) {
-                        Some(key) => key,
-                        None => return false,
-                    },
-                )
-                .is_some_and(|(actor, prepared)| {
-                    battle.technique_queue_admitted(actor, prepared.action)
-                })
+        if self.battle() {
+            self.data
+                .arte_ui_key(id)
+                .is_some_and(|key| self.ready_battle_target(member, key).is_some())
         } else {
             self.technique_cost(member, id)
                 .is_some_and(|cost| cost <= u32::from(self.party.members[member].tp))
@@ -719,10 +791,8 @@ impl Tech {
             }
             Edit::FieldForget { .. } => {
                 self.focus = self.return_to;
-                let count = self
-                    .page(party, session, data, context)
-                    .technique_list()
-                    .len();
+                let page = self.page(party, session, data, context);
+                let count = page.technique_rows(page.tech_member_index()).count();
                 self.row = self.row.min(count.saturating_sub(1));
                 self.reveal(self.page(party, session, data, context).tech_columns());
                 Some(ServiceCue::Confirm)
@@ -731,9 +801,10 @@ impl Tech {
                 member, technique, ..
             } => {
                 if result.changed
-                    && !data
-                        .arte_ui_handle(&technique)
-                        .is_ok_and(|id| self.page(party, session, data, context).ready(member, id))
+                    && !self
+                        .page(party, session, data, context)
+                        .arte_cost(member, &technique)
+                        .is_some_and(|cost| cost <= u32::from(party.members[member].tp))
                 {
                     self.focus = self.return_to;
                 }
