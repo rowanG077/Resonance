@@ -26,7 +26,7 @@ impl symphonia_script_compiler::SourceResolver for Sources<'_> {
                 (|| -> Result<String> {
                     let file = input
                         .layer
-                        .open(input.path, crate::preparation::JSON_LIMIT)?
+                        .open(input.path)?
                         .with_context(|| format!("selected script disappeared: {}", input.path))?;
                     String::from_utf8(file.read(crate::preparation::JSON_LIMIT)?.as_ref().to_vec())
                         .with_context(|| {
@@ -536,7 +536,7 @@ pub(super) fn compose(
     for (ordinal, (layer, paths)) in layers.iter().zip(paths).enumerate() {
         let read = |path: &str| -> Result<Arc<[u8]>> {
             layer
-                .open(path, crate::preparation::JSON_LIMIT)?
+                .open(path)?
                 .with_context(|| format!("missing selected input {path}"))?
                 .read(crate::preparation::JSON_LIMIT)
         };

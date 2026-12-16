@@ -212,33 +212,19 @@ impl Fixture {
         Ok(self.sources("base")?.into_iter().zip(self.sources(layer)?))
     }
 
-    fn sources(&self, layer: &str) -> Result<[Source; 3]> {
-        use std::io::Write;
+    fn sources(&self, layer: &str) -> Result<[Source; 2]> {
         let root = self.0.path().join(layer);
         let directory = Source::directory(&root)?;
         let mut files = BTreeMap::new();
-        let archive = self.0.path().join(format!("{layer}.zip"));
-        let mut zip = zip::ZipWriter::new(File::create(&archive)?);
         directory.visit_entries(|path, is_directory| {
             if is_directory {
                 return Ok(());
             }
             let bytes: Arc<[u8]> = fs::read(root.join(path))?.into();
-            zip.start_file(
-                path,
-                zip::write::SimpleFileOptions::default()
-                    .compression_method(zip::CompressionMethod::Deflated),
-            )?;
-            zip.write_all(&bytes)?;
             files.insert(path.into(), bytes);
             Ok(())
         })?;
-        zip.finish()?;
-        Ok([
-            directory,
-            Source::archive(&archive)?,
-            Source::memory(layer, files)?,
-        ])
+        Ok([directory, Source::memory(layer, files)?])
     }
 
     pub(crate) fn files(
@@ -691,48 +677,6 @@ fn namespace_discovery_rejects_case_ambiguous_names_and_non_directories() -> Res
             .is_err()
         );
     }
-    // Malformed archive metadata is ordinary test bytes, never an OS link.
-    use std::io::Write;
-    let path = fixture.0.path().join("duplicates.zip");
-    let mut archive = zip::ZipWriter::new(File::create(&path)?);
-    for name in ["same.bin", "else.bin"] {
-        archive.start_file(name, zip::write::SimpleFileOptions::default())?;
-        archive.write_all(b"data")?;
-    }
-    archive.finish()?;
-    let mut bytes = fs::read(&path)?;
-    let mut link = bytes.clone();
-    let central = link
-        .windows(4)
-        .position(|signature| signature == b"PK\x01\x02")
-        .context("fixture has no ZIP central record")?;
-    let mut invalid_utf8 = bytes.clone();
-    let local = invalid_utf8
-        .windows(4)
-        .position(|signature| signature == b"PK\x03\x04")
-        .context("fixture has no ZIP local record")?;
-    invalid_utf8[local + 7] |= 0x08; // General-purpose bit 11 declares UTF-8.
-    invalid_utf8[central + 9] |= 0x08;
-    invalid_utf8[local + 30] = 0xff;
-    invalid_utf8[central + 46] = 0xff;
-    fs::write(&path, invalid_utf8)?;
-    assert!(
-        format!("{:#}", Source::archive(&path).unwrap_err()).contains("non-UTF-8 content name")
-    );
-    link[central + 5] = 3; // Unix creator; the archive itself remains an ordinary file.
-    link[central + 38..central + 42].copy_from_slice(&(0o120777u32 << 16).to_le_bytes());
-    fs::write(&path, link)?;
-    assert!(
-        format!("{:#}", Source::archive(&path).unwrap_err())
-            .contains("regular files or directories")
-    );
-    for offset in 0..bytes.len().saturating_sub(7) {
-        if &bytes[offset..offset + 8] == b"else.bin" {
-            bytes[offset..offset + 8].copy_from_slice(b"same.bin");
-        }
-    }
-    fs::write(&path, bytes)?;
-    assert!(format!("{:#}", Source::archive(&path).unwrap_err()).contains("ambiguous archive"));
     Ok(())
 }
 
@@ -1154,11 +1098,8 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
     ] {
         fixture.write(&format!("mods/{name}/data.txt"), value);
     }
-    use std::io::Write;
-    let mut archive = zip::ZipWriter::new(File::create(directory.join("000010-pack.zip"))?);
-    archive.start_file("data.txt", zip::write::SimpleFileOptions::default())?;
-    archive.write_all(b"archive")?;
-    archive.finish()?;
+    fixture.write("mods/000010-pack.zip", b"uninstalled");
+    assert!(Source::directory(&directory.join("000010-pack.zip")).is_err());
     fixture.write("mods/README.txt", b"instructions");
     fixture.write("mods/.resonance-arte-building/data.txt", b"not published");
     let mods = discover_mods(&directory)?;
@@ -1166,13 +1107,7 @@ fn automatic_mods_require_six_digits_and_sort_by_priority_then_name() -> Result<
         mods.iter()
             .map(|p| p.file_name().unwrap().to_str().unwrap())
             .collect::<Vec<_>>(),
-        [
-            "000000-artwork",
-            "000010-pack.zip",
-            "000020-a",
-            "000020-b",
-            "999999-last"
-        ]
+        ["000000-artwork", "000020-a", "000020-b", "999999-last"]
     );
     let library = Library::open_paths(&fixture.0.path().join("base"), &mods)?;
     assert_eq!(&*library.snapshot().read("data.txt", 64)?, b"last");
