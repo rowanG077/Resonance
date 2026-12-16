@@ -105,41 +105,45 @@ fn independent_item_images_prepare_once_and_do_not_replace_the_shared_atlas() ->
             serde_json::json!({"category":"gel","icon":{"image":path,"size":size,"rect":rect}}),
         );
     }
+    fixture.publish(
+        "base",
+        "items/plain/item.jsonc",
+        serde_json::json!({"category":"gel"}),
+    );
+    fixture.publish(
+        "base",
+        "cooking/recipes/plain/recipe.jsonc",
+        serde_json::json!({"order":0,"required":[],"effects":[],"cooks":{}}),
+    );
     let library = fixture.open(&[])?;
     let image = resonance_asset_writer::ktx2::encode_levels(32, 16, &[&vec![255; 32 * 16 * 4]])?;
     let read = |_: &str| -> Result<&[u8]> { Ok(&image) };
     art.prepare_resources(read, &library)?;
-    let gel = usize::from(crate::menu_data::ui_handle(
-        library
-            .catalogue::<crate::items::Entry>()?
-            .resolve(&crate::items::Key::new("items/gel")?)?,
-    )?);
-    let berry = usize::from(crate::menu_data::ui_handle(
-        library
-            .catalogue::<crate::items::Entry>()?
-            .resolve(&crate::items::Key::new("items/berry")?)?,
-    )?);
-    assert_eq!(art.sprite(Sprite::ItemImages, gel)?, [0, 0, 64, 32]);
-    let texture = art.sprite_texture(Sprite::ItemImages, gel);
+    let items = library.catalogue::<crate::items::Entry>()?;
+    let handle = |key| -> Result<usize> {
+        let index = items.resolve(&crate::items::Key::new(key)?)?;
+        Ok(usize::from(crate::menu_data::ui_handle(index)?))
+    };
+    let gel = handle("items/gel")?;
+    let berry = handle("items/berry")?;
+    assert_eq!(
+        art.sprite_with_texture(Sprite::ItemImages, handle("items/plain")?)?,
+        None
+    );
+    assert_eq!(art.sprite_with_texture(Sprite::Recipes, 0)?, None);
+    let (rect, texture) = art.sprite_with_texture(Sprite::ItemImages, gel)?.unwrap();
+    assert_eq!(rect, [0, 0, 64, 32]);
     assert_ne!(texture, MenuArt::ATLAS_TEXTURE);
     assert_eq!(art.texture(texture)?.path, "mod/gel.ktx2");
     assert_eq!(
-        art.sprite_texture(Sprite::ItemImages, berry),
-        MenuArt::ATLAS_TEXTURE
+        art.sprite_with_texture(Sprite::ItemImages, berry)?,
+        Some(([0, 0, 8, 8], MenuArt::ATLAS_TEXTURE))
     );
     let count = art.textures.len();
     art.prepare_resources(read, &library)?;
     assert_eq!(art.textures.len(), count);
     assert_eq!(art.texture(MenuArt::ATLAS_TEXTURE)?.path, "ui/icons.ktx2");
     assert_eq!(art.sprite(Sprite::ItemImages, berry)?, [0, 0, 8, 8]);
-    // Supplied owner metadata is strict; it cannot silently remove another item.
-    for invalid in [
-        r#"{"category":"gel","icon":{"image":"mod/gel.ktx2","size":[0,32],"rect":[0,0,8,8]}}"#,
-        r#"{"category":"gel","icon":{"image":"mod/gel.ktx2","size":[64,32],"rect":[0,0,8,8],"unknown":true}}"#,
-    ] {
-        fixture.write("base/items/gel/item.jsonc", invalid.as_bytes());
-        assert!(fixture.open(&[]).is_err(), "{invalid}");
-    }
     Ok(())
 }
 

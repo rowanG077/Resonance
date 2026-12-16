@@ -135,18 +135,25 @@ impl Drawing<'_> {
         self.text(&menu.full_name(index)?, [32., 68.], 20., WHITE)?;
         self.fitted_text(&title.name, [48., 94.], [18., 20.], 248., WHITE)?;
         self.text_size("Costume", [32., 116.], [12., 18.], GOLD)?;
-        // Events may select an outfit without granting its title. Ownership
-        // restricts the selector, but does not change the outfit's caption.
+        // Prefer the selector's first owned title. Events can also choose an
+        // outfit without granting a title, so keep the same order as fallback.
         let costume = data
             .titles
             .iter()
-            .find(|(_, title)| {
+            .filter(|(_, title)| {
                 title.character == member.character
                     && title.costume.as_ref() == Some(&member.costume)
             })
+            .min_by_key(|(key, title)| (!member.titles.contains(*key), title.order, *key))
             .map(|(key, _)| data.title_text(key).map(|text| text.name.as_str()))
             .transpose()?
-            .unwrap_or("Default");
+            .unwrap_or_else(|| {
+                if menu.wearing_default_costume(member) {
+                    "Default"
+                } else {
+                    "Custom"
+                }
+            });
         self.fitted_text(costume, [104., 116.], [16., 18.], 192., WHITE)?;
         if menu.status.details {
             self.status_traits(menu, member)?;

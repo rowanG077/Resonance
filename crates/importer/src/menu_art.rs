@@ -2,7 +2,7 @@
 use crate::{compression, dol, menu_sprites, menu_ui_labels, text};
 use anyhow::{Result, ensure};
 use resonance_content::menu::{
-    NamedSprite, Sprite,
+    Sprite,
     document::{Definition, EDGES, IMAGES, Image, STYLES, Window},
     sprites::{BARS, COLORS, Gradient, NUMBER_COLORS, Rectangles, SpriteDocument, roles},
 };
@@ -51,7 +51,7 @@ impl Images {
         ensure!(index < bank.count()?, "missing native menu image");
         let (width, height, mut rgba) = menu_sprites::decode_image(bank.bytes, index)?;
         if opacity == Opacity::Background {
-            for pixel in rgba.chunks_exact_mut(4) {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }
@@ -276,12 +276,7 @@ pub(crate) fn cook_with_menu(
                     names.len() == values.len(),
                     "incomplete menu sprite group {group:?}"
                 );
-                Rectangles::Named(
-                    names
-                        .into_iter()
-                        .zip(values.into_iter().map(NamedSprite::Rect))
-                        .collect(),
-                )
+                Rectangles::Named(names.into_iter().zip(values).collect())
             }
         };
         sprites.rects.insert(group, rects);
@@ -291,8 +286,8 @@ pub(crate) fn cook_with_menu(
     let rgba = |at| colors[at..at + 4].try_into().unwrap();
     let palette: BTreeMap<String, [u8; 4]> = COLORS
         .iter()
-        .zip(dol::slice(&exe, 0x8026_bdd0, 44)?.chunks_exact(4))
-        .map(|(&name, row)| (name.into(), row.try_into().unwrap()))
+        .zip(dol::slice(&exe, 0x8026_bdd0, 44)?.as_chunks::<4>().0)
+        .map(|(&name, row)| (name.into(), *row))
         .collect();
     for (&name, gradient) in NUMBER_COLORS
         .iter()

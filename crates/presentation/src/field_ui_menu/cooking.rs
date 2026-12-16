@@ -16,15 +16,12 @@ impl Drawing<'_> {
             .context("menu resources are missing")?
             .session
             .catalogue::<resonance_content::cooking::Recipe>()?;
-        if catalogue.get(recipe)?.icon.is_some() {
-            self.catalogue_sprite(
-                Sprite::Recipes,
-                catalogue.resolve(recipe)?,
-                [x, y, x + size, y + size],
-                [1.; 4],
-            )?;
-        }
-        Ok(())
+        self.catalogue_sprite(
+            Sprite::Recipes,
+            catalogue.resolve(recipe)?,
+            [x, y, x + size, y + size],
+            [1.; 4],
+        )
     }
     fn cooking_description(
         &mut self,

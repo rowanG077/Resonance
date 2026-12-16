@@ -141,10 +141,10 @@ impl Menu {
         self.member()
             .costume_title(&self.resources.as_ref()?.data.titles)
     }
-    fn default_costume(&self) -> Option<resonance_content::costumes::Key> {
+    fn default_costume(&self, member: &Member) -> Option<&resonance_content::costumes::Key> {
         let resources = self.resources.as_ref()?;
-        let owner = &self.member().character;
-        let default = resources.session.characters.get(owner)?.costume.clone();
+        let owner = &member.character;
+        let default = &resources.session.characters.get(owner)?.costume;
         let Some(namespace) = &resources.session.namespace else {
             return Some(default);
         };
@@ -172,7 +172,10 @@ impl Menu {
             progress.script_globals[usize::from(appearance::ANGEL_PROGRESS / 4)],
             &progress.event_flags,
         );
-        bindings.target(u32::from(selector)).ok().cloned()
+        bindings.target(u32::from(selector)).ok()
+    }
+    pub fn wearing_default_costume(&self, member: &Member) -> bool {
+        self.default_costume(member) == Some(&member.costume)
     }
     /// None means an event selected an outfit that has no selectable entry.
     pub fn status_choices(&self) -> (Vec<Choice>, Option<Choice>) {
@@ -180,7 +183,7 @@ impl Menu {
             (
                 self.costumes(),
                 self.costume_title().map(Choice::Title).or_else(|| {
-                    (Some(&self.member().costume) == self.default_costume().as_ref())
+                    self.wearing_default_costume(self.member())
                         .then_some(Choice::Default)
                 }),
             )
@@ -271,7 +274,7 @@ impl Menu {
                     let choice = choices.get(self.status.row)?;
                     if costumes {
                         let costume = match choice {
-                            Choice::Default => self.default_costume()?,
+                            Choice::Default => self.default_costume(self.member())?.clone(),
                             Choice::Title(key) => self
                                 .resources
                                 .as_ref()?

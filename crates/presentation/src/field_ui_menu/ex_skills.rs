@@ -71,8 +71,7 @@ impl Drawing<'_> {
                 }
             };
             self.text(&label, [32., y], 20., GOLD)?;
-            let id = member.ex_skills[slot].as_ref();
-            if id.is_none() {
+            let Some(id) = member.ex_skills[slot].as_ref() else {
                 self.quad(
                     FONT,
                     [112., y + 10., 252., y + 13.],
@@ -80,25 +79,24 @@ impl Drawing<'_> {
                     [0., 0., 0., 1.],
                 );
                 self.quad(FONT, [113., y + 11., 251., y + 12.], [0.5; 4], [1.; 4]);
-            } else {
-                let id = id.unwrap();
-                let enabled = state.focus != Focus::Compounds
-                    || compounds.get(state.compound).is_some_and(|compound| {
-                        ex.characters[&member.character].compounds[compound]
-                            .required
-                            .contains(id)
-                    });
-                self.text(
-                    &captions
-                        .skills
-                        .get(id)
-                        .context("EX skill caption was not prepared")?
-                        .name,
-                    [112., y],
-                    20.,
-                    if enabled { WHITE } else { DISABLED },
-                )?;
-            }
+                continue;
+            };
+            let enabled = state.focus != Focus::Compounds
+                || compounds.get(state.compound).is_some_and(|compound| {
+                    ex.characters[&member.character].compounds[compound]
+                        .required
+                        .contains(id)
+                });
+            self.text(
+                &captions
+                    .skills
+                    .get(id)
+                    .context("EX skill caption was not prepared")?
+                    .name,
+                [112., y],
+                20.,
+                if enabled { WHITE } else { DISABLED },
+            )?;
         }
         let first = state.first;
         let rows = self
@@ -125,10 +123,9 @@ impl Drawing<'_> {
                 let item = &data.items[id];
                 let item_text = data.item_text(id)?;
                 let y = 218. + row as f32 * 25. - rows.offset;
-                self.sprite(
-                    self.spec.sprite(Sprite::Items, item.category.index() - 1)?,
-                    [24., y],
-                );
+                if let Some(sprite) = self.item_sprite(item.category)? {
+                    self.sprite(sprite, [24., y]);
+                }
                 self.text(&item_text.name, [48., y], 16., WHITE)?;
                 self.text(":", [196., y], 16., 5)?;
                 self.number(u32::from(party.items[id]), [244., y], [16., 24.], 5)?;

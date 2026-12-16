@@ -141,15 +141,12 @@ pub enum Sprite {
     Leader,
     WorldHud,
 }
-pub use sprites::NamedSprite;
 #[derive(Debug, Clone, Default)]
 pub struct MenuSprites {
     pub rects: BTreeMap<Sprite, Vec<[u32; 4]>>,
     pub number_colors: Vec<[[u8; 4]; 2]>,
     pub bar_colors: Vec<[[u8; 4]; 4]>,
     pub names: Vec<String>,
-    /// Named item/recipe artwork resolves through their existing catalogues.
-    pub named: BTreeMap<Sprite, BTreeMap<String, NamedSprite>>,
     pub name_overrides: BTreeMap<String, String>,
     pub(crate) texture_slots: BTreeMap<(Sprite, usize), usize>,
 }
@@ -259,14 +256,35 @@ impl MenuArt {
     }
 
     pub fn sprite(&self, group: Sprite, index: usize) -> Result<[u32; 4]> {
+        self.sprite_with_texture(group, index)?
+            .map(|(rect, _)| rect)
+            .with_context(|| format!("missing menu sprite {group:?}[{index}]"))
+    }
+
+    /// Only item and recipe icons may be omitted. A supplied icon keeps its
+    /// texture binding even when loading its image failed.
+    pub fn sprite_with_texture(
+        &self,
+        group: Sprite,
+        index: usize,
+    ) -> Result<Option<([u32; 4], usize)>> {
         let rect = self
             .sprites
             .group(group)?
             .get(index)
             .copied()
             .with_context(|| format!("menu sprite {group:?}[{index}] was not prepared"))?;
+        let texture = match group {
+            Sprite::ItemImages | Sprite::Recipes => {
+                let Some(&texture) = self.sprites.texture_slots.get(&(group, index)) else {
+                    return Ok(None);
+                };
+                texture
+            }
+            _ => Self::ATLAS_TEXTURE,
+        };
         let [x, y, width, height] = rect;
-        let atlas = self.texture(self.sprite_texture(group, index))?;
+        let atlas = self.texture(texture)?;
         ensure!(
             width > 0
                 && height > 0
@@ -276,15 +294,7 @@ impl MenuArt {
                     .is_some_and(|bottom| bottom <= atlas.height),
             "invalid menu sprite {group:?}[{index}]"
         );
-        Ok(rect)
-    }
-
-    pub fn sprite_texture(&self, group: Sprite, index: usize) -> usize {
-        self.sprites
-            .texture_slots
-            .get(&(group, index))
-            .copied()
-            .unwrap_or(Self::ATLAS_TEXTURE)
+        Ok(Some((rect, texture)))
     }
 
     pub fn validate_layout(
@@ -334,12 +344,8 @@ impl MenuArt {
             );
         }
         for (&group, rects) in &self.sprites.rects {
-            for (index, rect) in rects.iter().enumerate() {
-                // Item handle zero represents an empty selection in the prepared catalogue.
-                if group == Sprite::ItemImages && index == 0 && *rect == [0; 4] {
-                    continue;
-                }
-                self.sprite(group, index)?;
+            for index in 0..rects.len() {
+                self.sprite_with_texture(group, index)?;
             }
         }
         ensure!(

@@ -34,7 +34,7 @@ fn monster_preview_overlays_page_content_but_keeps_rank_cursor_and_loading_visib
         let (mut page, mut controls, mut loading, mut cursor) = (0, 0, 0, 0);
         for ((plane, role, _), batch) in &drawing.batches {
             let depth = DepthBand::Field.at(*plane, role.depth());
-            for quad in batch.positions.chunks_exact(4) {
+            for quad in batch.positions.as_chunks::<4>().0 {
                 let [x, y] = [quad[0][0] + 320., (240. - quad[0][1]) * 448. / 480.];
                 if *role == DrawRole::Cursor {
                     assert!(depth > preview);
@@ -184,7 +184,7 @@ fn status_effects_keep_previous_capacity_and_complete_rows_inside_the_panel() ->
         let start = 162 + resistance_count.max(1).div_ceil(2) * 26;
         for ((plane, role, _), batch) in &drawing.batches {
             if *plane == 2 && *role == DrawRole::Text {
-                for quad in batch.positions.chunks_exact(4) {
+                for quad in batch.positions.as_chunks::<4>().0 {
                     let top = ((240. - quad[0][1]) * 448. / 480.).round() as usize;
                     if top >= start {
                         rows.insert(top);
@@ -930,9 +930,12 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
         })
         .map(|(key, _)| key.clone())
         .context("fixture has no party healing item")?;
-    let original_document: serde_json::Value = fixture
+    let original_document = fixture
         .files
-        .json(resonance_content::menu_data::PRESENTATION_PATH)?;
+        .document::<resonance_content::menu_data::document::Presentation>(
+            resonance_content::menu_data::PRESENTATION_PATH,
+        )?
+        .clone();
     for prompt in [
         serde_json::Value::Null,
         serde_json::Value::Bool(false),
@@ -942,15 +945,16 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
     ] {
         let mut document = original_document.clone();
         if prompt.is_null() {
-            document["items"]
+            document
+                .items
                 .as_object_mut()
                 .unwrap()
                 .remove("item_group_prompt");
         } else {
-            document["items"]["item_group_prompt"] = prompt;
+            document.items["item_group_prompt"] = prompt;
         }
         for key in ["confirm_discard", "discarded", "transformed"] {
-            document["labels"].as_object_mut().unwrap().remove(key);
+            document.labels.as_object_mut().unwrap().remove(key);
         }
         let layer = tempfile::tempdir()?;
         let path = layer
@@ -1136,7 +1140,6 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
     // Catalogue preparation rebuilds these slots from the item and recipe owners.
     for group in [Sprite::Recipes, Sprite::ItemImages] {
         artwork.spec.sprites.rects.remove(&group);
-        artwork.spec.sprites.named.remove(&group);
     }
     artwork.spec.sprites.names.clear();
     artwork.spec.sprites.number_colors.clear();
