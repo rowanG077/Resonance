@@ -1,9 +1,10 @@
 {
-  "title": "The Last Word",
-  "script": "skits/martel-chamber-wrong-turn/scenario.sym",
+  "title": "Just Like the Professor",
+  "script": "skits/martel-chamber-impressions/scenario.sym",
   "order": 1000,
   "notification": {
     "trigger": "entry",
+    "story": [108000, 108000],
     "location": { "field": "fields/martel-chamber" },
     "party": ["characters/lloyd", "characters/colette", "characters/genis", "characters/kratos"]
   }

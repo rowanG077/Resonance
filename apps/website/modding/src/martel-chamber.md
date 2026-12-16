@@ -25,7 +25,7 @@ artes [return when you enable them again](layers.md#disable-a-mod-and-keep-playi
 
 On the first visit, open the door with the Sorcerer's Ring. Take the
 teleporter in the hall. After the conversation, try the optional skit
-**The Last Word** or set off around the spring. Each stairway leads
+**Just Like the Professor** or set off around the spring. Each stairway leads
 to a landing. Explore the side passage on the east landing before you
 head to the upper gallery.
 
@@ -400,9 +400,10 @@ across a save and reload. A player installing the mod later
 still encounters the new room. The script skips the exchanges that
 depend on the early party.
 
-The [skit](the-last-word.md) uses a separate entry notification in
-`skits/martel-chamber-wrong-turn/skit.jsonc`. With all four characters
-in the formation, look for **The Last Word** when control returns.
+The [skit](just-like-the-professor.md) uses a separate entry notification in
+`skits/martel-chamber-impressions/skit.jsonc`. Before the oracle, with all four
+characters in the formation, look for **Just Like the Professor** when
+control returns.
 The prompt lasts up to 30 seconds of free control and won't appear
 again once you've watched the skit.
 
@@ -877,5 +878,5 @@ mod and load the original slot to resume inside the room.
 | Leave south and come back | Both pads work. The party doesn't repeat the scene |
 | Take the north pad and return later | The oracle runs on schedule. The return route still passes through the Choir |
 
-For a further project, [write the party's optional conversation](the-last-word.md)
+For a further project, [write the party's optional conversation](just-like-the-professor.md)
 or [change the boss's drops](enemies.md).

@@ -4,7 +4,7 @@ A skit has a notification, a title, a sequence of timed actions and
 reusable portrait artwork. Let's change the title and first spoken line
 of **An Assassin** independently.
 To start with a blank script and direct the cast yourself, try
-[The Last Word](the-last-word.md).
+[Just Like the Professor](just-like-the-professor.md).
 
 ## Change the notification title
 

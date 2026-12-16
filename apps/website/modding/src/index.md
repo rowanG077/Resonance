@@ -18,7 +18,7 @@ Ready to make something larger? [Animate Prism Cross in Blender](prism-cross.md)
 and preview its effects in Resonance. Or build [the Glass Choir](martel-chamber.md),
 a new room in Martel Temple with a puzzle, roaming enemies,
 [a glass guardian](shatter-chime.md) and
-[a party skit](the-last-word.md).
+[a party skit](just-like-the-professor.md).
 
 ## Pick a project
 
