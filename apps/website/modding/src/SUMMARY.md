@@ -32,6 +32,12 @@
 - [Story events, quests and dialogue](story.md)
 - [Skits and portraits](skits.md)
 
+# Presentation
+
+- [Music, voices and sound effects](audio.md)
+- [Menus, fonts and textures](interface.md)
+- [Movies and the opening sequence](movies.md)
+
 # Release
 
 - [Test, troubleshoot and share](sharing.md)
