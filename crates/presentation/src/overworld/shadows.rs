@@ -100,12 +100,16 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     ));
 }
 
+type ShadowAnchors<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Instance, &'static Transform, &'static Visibility),
+    (With<Anchor>, Without<crate::native::ShadowCamera>),
+>;
+
 fn follow(
     owner: State,
-    anchors: Query<
-        (&Instance, &Transform, &Visibility),
-        (With<Anchor>, Without<crate::native::ShadowCamera>),
-    >,
+    anchors: ShadowAnchors<'_, '_>,
     field: Query<
         &Camera,
         (

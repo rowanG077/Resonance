@@ -171,7 +171,7 @@ impl Evidence {
     }
 
     pub(super) fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        Ok(resonance_content::library::decode(&self.read(path)?)?)
+        resonance_content::library::decode(&self.read(path)?)
     }
 
     pub fn formation(&self, original: u16) -> Result<resonance_content::battle_rules::Formation> {

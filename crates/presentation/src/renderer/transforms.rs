@@ -72,31 +72,39 @@ fn mark_dirty_trees(
 // Entity, expected parent, parent's world transform and its change flag.
 type Pending = (Entity, Entity, GlobalTransform, Vec3, bool);
 
+type RootTransforms<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static Transform,
+        &'static mut GlobalTransform,
+        Option<&'static Children>,
+        Ref<'static, TransformTreeChanged>,
+    ),
+    Without<ChildOf>,
+>;
+
+type ChildTransforms<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static Transform,
+        &'static mut GlobalTransform,
+        Option<&'static Children>,
+        &'static ChildOf,
+        Ref<'static, TransformTreeChanged>,
+    ),
+    With<ChildOf>,
+>;
+
 /// Bevy's parallel propagation busy-waits on a shared queue. If a worker is
 /// descheduled while holding its lock, the main and render threads can spend
 /// tens of milliseconds spinning. Walk our modest hierarchies on the caller
 /// instead, retaining dirty-subtree skips and precise global change detection.
 fn propagate(
-    mut roots: Query<
-        (
-            Entity,
-            &Transform,
-            &mut GlobalTransform,
-            Option<&Children>,
-            Ref<TransformTreeChanged>,
-        ),
-        Without<ChildOf>,
-    >,
-    mut nodes: Query<
-        (
-            &Transform,
-            &mut GlobalTransform,
-            Option<&Children>,
-            &ChildOf,
-            Ref<TransformTreeChanged>,
-        ),
-        With<ChildOf>,
-    >,
+    mut roots: RootTransforms<'_, '_>,
+    mut nodes: ChildTransforms<'_, '_>,
     optimizations: Res<StaticTransformOptimizations>,
     affine: Option<Res<Locals>>,
     mut pending: Local<Vec<Pending>>,

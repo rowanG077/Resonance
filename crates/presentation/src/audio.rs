@@ -102,7 +102,7 @@ impl MusicFrames {
                 .value_at(self.frame + i as u64 * resonance_audio::CONTROL_FRAMES as u64)
                 * self.level
         });
-        for (index, output) in self.pcm.chunks_exact_mut(2).enumerate() {
+        for (index, output) in self.pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let mut pcm = self.source.next_frame()?.unwrap_or([0.; 2]);
             if self.mono {
                 pcm = [(pcm[0] + pcm[1]) * 0.5; 2];

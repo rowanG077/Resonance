@@ -376,10 +376,10 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
                     .all(|value| value.is_finite()),
             "invalid randomized projectile launch"
         );
-        validate_authored_action(&launch)?;
+        validate_authored_action(launch)?;
         let mut boundary = false;
         for (label, trace) in [("Dolphin", source), ("native", native)] {
-            boundary |= validate_flight(trace, &launch, label == "Dolphin").with_context(|| {
+            boundary |= validate_flight(trace, launch, label == "Dolphin").with_context(|| {
                 format!(
                     "{label} projectile {} ({} record {})",
                     launch.projectile, launch.template.content.entry, launch.template.index
@@ -394,8 +394,8 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
             && native.setup["contact_damage_observations"] == true
             && native.setup["contact_damage_normalized"] == true
         {
-            let source_contacts = validate_contacts(source, &launch, false)?;
-            let native_contacts = validate_contacts(native, &launch, true)?;
+            let source_contacts = validate_contacts(source, launch, false)?;
+            let native_contacts = validate_contacts(native, launch, true)?;
             if source_contacts == native_contacts && !source_contacts.is_empty() {
                 admitted.contact_timings.insert(launch.projectile);
             }
@@ -1728,17 +1728,13 @@ fn launch_definition(launch: &Launch) -> Result<Value> {
         Ok(matching[0][1]["projectile"]["definition"].clone())
     } else {
         let bank = pinned_json(&launch.template)?;
-        let definition = if let Some(records) = bank["records"].as_array() {
-            records.get(launch.template.index as usize)
-        } else {
-            bank["projectiles"]
-                .as_array()
-                .and_then(|records| records.get(launch.template.index as usize))
-                .and_then(|record| {
-                    record
-                        .get("definition")
-                        .or_else(|| record.get("projectile"))
-                })
+        let index = launch.template.index as usize;
+        let definition = match launch.template.kind {
+            TemplateKind::Projectiles | TemplateKind::Enemy(_) => bank["records"].get(index),
+            TemplateKind::Scene => bank["projectiles"]
+                .get(index)
+                .and_then(|row| row.get("projectile")),
+            TemplateKind::Effects => None,
         };
         definition
             .cloned()

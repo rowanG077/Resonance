@@ -244,7 +244,7 @@ fn dialogue_slices_have_no_aa_seams() -> Result<()> {
         let first = (left * physical[0] as f32 / coordinates[0] as f32) as u32;
         let end = (right * physical[0] as f32 / coordinates[0] as f32) as u32;
         let pixels = tile.data.as_mut().unwrap();
-        for (i, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             let x = i as u32 % physical[0];
             if clipped {
                 pixel[..3].fill(if i < 2 { 0 } else { 255 });

@@ -34,7 +34,8 @@ fn load(app: &mut App, path: &str) -> Result<Handle<Gltf>> {
     let since = Instant::now();
     while !server.is_loaded_with_dependencies(original.id()) {
         app.update();
-        for id in [original.id().untyped()] {
+        {
+            let id = original.id().untyped();
             if let Some(bevy::asset::LoadState::Failed(error)) = server.get_load_state(id) {
                 anyhow::bail!("{path}: {error}");
             }

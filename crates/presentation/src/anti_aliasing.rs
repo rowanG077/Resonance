@@ -138,19 +138,25 @@ impl Plugin for AntiAliasingPlugin {
     }
 }
 
+type AntiAliasingCameras<'w, 's> = Query<
+    'w,
+    's,
+    (
+        Entity,
+        &'static RenderTarget,
+        Has<Camera3d>,
+        Has<SceneMsaa>,
+        &'static mut Msaa,
+        Option<&'static Smaa>,
+    ),
+>;
+
 fn configure_cameras(
     mut commands: Commands,
     settings: Res<AntiAliasingSettings>,
     caps: Res<AntiAliasingCapabilities>,
     primary: Query<Entity, With<bevy::window::PrimaryWindow>>,
-    mut cameras: Query<(
-        Entity,
-        &RenderTarget,
-        Has<Camera3d>,
-        Has<SceneMsaa>,
-        &mut Msaa,
-        Option<&Smaa>,
-    )>,
+    mut cameras: AntiAliasingCameras<'_, '_>,
 ) {
     let choice = caps.effective(settings.0);
     let primary = primary.single().ok();

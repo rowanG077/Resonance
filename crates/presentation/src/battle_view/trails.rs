@@ -736,7 +736,7 @@ impl Edge {
             edge.curvature[i] = (after - before - left * edge.curvature[i - 1]) / diagonal;
         }
         for i in (1..edge.last).rev() {
-            edge.curvature[i] = edge.curvature[i] - upper[i] * edge.curvature[i + 1];
+            edge.curvature[i] -= upper[i] * edge.curvature[i + 1];
         }
         edge
     }
@@ -960,7 +960,7 @@ mod tests {
         trails.advance(&frame, false)?;
         let before = vertices(&trails)?;
         assert_eq!(before.len(), 15 * 6);
-        for (i, quad) in before.chunks_exact(6).enumerate() {
+        for (i, quad) in before.as_chunks::<6>().0.iter().enumerate() {
             let start = i as f32;
             assert_eq!(quad[0].position, [16. - start / 4., 20., 30., 1.]);
             assert_eq!(quad[1].position, [16. - (start + 1.) / 4., 20., 30., 1.]);
@@ -1172,7 +1172,7 @@ mod tests {
             assert_eq!(a.uv, b.uv);
             assert_eq!(a.color, b.color);
         }
-        for (row, band) in committed.chunks_exact(15 * 6).enumerate() {
+        for (row, band) in committed.as_chunks::<{ 15 * 6 }>().0.iter().enumerate() {
             assert_eq!(Vec3::from_slice(&band[0].position), head[row]);
             assert_eq!(Vec3::from_slice(&band[2].position), head[row + 1]);
             assert_eq!(band[0].color[3], 224. / 255.);

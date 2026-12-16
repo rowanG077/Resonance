@@ -1660,7 +1660,7 @@ fn validate_seal_callbacks(
         "seal program has no witnessed callback"
     );
     validate_seal_feedback(trace, binding, recipe, &births)?;
-    for (&(clock, presentation, member), _) in &births {
+    for &(clock, presentation, member) in births.keys() {
         let declarations: Vec<_> = events
             .iter()
             .filter(|event| {

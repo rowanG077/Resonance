@@ -9,9 +9,11 @@ pub(crate) use observer::{
 };
 use std::sync::{Arc, Mutex, Weak, mpsc};
 
+type Observe = Box<dyn Fn(&World, &Observer) + Send + Sync>;
+
 struct Job {
     prepare: Box<dyn Fn(&mut World) -> bool + Send + Sync>,
-    observe: Box<dyn Fn(&World, &Observer) + Send + Sync>,
+    observe: Observe,
 }
 #[derive(Resource, Clone, Default)]
 pub(crate) struct Registry(Option<mpsc::Sender<Job>>);

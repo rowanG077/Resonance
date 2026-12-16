@@ -28,8 +28,8 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     {
         assert_eq!(day_texture, night_texture);
         assert_eq!(
-            day.files.read(&day_texture)?,
-            night.files.read(&night_texture)?
+            day.files.read(day_texture)?,
+            night.files.read(night_texture)?
         );
     }
     assert!(
@@ -82,7 +82,13 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     let mut player = recording.start(resonance_audio::SOURCE_RATE)?;
     let mut fade = resonance_audio::volume::Startup::new(2000, 100, 1185)?;
     let mut gain = 0.;
-    for (index, (pcm, cue)) in actual.chunks_exact(2).zip(cues.chunks_exact(2)).enumerate() {
+    for (index, (pcm, cue)) in actual
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(cues.as_chunks::<2>().0)
+        .enumerate()
+    {
         let frame = player.next_frame()?.unwrap_or([0.; 2]);
         if index.is_multiple_of(resonance_audio::CONTROL_FRAMES) {
             gain = fade.value_at(index as u64);

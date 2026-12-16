@@ -94,10 +94,6 @@ impl Artwork {
         self.command_motion = Default::default();
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "The formation notice can remain visible after the command frame closes."
-    )]
     pub fn render_commands(
         &mut self,
         state: Option<&Frame>,
