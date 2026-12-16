@@ -15,7 +15,8 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
     let mut checkpoint = field_checkpoint(&files)?;
     let party = &mut checkpoint.progress.party;
     party.settings.preferences.learn_both_arte_paths = true;
-    party.settings.preferences.learn_elemental_artes = true;
+    // Elemental learning isn't serialized, even when the party knows variants.
+    party.settings.preferences.learn_elemental_artes = false;
     party.settings.preferences.battle_rank = 2;
     let allowed = data.characters[&party.members[0].character]
         .allowed_techniques
@@ -48,7 +49,7 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
         ))?)
     };
     let before = snapshot(&session)?;
-    let offline = crate::config::Preferences::default();
+    let mut offline = crate::config::Preferences::default();
     offline.apply(&mut session, false);
     assert_eq!(snapshot(&session)?, before);
     // Returning from a battle or another scene must preserve the same settings.
@@ -57,11 +58,32 @@ fn offline_restore_preserves_artes_while_user_config_applies_explicit_preference
 
     let directory = tempfile::tempdir()?;
     let config = directory.path().join("config.toml");
-    std::fs::write(
-        &config,
-        "learn_both_arte_paths = false\nlearn_elemental_artes = true\nbattle_rank = 0\n",
-    )?;
-    let configured = crate::config::Preferences::load(config)?;
+    let mut world = World::new();
+    world.insert_resource(crate::config::Preferences::load(config.clone())?);
+    world.insert_resource(session);
+    crate::config::restore(&mut world);
+    crate::config::update(&mut world);
+    assert!(!config.exists());
+    assert_eq!(snapshot(world.resource::<Session>())?, before);
+
+    // A first edit to an unrelated setting must keep both learning options on.
+    {
+        let mut session = world.resource_mut::<Session>();
+        let party = session.events_mut().world.party.as_mut().unwrap();
+        party.settings.preferences.volumes.music = 42;
+    }
+    crate::config::update(&mut world);
+    let mut session = world.remove_resource::<Session>().unwrap();
+    let mut saved = crate::config::Preferences::load(config.clone())?;
+    assert_eq!(saved.settings.volumes.music, 42);
+    assert!(saved.settings.learn_both_arte_paths && saved.settings.learn_elemental_artes);
+    saved.apply(&mut session, false);
+    assert_eq!(snapshot(&session)?, before);
+
+    let mut settings = saved.settings.clone();
+    settings.learn_both_arte_paths = false;
+    saved.commit(settings)?;
+    let mut configured = crate::config::Preferences::load(config)?;
     configured.apply(&mut session, false);
     for party in [
         session.events().world.party.as_ref().unwrap(),

@@ -184,9 +184,7 @@ arte. Returning to neutral while holding the button does not fire it either;
 release and press the button again.
 Each input source supplies one direction. Sticks use their stronger axis;
 vertical wins ties, including simultaneous keyboard or D-pad presses. Combined
-directions are unsupported and are unassigned on load.
-When loading older saves, opposite horizontal assignments merge into one slot.
-The first saved assignment is kept; later conflicting assignments become unassigned.
+directions and duplicate arte assignments make a save invalid.
 
 Configured prompts show the keyboard or controller assignment for the last
 configured device input used. Unassigned inputs, held buttons, stick jitter and
