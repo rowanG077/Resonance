@@ -10,7 +10,7 @@ messages32 {
     transfer = j"To send the light to another pillar,\ntouch one that stands empty or bears\nonly bands wider than the one you hold.\0";
     unite = j"Gather all four lights at the golden\npillar. What they become belongs\nwithin the sleeping guardian.\0";
     hollow_note = j"Lloyd, look at that circle.\nDo you think the orb goes there?\0";
-    warning = j"Stand back!\nIt's another Golem!\0";
+    warning = j"Stand back!\nIt's a Glass Golem!\0";
     path_open = j"Oh, good! The teleporters are\nworking again!\0";
     move_on = j"Stay close. We'll take the one\nat the far end.\0";
     received = j"Obtained the Glass Orb.\0";

@@ -4,7 +4,7 @@ What would happen if the teleporter took Colette to the wrong room?
 We'll put a new room between two existing ones, lay out a path above
 a spring and build a puzzle with four bands of light. We'll use the same
 field for a treasure chest, two roaming enemies, an optional inscription
-and a glass block that turns into a Golem.
+and a glass block that turns into the Glass Golem.
 
 ![Four bands of light surround the west pillar. An engraved block stands beyond the pillars.](images/glass-choir.png)
 
@@ -713,7 +713,7 @@ skull encounter and the boss fight after a restart. Both choose the
 same `Temple` asset in the scenario. Replacing the layer once changes
 all twelve lamps in both fights.
 
-### Give the Hollow Bell a body
+### Give the Glass Golem a body
 
 Trace the Golem puzzle in the original room `martel-temple-0308`.
 When a Golem becomes a block, the field spawns actor 5000 with
@@ -773,7 +773,7 @@ Open [the overlay](https://github.com/rowanG077/Resonance/blob/main/mods/martel-
 to see how the two [battle records](enemies.md) work together.
 
 1. Make a copy of `monsters/golem-0058`. Give it the next unused
-   number above the current Monster Book entries, the name Hollow Bell
+   number above the current Monster Book entries, the name Glass Golem
    and the location Glass Choir. Change its first statistics row to
    3,200 HP, 175 attack and thrust, 95 experience and 90 Gald.
    Insert it under `monsters/martel-chamber/hollow-bell`.
@@ -785,7 +785,19 @@ to see how the two [battle records](enemies.md) work together.
    circle, hit timing and sound. Ordinary Golems keep their original
    art, moves and statistics.
 
-To try a gentler encounter, lower `bell.statistics[0].hp` to `2200`.
+The Glass Golem awards the [Momentum Ring](equipment.md) through
+the ordinary battle results screen. Replace the first drop on the
+copy before inserting it into `library.monsters`.
+
+```text
+golem.drops[0] = Some("items/momentum-ring");
+golem.drop_chances[0] = 100;
+```
+
+The second drop still has its own roll. The boss only fights once,
+so the field script never needs to grant the ring or track its pickup.
+
+To try a gentler encounter, lower `golem.statistics[0].hp` to `2200`.
 Restart and try both a patrol and the challenge. Only the challenge
 should change.
 
@@ -854,7 +866,7 @@ Run the following checks after changing the room or overlay.
 ```
 
 The first report should list the inherited temple sound effects.
-The second should show the boss's new name and HP. To test removing
+The second should show the boss's name, HP and guaranteed ring drop. To test removing
 the mod, load a copy of a save from inside the room with the mod
 disabled. The party should return to the world map. Re-enable the
 mod and load the original slot to resume inside the room.
@@ -874,7 +886,7 @@ mod and load the original slot to resume inside the room.
 | Reload before pickup | The orb still glints on the ground. The three Operate prompts stay gone |
 | Grab the orb and reload | You have one Glass Orb. The floor is empty |
 | Examine the block | The orb goes inside, the block becomes a Golem and the guardian fights alone |
-| Win the battle | Both pads activate. The orb and the block are gone |
+| Win the battle | Receive the Momentum Ring. Both pads activate. The orb and the block are gone |
 | Leave south and come back | Both pads work. The party doesn't repeat the scene |
 | Take the north pad and return later | The oracle runs on schedule. The return route still passes through the Choir |
 

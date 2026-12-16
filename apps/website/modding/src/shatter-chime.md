@@ -1,7 +1,7 @@
 # Give a boss a signature attack
 
-In [the Glass Choir](martel-chamber.md), the party awakens a glass
-Golem. Its raised fist warns you to move. As the Hollow Bell winds up,
+In [the Glass Choir](martel-chamber.md), the party awakens the Glass
+Golem. Its raised fist warns you to move. As the Golem winds up,
 a seal appears on the floor, then the strike drives a ring of glass up
 through the stone. The player can back away, guard, or risk finishing
 a combo before the blow lands.

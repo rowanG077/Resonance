@@ -23,9 +23,13 @@ room. Step on the center of each floor seal. The first lights one
 eye at the gate. The second lowers the entire grille. After
 moving all four bands of light, pick up the Glass Orb where it lands and examine
 the engraved block. Both teleporters come back to life when you defeat the
-guardian. On later visits the room remains part of the route in both
+Glass Golem. On later visits the room remains part of the route in both
 directions. Disabling the mod while saved here returns you to the world
 map. Enabling it again restores any Glass Orb you were carrying.
+
+The Glass Golem always drops the [Momentum Ring](items/momentum-ring/item.jsonc).
+Anyone can equip it. Each prior hit in the target's current combo adds
+0.3% damage, reaching 15% on hit 51. A new combo starts at zero.
 
 ## Make your own version
 
