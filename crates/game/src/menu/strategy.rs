@@ -94,7 +94,7 @@ impl<'a> Page<'a> {
     }
     pub fn description(self) -> Option<[usize; 2]> {
         let option = if self.state.focus.options() {
-            *self.options().get(self.state.option)?
+            self.option_indices().nth(self.state.option)?
         } else if self.state.focus.setting() {
             usize::from(self.choices(self.member_index())[self.state.group])
         } else {
@@ -109,27 +109,25 @@ impl<'a> Page<'a> {
         }
     }
     pub fn choices(self, member: usize) -> [u8; 3] {
+        let member = &self.party.members[member];
         if self.state.focus.preset() {
-            self.party.strategy_presets.as_ref().map_or(
-                self.data.strategy.presets[self.state.preset]
-                    [&self.party.members[member].character],
-                |presets| presets[self.state.preset].members[&self.party.members[member].character],
+            self.party.strategy_presets.as_ref().map_or_else(
+                || self.data.strategy.presets[self.state.preset][&member.character],
+                |presets| presets[self.state.preset].members[&member.character],
             )
         } else {
-            self.party.members[member].strategy
+            member.strategy
         }
     }
     pub fn options(self) -> Vec<usize> {
-        let member = self.member_index();
+        self.option_indices().collect()
+    }
+    pub fn option_indices(self) -> impl Iterator<Item = usize> + 'a {
+        let character = &self.party.formation[self.state.character];
         self.data.strategy.groups[self.state.group]
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| {
-                row.characters
-                    .contains(&self.party.members[member].character)
-                    .then_some(index)
-            })
-            .collect()
+            .filter_map(move |(index, row)| row.characters.contains(character).then_some(index))
     }
     pub fn character_name(self, member: usize) -> &'a str {
         self.party.members[member]
@@ -305,11 +303,11 @@ impl Strategy {
         } else if focus.setting() && action == Some(MenuAction::Confirm) {
             let page = self.page(party, data);
             let current = usize::from(page.choices(page.member_index())[self.group]);
-            self.option = page
-                .options()
-                .iter()
-                .position(|id| *id == current)
+            let option = page
+                .option_indices()
+                .position(|id| id == current)
                 .unwrap_or(0);
+            self.option = option;
             self.focus = if focus.preset() {
                 PresetOptions
             } else {
@@ -317,13 +315,14 @@ impl Strategy {
             };
             return Ok(Some(ServiceCue::Confirm));
         } else if focus.options() {
-            let options = self.page(party, data).options();
+            let page = self.page(party, data);
             if action == Some(MenuAction::Confirm) {
-                let option = *options
-                    .get(self.option)
+                let option = page
+                    .option_indices()
+                    .nth(self.option)
                     .ok_or_else(|| anyhow::anyhow!("invalid Strategy option"))?
                     as u8;
-                let member = self.page(party, data).member_index();
+                let member = page.member_index();
                 if focus.preset() && party.strategy_presets.is_none() {
                     party.strategy_presets = Some(data.strategy_presets()?);
                 }
@@ -347,7 +346,7 @@ impl Strategy {
             if action == Some(MenuAction::Up) {
                 self.option = old.saturating_sub(1);
             } else if action == Some(MenuAction::Down) {
-                self.option = (old + 1).min(options.len().saturating_sub(1));
+                self.option = (old + 1).min(page.option_indices().count().saturating_sub(1));
             }
             return Ok((old != self.option).then_some(ServiceCue::Navigate));
         }
