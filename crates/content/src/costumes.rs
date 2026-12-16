@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 pub type Key = crate::resources::Key<Entry>;
 
+impl crate::characters::CharacterBound for Entry {
+    const BINDINGS: &'static str = "bindings/costumes.jsonc";
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {

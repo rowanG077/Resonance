@@ -1,11 +1,55 @@
 //! Named titles: one owner for growth, costumes, captions and award parameters.
-use crate::menu_data;
-use anyhow::{Result, ensure};
+use crate::{
+    characters::{self, CharacterBound},
+    library::Library,
+    menu_data,
+    resources::Resource,
+};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub type Key = crate::resources::Key<Entry>;
+
+impl crate::characters::CharacterBound for Entry {
+    const BINDINGS: &'static str = "bindings/titles.jsonc";
+}
+
+impl Key {
+    /// The high byte is a zero-based roster index. The low byte selects the owner's title.
+    pub fn from_native(library: &Library, number: u16) -> Result<Option<&Self>> {
+        let Some(owner) =
+            library.native_asset_if_bound(characters::Entry::FAMILY, u32::from(number >> 8) + 1)?
+        else {
+            return Ok(None);
+        };
+        if !library.contains_key(Entry::BINDINGS) {
+            return Ok(None);
+        }
+        let owner = characters::Key::new(owner.key)?;
+        // Binding ownership was checked against the selected catalogue when opening the library.
+        Ok(owner
+            .bindings::<Entry>(library)?
+            .and_then(|b| b.find(u32::from(number & 255))))
+    }
+
+    pub fn native_id(&self, library: &Library) -> Result<u16> {
+        let owner = &library.catalogue::<Entry>()?.get(self)?.character;
+        let local = owner
+            .bindings::<Entry>(library)?
+            .context("character has no native title selectors")?
+            .original(self)?;
+        let character = library
+            .original_asset(&library.asset_reference(characters::Entry::FAMILY, owner.as_str())?)?;
+        ensure!(
+            (1..=256).contains(&character) && local <= 255,
+            "native title selector exceeds packed16 layout"
+        );
+        Ok((((character - 1) << 8) | local) as u16)
+    }
+}
+
 impl crate::resources::Resource for Entry {
     const FAMILY: &'static str = "title";
     const ROOT: &'static str = "titles";

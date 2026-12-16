@@ -1,6 +1,7 @@
 //! EX choices and compound recipes directly into the named asset document.
 use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
+use resonance_content::characters::CharacterBound;
 use resonance_content::{
     ex_skills::{self, Character, Combination, Skill},
     menu_data::{ExActivation, ExCaption, ExStat, ExStatBonus, ExTendency},
@@ -24,7 +25,7 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
             destination,
             [
                 output::json_file("bindings/ex-skills.jsonc", &bindings)?,
-                output::json_file("bindings/compound-ex-skills.jsonc", &document.compounds)?,
+                output::json_file(Skill::BINDINGS, &document.compounds)?,
                 output::json_file(ex_skills::PATH, &document.configuration)?,
             ],
         )

@@ -1,6 +1,7 @@
 //! Native title rows, stable names and award rules to one editable document.
 use crate::{character_models, dol, output, text};
 use anyhow::{Context, Result, ensure};
+use resonance_content::characters::CharacterBound;
 use resonance_content::{
     overworld::PartyCharacter,
     resources::NativeBindings,
@@ -44,8 +45,11 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
         .write(
             destination,
             [
-                output::json_file("bindings/costumes.jsonc", &costume_bindings)?,
-                output::json_file("bindings/titles.jsonc", &document.bindings)?,
+                output::json_file(
+                    resonance_content::costumes::Entry::BINDINGS,
+                    &costume_bindings,
+                )?,
+                output::json_file(titles::Entry::BINDINGS, &document.bindings)?,
             ],
         )
 }
