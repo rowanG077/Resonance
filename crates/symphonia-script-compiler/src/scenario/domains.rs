@@ -3,14 +3,15 @@
 use super::{Context, Definitions};
 use symphonia_constants::{
     ActorProperty, ActorSelector, AmbientSoundControl, AnimationControl, AnimationSource,
-    BattleMusicSelection, BuiltinFieldModelId, CameraPathCommand, CameraTrackCommand, CharacterId,
-    DialogueAnchor, ExGemUpdate, FIRST_SHARED_FIELD_RESOURCE, FieldOverlayId, FieldSystemCommand,
-    FormationSlotSelector, MenuCommand, OverlayActorId, PartyCharacterId, PartySelection,
-    RenderingCommand, SceneryLayer, SessionCommand, SorcerersRingMode, SoundBinding, SoundControl,
-    SoundSlotOperation, SoundVolume, SpatialSoundVolume, TitleLookup, TitleSelection,
-    TreasureRewardEncoding, WaitCondition, WorldTransferId,
+    BattleMusicSelection, BuiltinFieldModelId, CameraPathCommand as PathCommand,
+    CameraTrackCommand, CharacterId, DialogueAnchor, ExGemUpdate, FIRST_SHARED_FIELD_RESOURCE,
+    FieldOverlayId, FieldSystemCommand, FormationSlotSelector, MenuCommand, OverlayActorId,
+    PartyCharacterId, PartySelection, RenderingCommand, SceneryLayer, SessionCommand,
+    SorcerersRingMode, SoundBinding, SoundControl, SoundSlotOperation, SoundVolume,
+    SpatialSoundVolume, TitleLookup, TitleSelection, TreasureRewardEncoding, WaitCondition,
+    WorldTransferId,
 };
-use symphonia_script::semantics::NativeProcedure;
+use symphonia_script::{NativeCall, semantics::NativeProcedure};
 
 fn known<T: TryFrom<i32>>(value: Option<i32>) -> Option<T> {
     T::try_from(value?).ok()
@@ -18,8 +19,8 @@ fn known<T: TryFrom<i32>>(value: Option<i32>) -> Option<T> {
 
 /// Dialogue, actor node names and door names share the scenario string table.
 pub(super) fn message_slot(opcode: u8, index: usize, values: &[Option<i32>]) -> bool {
-    use symphonia_script::NativeCall::*;
-    match (symphonia_script::NativeCall::try_from(opcode), index) {
+    use NativeCall::*;
+    match (NativeCall::try_from(opcode), index) {
         (Ok(ConfigureDialogue), 6 | 7)
         | (Ok(SetCharacterName | FindActorNode), 1)
         | (Ok(SetSkitSubtitle), 2) => true,
@@ -42,61 +43,47 @@ fn formation_slot(value: i32) -> bool {
     value & !0xffff != 0 && (value & 0xffff) < FormationSlotSelector::ALL.len() as i32
 }
 
-pub(super) fn argument<'a>(
-    native: &'a NativeProcedure,
-    index: usize,
-    values: &[Option<i32>],
-    context: Context,
-    definitions: &'a Definitions,
-) -> Option<&'a str> {
+fn attachment(call: NativeCall) -> bool {
+    use NativeCall::*;
+    matches!(
+        call,
+        WaitActorAnimationFrame
+            | FindActorBodyPart
+            | ConfigureActorBoneRotation
+            | FindActorNode
+            | ConfigureActorAttachment
+            | ConfigureActorBoneTranslation
+            | ConfigureActorBoneScale
+            | SetActorNodeVisibility
+            | ReadActorAttachment
+    )
+}
+
+/// These branches bypass the normal argument interpretation in the original host.
+fn ignored(call: NativeCall, index: usize, values: &[Option<i32>], context: Context) -> bool {
+    use NativeCall::*;
     let at = |index| values.get(index).copied().flatten();
-    // These operands go to battle services in mode9. Camera commands are
-    // ignored outside that mode; relative movement's battle request keys
-    // and final option have not been established as field actor/facing IDs.
-    if native.opcode == 0x93 && context != Context::Battle {
-        return None;
-    }
-    if native.opcode == 0x18 && context == Context::Battle && matches!(index, 0 | 4) {
-        return None;
-    }
-    // Node or bone -1 skips the entire request, including actor lookup.
-    if (matches!(native.opcode, 0xc5 | 0xcc) && at(1) == Some(-1))
-        || (matches!(native.opcode, 0xb5 | 0xc1 | 0xc3 | 0xc4) && at(2) == Some(-1))
+    let controlled = at(0) == Some(ActorSelector::Controlled.raw());
+    // A missing bone skips the entire operation, including the actor lookup.
+    if (matches!(call, SetActorNodeVisibility | ReadActorAttachment) && at(1) == Some(-1))
+        || (matches!(
+            call,
+            ConfigureActorBoneRotation
+                | ConfigureActorAttachment
+                | ConfigureActorBoneTranslation
+                | ConfigureActorBoneScale
+        ) && at(2) == Some(-1))
     {
-        return None;
+        return true;
     }
-    // Model and bone requests resolve these actor keys only in the field.
-    // The attachment query (0xcc) ignores its actor operand outside the field.
-    if index == 0
-        && matches!(
-            native.opcode,
-            0xb1 | 0xb4 | 0xb5 | 0xbc | 0xc1 | 0xc3..=0xc5 | 0xcc
-        )
-    {
-        if !context.is_field()
-            && (native.opcode == 0xcc || at(0) == Some(ActorSelector::Controlled.raw()))
-        {
-            return None;
-        }
-        if context.is_field()
-            && matches!(
-                known(at(0)),
-                Some(
-                    ActorSelector::FourthScenery
-                        | ActorSelector::MainScenery
-                        | ActorSelector::SecondScenery
-                        | ActorSelector::ThirdScenery
-                )
-            )
-        {
-            return Some("scenario::ActorSelector");
-        }
+    if index == 0 && attachment(call) && !context.is_field() {
+        return call == ReadActorAttachment || controlled;
     }
-    // Only configure accepts actor-key aliases and a fourth bank. The edit
-    // handlers send these values to the main bank, so don't imply that alias.
-    if matches!(native.opcode, 0x43..=0x45)
-        && index == 0
-        && matches!(
+    match (call, index) {
+        (ConfigureBattleCamera, _) => context != Context::Battle,
+        (MoveActorRelative, 0 | 4) => context == Context::Battle,
+        // Only configure accepts actor aliases and the fourth scenery bank.
+        (ClearSceneryAnimation | SeekSceneryAnimation | SetSceneryAnimationRate, 0) => matches!(
             known(at(0)),
             Some(
                 SceneryLayer::Fourth
@@ -104,41 +91,57 @@ pub(super) fn argument<'a>(
                     | SceneryLayer::SecondActor
                     | SceneryLayer::ThirdActor
             )
+        ),
+        // Battle spawn uses heading/model requests instead of field emotes and autonomy.
+        (SpawnActor, _) => {
+            controlled || (index >= 4 && matches!(context, Context::Battle | Context::Unspecified))
+        }
+        // Constructors assign a new key rather than looking up an existing actor.
+        (
+            CreateRingStation
+            | CreateSceneActor
+            | SpawnCollisionActor
+            | SpawnSceneryActor
+            | SpawnInteractionActor,
+            0,
+        ) => true,
+        (SetActorAmbientSound | SetCameraTargetActor | CameraPathCommand | PlayActorSound, _) => {
+            context == Context::Battle
+        }
+        (ConfigureActorAnimation, 4) => {
+            known(at(1)) == Some(AnimationSource::Automatic) && context != Context::Battle
+        }
+        _ => false,
+    }
+}
+
+pub(super) fn argument<'a>(
+    native: &'a NativeProcedure,
+    index: usize,
+    values: &[Option<i32>],
+    context: Context,
+    definitions: &'a Definitions,
+) -> Option<&'a str> {
+    use NativeCall::*;
+    let call = NativeCall::from_opcode(native.opcode)?;
+    let at = |index| values.get(index).copied().flatten();
+    if ignored(call, index, values, context) {
+        return None;
+    }
+    if index == 0
+        && attachment(call)
+        && context.is_field()
+        && matches!(
+            known(at(0)),
+            Some(
+                ActorSelector::FourthScenery
+                    | ActorSelector::MainScenery
+                    | ActorSelector::SecondScenery
+                    | ActorSelector::ThirdScenery
+            )
         )
     {
-        return None;
-    }
-    // Field spawn ignores the controlled-player key; battle spawn forwards
-    // it as a request key, not as an existing-actor selector.
-    if native.opcode == 0x10 && at(0) == Some(ActorSelector::Controlled.raw()) {
-        return None;
-    }
-    // Mode9 uses heading/model requests rather than field emotes or autonomy.
-    // An unspecified host cannot establish those mode-dependent identities.
-    if native.opcode == 0x10
-        && index >= 4
-        && matches!(context, Context::Battle | Context::Unspecified)
-    {
-        return None;
-    }
-    // These constructors assign a new scene actor key at object+B8; they
-    // do not resolve an existing actor or the controlled-player alias.
-    if matches!(native.opcode, 0x5c | 0xb9 | 0xba | 0xbb | 0xd6) && index == 0 {
-        return None;
-    }
-    // Battle events skip camera path commands. Camera target and spatial
-    // sound lookups also return no field actor in this mode.
-    if matches!(native.opcode, 0x53 | 0xa6 | 0xd7 | 0xe2) && context == Context::Battle {
-        return None;
-    }
-    // Resource0 restores automatic playback outside battle without reading
-    // flags. Without an execution context, their consumption is also unproven.
-    if native.opcode == 0x9b
-        && index == 4
-        && known(at(1)) == Some(AnimationSource::Automatic)
-        && context != Context::Battle
-    {
-        return None;
+        return Some("scenario::ActorSelector");
     }
     let declared = native.argument_types.get(index).copied();
     if declared == Some("story::StoryFlag")
@@ -147,43 +150,37 @@ pub(super) fn argument<'a>(
     {
         return Some(domain);
     }
-    if native.opcode == 0x27
+    if call == FindPartyMember
         && let Some(value) = at(0).filter(|v| v & !0xffff != 0)
     {
         return formation_slot(value).then_some("scenario::FormationSlotSelector");
     }
-    if native.name == "select_party_member" && known::<PartySelection>(at(index)).is_some() {
+    if call == SelectPartyMember && known::<PartySelection>(at(index)).is_some() {
         return Some("scenario::PartySelection");
     }
     // get_title (80041318) reads the character only for the equipped-title
     // query. Ownership tests use the character packed into the title itself.
-    if native.opcode == 0x2a && index == 0 && known(at(1)) != Some(TitleLookup::Equipped) {
+    if call == GetTitle && index == 0 && known(at(1)) != Some(TitleLookup::Equipped) {
         return None;
     }
-    if native.opcode == 0x2a && index == 1 && known(at(1)) == Some(TitleLookup::Equipped) {
+    if call == GetTitle && index == 1 && known(at(1)) == Some(TitleLookup::Equipped) {
         return Some("scenario::TitleLookup");
     }
     // configure_ex_gem (8004D550) consumes the skill only when assigning
     // a gem. A query or clear ignores the entire fourth operand.
-    if native.opcode == 0x81 && index == 3 && at(2).is_none_or(|level| level <= 0) {
+    if call == ConfigureExGem && index == 3 && at(2).is_none_or(|level| level <= 0) {
         return None;
     }
     if declared == Some("characters::CharacterId")
         && at(index) == Some(ActorSelector::Controlled.raw())
         // These handlers use character records directly, without resolving actors.
-        && !matches!(native.opcode, 0x2a | 0x81 | 0x8c)
+        && !matches!(call, GetTitle | ConfigureExGem | SetEquippedTitle)
     {
         return Some("scenario::ActorSelector");
     }
-    let name = native.arguments[index];
-    let actor = name.ends_with("actor_id")
-        || matches!(
-            name,
-            "portrait_id" | "actor" | "source_actor" | "enemy_actor" | "owner_id"
-        );
     // The fourth dialogue operand is either an actor, a grid cell or screen Y.
     // In particular grid cell 4 is not Raine despite having the same number.
-    if native.opcode == 0x0c {
+    if call == ConfigureDialogue {
         match index {
             2 if at(2).is_some_and(|v| v >= 0) => return None,
             3 => {
@@ -197,7 +194,7 @@ pub(super) fn argument<'a>(
         }
     }
     // This constructor key selects a renderer rather than resolving an actor.
-    if native.opcode == 0x4b
+    if call == CreateOverlay
         && index == 0
         && context.is_field()
         && known(at(0)) == Some(OverlayActorId::LocationCaption)
@@ -209,13 +206,13 @@ pub(super) fn argument<'a>(
             )
             .map(|_| "scenario::OverlayActorId");
     }
-    if actor {
+    if native.actors.contains(&index) {
         return actor_domain(at(index), context);
     }
-    let dynamic = match (native.opcode, index) {
+    let dynamic = match (call, index) {
         // SetFieldLeader and per-character BattleCount both accept only
         // playable members. BattleCount(0) requests the party total.
-        (0x92, 1)
+        (FieldSystem, 1)
             if matches!(
                 known(at(0)),
                 Some(FieldSystemCommand::SetFieldLeader | FieldSystemCommand::BattleCount)
@@ -223,29 +220,29 @@ pub(super) fn argument<'a>(
         {
             Some("characters::CharacterId")
         }
-        (0x93, 0) => Some("battle::BattleCameraCommand"),
-        (0x18, 4) if context.is_field() || context == Context::Skit => {
+        (ConfigureBattleCamera, 0) => Some("battle::BattleCameraCommand"),
+        (MoveActorRelative, 4) if context.is_field() || context == Context::Skit => {
             Some("scenario::MovementFacing")
         }
-        (0xae, 1) if known(at(0)) == Some(CameraTrackCommand::SetRepeat) => {
+        (ConfigureCameraTrack, 1) if known(at(0)) == Some(CameraTrackCommand::SetRepeat) => {
             Some("scenario::CameraTrackRepeat")
         }
-        (0xae, 1) if known(at(0)) == Some(CameraTrackCommand::SetTargetActor) => {
+        (ConfigureCameraTrack, 1) if known(at(0)) == Some(CameraTrackCommand::SetTargetActor) => {
             actor_domain(at(1), context)
         }
-        (0xd7, 1)
+        (CameraPathCommand, 1)
             if context.is_field()
                 && matches!(
                     known(at(0)),
-                    Some(CameraPathCommand::SetActor | CameraPathCommand::ReadAnglesToActor)
+                    Some(PathCommand::SetActor | PathCommand::ReadAnglesToActor)
                 ) =>
         {
             actor_domain(at(1), context)
         }
-        (0x46, 1) if known(at(0)) == Some(RenderingCommand::Enabled) => {
+        (ConfigureRendering, 1) if known(at(0)) == Some(RenderingCommand::Enabled) => {
             Some("scenario::RenderingToggle")
         }
-        (0x6d, 1)
+        (ConfigureSession, 1)
             if matches!(
                 known(at(0)),
                 Some(
@@ -259,32 +256,49 @@ pub(super) fn argument<'a>(
         {
             Some("scenario::SessionToggle")
         }
-        (0x42, 2) if context.is_field() && at(2).is_some_and(shared_resource) => {
+        (ConfigureSceneryAnimation, 2)
+            if context.is_field() && at(2).is_some_and(shared_resource) =>
+        {
             Some("resources::FieldAnimationId")
         }
         // World-service transfers reinterpret field X as a landmark. Ordinary
         // field coordinates and unknown dynamic destinations remain scalars.
-        (0x40, 0) | (0x4c, 1) if at(index).is_some_and(world_transfer) => {
+        (ChangeField, 0) | (PlayWorldCinematic, 1) if at(index).is_some_and(world_transfer) => {
             Some("scenario::WorldTransferId")
         }
-        (0x40, 1) if at(0).is_some_and(world_transfer) => Some("locations::WorldLocationId"),
-        (0x4c, 2) if at(1).is_some_and(world_transfer) => Some("locations::WorldLocationId"),
-        (0x22 | 0x24 | 0x25 | 0x27, 0) if at(0) == Some(ActorSelector::Controlled.raw()) => {
+        (ChangeField, 1) if at(0).is_some_and(world_transfer) => Some("locations::WorldLocationId"),
+        (PlayWorldCinematic, 2) if at(1).is_some_and(world_transfer) => {
+            Some("locations::WorldLocationId")
+        }
+        (SelectPartyMember | AddPartyMember | RemovePartyMember | FindPartyMember, 0)
+            if at(0) == Some(ActorSelector::Controlled.raw()) =>
+        {
             Some("scenario::ActorSelector")
         }
-        (0x10, 4) if at(0).is_some_and(|id| (-299..=-100).contains(&id)) => {
+        (SpawnActor, 4) if at(0).is_some_and(|id| (-299..=-100).contains(&id)) => {
             Some("scenario::EmoteId")
         }
-        (0x10, 5) if at(0).is_some_and(|id| (-299..=-100).contains(&id)) => {
+        (SpawnActor, 5) if at(0).is_some_and(|id| (-299..=-100).contains(&id)) => {
             actor_domain(at(5), context)
         }
-        (0x10, 5) if context.is_field() && at(0).is_some_and(|id| id >= 0) => {
+        (SpawnActor, 5) if context.is_field() && at(0).is_some_and(|id| id >= 0) => {
             model_domain(at(5), context, definitions)
         }
-        (0x5c | 0xb9 | 0xba | 0xbb | 0xd6, 5) | (0x1f, 10) | (0xc6, 11) if context.is_field() => {
+        (
+            CreateRingStation
+            | CreateSceneActor
+            | SpawnCollisionActor
+            | SpawnSceneryActor
+            | SpawnInteractionActor,
+            5,
+        )
+        | (SpawnEnemyActor, 10)
+        | (CreateEnemySource, 11)
+            if context.is_field() =>
+        {
             model_domain(at(index), context, definitions)
         }
-        (0x98, 0)
+        (ResolveScriptResource, 0)
             if context.is_field()
                 && at(0).is_some_and(|id| {
                     u32::try_from(id).is_ok_and(|id| FieldOverlayId::try_from(id).is_ok())
@@ -293,7 +307,9 @@ pub(super) fn argument<'a>(
         {
             Some("resources::FieldOverlayId")
         }
-        (0x98, 0) | (0x9b, 1) if context.is_field() && at(index).is_some_and(shared_resource) => {
+        (ResolveScriptResource, 0) | (ConfigureActorAnimation, 1)
+            if context.is_field() && at(index).is_some_and(shared_resource) =>
+        {
             if at(index).is_some_and(|id| {
                 definitions
                     .name("resources::FieldAnimationId", id)
@@ -304,20 +320,22 @@ pub(super) fn argument<'a>(
                 Some("resources::FieldModelId")
             }
         }
-        (0x10, 6) if at(0).is_some_and(|id| id >= 0) => Some("scenario::ActorBehavior"),
-        (0xb9 | 0xba | 0xbb | 0xd6, 6) => Some("scenario::ActorBehavior"),
-        (0x1f, 2) | (0xc6, 3) => Some("battle::ArenaId"),
-        (0x1d, 2) if known(at(1)) == Some(ActorProperty::Behavior) => {
+        (SpawnActor, 6) if at(0).is_some_and(|id| id >= 0) => Some("scenario::ActorBehavior"),
+        (CreateSceneActor | SpawnCollisionActor | SpawnSceneryActor | SpawnInteractionActor, 6) => {
             Some("scenario::ActorBehavior")
         }
-        (0x35, 1)
+        (SpawnEnemyActor, 2) | (CreateEnemySource, 3) => Some("battle::ArenaId"),
+        (SetActorProperty, 2) if known(at(1)) == Some(ActorProperty::Behavior) => {
+            Some("scenario::ActorBehavior")
+        }
+        (CreateTreasureChest, 1)
             if at(1).is_some_and(|reward| {
                 (0..i32::from(TreasureRewardEncoding::GaldBase)).contains(&reward)
             }) =>
         {
             Some("items::ItemId")
         }
-        (0x35, 1)
+        (CreateTreasureChest, 1)
             if at(1).is_some_and(|reward| {
                 (i32::from(TreasureRewardEncoding::GaldBase)..=i32::from(u16::MAX))
                     .contains(&reward)
@@ -325,7 +343,7 @@ pub(super) fn argument<'a>(
         {
             Some("treasure::TreasureRewardEncoding")
         }
-        (0x64, 1) => match known(at(0)) {
+        (YieldCommand, 1) => match known(at(0)) {
             Some(WaitCondition::DialogueClosed | WaitCondition::DialogueReady) => {
                 Some("scenario::DialogueSlot")
             }
@@ -338,16 +356,18 @@ pub(super) fn argument<'a>(
             Some(WaitCondition::Resource) if context == Context::Skit => Some("skits::PortraitId"),
             _ => None,
         },
-        (0x67, 0) => known::<MenuCommand>(at(0))
+        (OpenMenu, 0) => known::<MenuCommand>(at(0))
             .and_then(|command| definitions.name("scenario::MenuCommand", command.raw()))
             .map(|_| "scenario::MenuCommand"),
         // Only -1 indexes the actor's model table. Other resources resolve
         // directly to an animation pointer, while zero restores automatic
         // animation. Neither branch reads this operand as a model-table slot.
-        (0x9b, 2) if context.is_field() && known(at(1)) == Some(AnimationSource::CurrentModel) => {
+        (ConfigureActorAnimation, 2)
+            if context.is_field() && known(at(1)) == Some(AnimationSource::CurrentModel) =>
+        {
             Some("scenario::AnimationSlot")
         }
-        (0x9b, 1)
+        (ConfigureActorAnimation, 1)
             if known(at(1)) == Some(AnimationSource::CurrentModel)
                 || (known(at(1)) == Some(AnimationSource::Automatic)
                     && matches!(
@@ -357,17 +377,17 @@ pub(super) fn argument<'a>(
         {
             Some("scenario::AnimationSource")
         }
-        (0x9c, 1) if known(at(1)) == Some(AnimationControl::Resume) => {
+        (SetActorAnimationFlags, 1) if known(at(1)) == Some(AnimationControl::Resume) => {
             Some("scenario::AnimationControl")
         }
-        (0x50, 0) if at(0).is_some_and(|v| v < 0) => Some("scenario::MusicControl"),
-        (0xcd, 3) if known::<BattleMusicSelection>(at(3)).is_some() => {
+        (AudioCommand, 0) if at(0).is_some_and(|v| v < 0) => Some("scenario::MusicControl"),
+        (StartBattle, 3) if known::<BattleMusicSelection>(at(3)).is_some() => {
             Some("battle::BattleMusicSelection")
         }
-        (0xcd, 3) if at(3).is_some_and(|v| (1..=i32::from(i16::MAX)).contains(&v)) => {
+        (StartBattle, 3) if at(3).is_some_and(|v| (1..=i32::from(i16::MAX)).contains(&v)) => {
             Some("music::MusicId")
         }
-        (0xe0, 0)
+        (PlaySound, 0)
             if known(at(0)) == Some(SoundControl::StopSlot)
                 && at(3).is_some_and(|slot| slot != i32::from(SoundBinding::Unbound)) =>
         {
@@ -375,7 +395,7 @@ pub(super) fn argument<'a>(
         }
         // A bound cue-1 stops without applying volume. Unknown cue/binding
         // values cannot establish which branch consumes this operand.
-        (0xe0, 2)
+        (PlaySound, 2)
             if known(at(2)) == Some(SoundVolume::FieldDefault)
                 && (at(0).is_some_and(|cue| cue != SoundControl::StopSlot.raw())
                     || known(at(3)) == Some(SoundBinding::Unbound)) =>
@@ -384,7 +404,7 @@ pub(super) fn argument<'a>(
                 .name("scenario::SoundVolume", SoundVolume::FieldDefault.into())
                 .map(|_| "scenario::SoundVolume")
         }
-        (0xe1, 2)
+        (ConfigureSound, 2)
             if known(at(1)) == Some(SoundSlotOperation::Volume)
                 && known(at(2)) == Some(SoundVolume::FieldDefault) =>
         {
@@ -392,26 +412,28 @@ pub(super) fn argument<'a>(
                 .name("scenario::SoundVolume", SoundVolume::FieldDefault.into())
                 .map(|_| "scenario::SoundVolume")
         }
-        (0xe0, 3) if known(at(3)) == Some(SoundBinding::Unbound) => definitions
+        (PlaySound, 3) if known(at(3)) == Some(SoundBinding::Unbound) => definitions
             .name("scenario::SoundBinding", SoundBinding::Unbound.into())
             .map(|_| "scenario::SoundBinding"),
-        (0x53, 1) if known(at(1)) == Some(AmbientSoundControl::Disable) => {
+        (SetActorAmbientSound, 1) if known(at(1)) == Some(AmbientSoundControl::Disable) => {
             Some("scenario::AmbientSoundControl")
         }
-        (0x53, 2)
+        (SetActorAmbientSound, 2)
             if at(1).is_some_and(|cue| cue != AmbientSoundControl::Disable.raw())
                 && known(at(2)) == Some(SpatialSoundVolume::Default) =>
         {
             Some("scenario::SpatialSoundVolume")
         }
-        (0xe2, 2) if known(at(2)) == Some(SpatialSoundVolume::Default) => {
+        (PlayActorSound, 2) if known(at(2)) == Some(SpatialSoundVolume::Default) => {
             Some("scenario::SpatialSoundVolume")
         }
-        (0x8c, 1) if known(at(1)) == Some(TitleSelection::Query) => {
+        (SetEquippedTitle, 1) if known(at(1)) == Some(TitleSelection::Query) => {
             Some("scenario::TitleSelection")
         }
-        (0x81, 2) if known::<ExGemUpdate>(at(2)).is_some() => Some("scenario::ExGemUpdate"),
-        (0x78, 1) => match known(at(0)) {
+        (ConfigureExGem, 2) if known::<ExGemUpdate>(at(2)).is_some() => {
+            Some("scenario::ExGemUpdate")
+        }
+        (ConfigureSorcerersRing, 1) => match known(at(0)) {
             Some(SorcerersRingMode::Lightning) => Some("scenario::RingLightningColor"),
             Some(SorcerersRingMode::AnimalCall) => Some("scenario::RingCallColor"),
             Some(SorcerersRingMode::Bubble) => Some("scenario::RingBubblePhase"),
@@ -423,14 +445,17 @@ pub(super) fn argument<'a>(
 }
 
 pub(super) fn result<'a>(native: &'a NativeProcedure, values: &[Option<i32>]) -> Option<&'a str> {
+    use NativeCall::*;
+    let call = NativeCall::from_opcode(native.opcode)?;
     let at = |index| values.get(index).copied().flatten();
-    match native.opcode {
-        0x27 if at(0).is_some_and(formation_slot) => Some("characters::CharacterId"),
-        0x2a if known(at(1)) == Some(TitleLookup::Equipped) => Some("characters::TitleId"),
-        0x92 if matches!(
-            known(at(0)),
-            Some(FieldSystemCommand::FieldLeader | FieldSystemCommand::SetFieldLeader)
-        ) =>
+    match call {
+        FindPartyMember if at(0).is_some_and(formation_slot) => Some("characters::CharacterId"),
+        GetTitle if known(at(1)) == Some(TitleLookup::Equipped) => Some("characters::TitleId"),
+        FieldSystem
+            if matches!(
+                known(at(0)),
+                Some(FieldSystemCommand::FieldLeader | FieldSystemCommand::SetFieldLeader)
+            ) =>
         {
             Some("characters::CharacterId")
         }
