@@ -12,7 +12,7 @@ use crate::new_game;
 use anyhow::{Context as ContextExt, Result};
 use fixtures::*;
 use resonance_game::field::{FieldInput, FieldSession};
-use std::{path::PathBuf, sync::Arc};
+use std::path::PathBuf;
 
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
@@ -65,13 +65,8 @@ fn configured(
     map: u32,
     configure: impl FnOnce(&mut resonance_game::field::FieldEntry) -> Result<()>,
 ) -> Result<Scene> {
-    let root = assets_root()?;
-    let key = native_field(map)?;
-    let package = new_game::FieldPackage::prepare(&root, &key, &mut Default::default(), || false)?;
-    let data = Arc::new(resonance_content::session::SessionData::load(
-        &package.files,
-    )?);
-    let mut entry = fixture.entry(data, package.files.catalogue()?.clone())?;
+    let package = Scene::prepare(&assets_root()?, map)?;
+    let mut entry = fixture.entry(package.data.clone(), package.files.catalogue()?.clone())?;
     configure(&mut entry)?;
     Scene::enter(&package, entry)
 }
@@ -436,10 +431,9 @@ fn rheaird_rider_finishes_his_seated_pose_blend_while_attached() -> Result<()> {
     field.events.world.event_flags.insert(190); // The generator is ready.
     field.advance_until(|field| {
         field.events.world.actors.get(&1).is_some_and(|actor| {
-            actor
-                .animation
-                .as_ref()
-                .is_some_and(|a| a.resource == 65582)
+            actor.animation.as_ref().is_some_and(|a| {
+                a.resource == symphonia_constants::FieldAnimationId::LloydMotionE137.raw()
+            })
         })
     })?;
     field.ticks(60, FieldInput::default())?;
@@ -581,16 +575,11 @@ fn mana_reunion_restores_both_groups_with_empty_slots() -> Result<()> {
     persistent
         .memory
         .write(0xcc, symphonia_script::Width::S32, 13_500)?;
-    let root = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
-    let key = native_field(366)?;
-    let package = new_game::FieldPackage::prepare(&root, &key, &mut Default::default(), || false)?;
+    let package = Scene::prepare(&assets_root()?, 366)?;
     let mut field = Scene::enter(
         &package,
         resonance_game::field::FieldEntry {
             persistent,
-            data: Some(Arc::new(resonance_content::session::SessionData::load(
-                &package.files,
-            )?)),
             available_fields: package.files.catalogue()?.clone(),
             position: [-400., 2600., 913.],
             ..Default::default()
@@ -604,7 +593,7 @@ fn mana_reunion_restores_both_groups_with_empty_slots() -> Result<()> {
         assert!(
             party
                 .formation
-                .contains(&native::<resonance_content::characters::Entry>(id)?),
+                .contains(&package.files.library().unwrap().native_key(id)?),
             "missing reunited member {id}"
         );
     }
@@ -894,7 +883,7 @@ fn triet_mimic_blocks_walking_like_an_ordinary_chest() -> Result<()> {
     assert_eq!(chest.position[..2], [-4126., 1764.]);
     assert!(chest.collidable);
     let player = field.events.world.controlled_actor;
-    let radius = chest.radius + field.actor(player).radius;
+    let player_radius = field.actor(player).radius;
     let start = [
         chest.position[0] + 160.,
         chest.position[1],
@@ -904,17 +893,24 @@ fn triet_mimic_blocks_walking_like_an_ordinary_chest() -> Result<()> {
     for enabled in [true, false] {
         field.actor_mut(8300).collidable = enabled;
         field.actor_mut(player).position = start;
-        field.ticks(
-            80,
-            FieldInput {
-                direction: [-1., 0.],
-                ..Default::default()
-            },
-        )?;
+        let approach = FieldInput {
+            direction: [-1., 0.],
+            ..Default::default()
+        };
+        field.ticks(40, approach)?;
+        if enabled {
+            let x = field.actor(player).position[0];
+            assert!(x >= chest.position[0] + chest.radius + player_radius, "{x}");
+            assert!(x < start[0], "player never approached the chest");
+        }
+        // After 60 blocked ticks movement can ease to half the player's radius.
+        field.ticks(40, approach)?;
         let position = field.actor(player).position;
         if enabled {
-            assert!(position[0] >= chest.position[0] + radius, "{position:?}");
-            assert!(position[0] < start[0], "player never approached the chest");
+            assert!(
+                position[0] >= chest.position[0] + chest.radius + player_radius * 0.5,
+                "{position:?}"
+            );
         } else {
             assert!(position[0] < chest.position[0], "{position:?}");
         }
@@ -954,10 +950,18 @@ fn triet_memory_circle_replaces_sealed_geometry_when_unlocked() -> Result<()> {
 #[ignore = "requires locally cooked fields; no devices"]
 fn balacruf_light_column_stops_before_remiel_descends() -> Result<()> {
     let mut field = enter(BALACRUF_START, 510, None)?;
+    let light = field
+        .events
+        .resources()
+        .resolve(
+            symphonia_constants::FieldModelId::LightCylinder.raw() as i32,
+            resonance_events::ResourceKind::Model,
+        )
+        .map_err(anyhow::Error::msg)?;
     let (mut saw_column, mut saw_remiel) = (false, false);
     field.replay(|field| {
         let world = &field.events.world;
-        let column = world.model_particles.values().any(|p| p.resource == 68604);
+        let column = world.model_particles.values().any(|p| p.resource == light);
         saw_column |= column;
         saw_remiel |= world
             .actors
@@ -1184,16 +1188,14 @@ fn triet_genis_returns_to_idle_after_getup() -> Result<()> {
     let (mut getup, mut released) = (false, false);
     field.replay(|f| {
         if let Some(actor) = f.events.world.actors.get(&3) {
-            getup |= actor
-                .animation
-                .as_ref()
-                .is_some_and(|a| a.resource == 66057);
+            getup |= actor.animation.as_ref().is_some_and(|a| {
+                a.resource == symphonia_constants::FieldAnimationId::GenisMotionE100.raw()
+            });
             released |= getup
                 && !actor.scripted_animation
-                && actor
-                    .animation
-                    .as_ref()
-                    .is_some_and(|a| a.resource == 3 && a.blend_ticks > 0);
+                && actor.animation.as_ref().is_some_and(|a| {
+                    Some(a.resource) == actor.model_resource() && a.blend_ticks > 0
+                });
         }
         Ok(released && f.player_has_control())
     })?;

@@ -73,23 +73,16 @@ fn classroom(mut entry: FieldEntry) -> FieldSession {
     entry.menu_data = Some(Arc::new(MenuData::load(&entry.menu_files).unwrap()));
     entry.text = Arc::new(resonance_content::session::GameText::load(&entry.menu_files).unwrap());
     let assets: FieldAssets = entry.menu_files.field(&common::original(340)).unwrap();
-    entry.attachments = resonance_game::field::attachments::prepare(&assets, |path| {
-        Ok(entry.menu_files.read(path)?)
-    })
-    .unwrap();
+    entry.attachments =
+        resonance_game::field::attachments::prepare(&assets, |path| entry.menu_files.read(path))
+            .unwrap();
     enter_scene(&assets, entry)
 }
 
 fn enter_scene(assets: &FieldAssets, entry: FieldEntry) -> FieldSession {
     let files = &entry.menu_files;
     let script = resonance_content::scenario::program(files, &assets.script).unwrap();
-    FieldSession::enter_prepared(
-        &PreparedProgram::new((*script).clone()),
-        files.json_or_default(assets.messages.as_deref()).unwrap(),
-        assets,
-        entry,
-    )
-    .unwrap()
+    FieldSession::enter_prepared(&PreparedProgram::new((*script).clone()), assets, entry).unwrap()
 }
 /// Start after the lesson; callers choose when initialization has reached their checkpoint.
 fn classroom_entry(data: &Arc<SessionData>, party: Party, story: i32) -> FieldEntry {
@@ -532,7 +525,6 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     assert_eq!((expected.window, expected.background), (2, 4));
     assert_eq!(expected.colors.menu, [88, 72, 64, 216]);
     assert_eq!(expected.volumes.channels(), [120, 120, 120, 127, 127]);
-    assert_eq!(expected.button_map, original.button_map);
     assert_eq!(expected.keymap, original.keymap);
     assert!(
         !expected.stereo
@@ -711,7 +703,8 @@ fn customization_drafts_commit_and_confirm_destructive_changes() {
     );
     restored.progress.party.validate(&data).unwrap();
     let mut invalid = restored.progress.party;
-    invalid.settings.preferences.button_map[0] = invalid.settings.preferences.button_map[1];
+    let bindings = &mut invalid.settings.preferences.keymap.bindings[0];
+    bindings.push(bindings[0].clone());
     assert!(
         invalid.validate(&data).is_err(),
         "duplicate bindings must be rejected on load"
@@ -1372,7 +1365,7 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     };
     assert_eq!(
         session.events.world.party.as_ref().unwrap().members[0].arte_bindings,
-        [binding.clone()]
+        std::slice::from_ref(&binding)
     );
     press(&mut session, Next.input());
     let menu = session.menu.as_ref().unwrap();
@@ -1419,7 +1412,10 @@ fn technique_actions_shortcuts_and_ai_settings_survive_reload() {
     let party = loaded.events.world.party.as_ref().unwrap();
     party.validate(&data).unwrap();
     assert_eq!(party.members[0].shortcuts[0], Some(arte(1)));
-    assert_eq!(party.members[0].arte_bindings, [binding.clone()]);
+    assert_eq!(
+        party.members[0].arte_bindings,
+        std::slice::from_ref(&binding)
+    );
     assert!(party.members[1].disabled_techniques.contains(&arte(35)));
     assert_eq!(party.settings.battle_controls[1], 1);
     assert_eq!(party.members[0].technique_uses[&arte(2)], 500);
@@ -1621,7 +1617,7 @@ fn equipment_preview_optimization_and_menu_transfers_survive_reload() {
         assert!(owners.equip_slot(&data, 8, slot, Some(&item(id))).unwrap());
     }
     let mut full = party.clone();
-    full.change_item(&data, &item(274), data.items[&item(274)].stack_limit as i8)
+    full.change_item(&data, &item(274), data.items[&item(274)].stack_limit.into())
         .unwrap();
     let full_before = serde_json::to_value(&full).unwrap();
     assert!(full.optimize_equipment(&data, &menus, 0, false).is_err());
@@ -1804,7 +1800,7 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
         "a party item was consumed once per target"
     );
     party
-        .change_item(&data, &item(2), data.items[&item(2)].stack_limit as i8)
+        .change_item(&data, &item(2), data.items[&item(2)].stack_limit.into())
         .unwrap();
     let before = party.items.clone();
     assert!(
@@ -2219,10 +2215,6 @@ fn inventory_actions_preserve_party_state_and_menu_healing_survives_reload() {
 fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, dialogue::TextToken};
     use resonance_game::menu::{Menu, Page, rename::Focus};
-    use symphonia_script::{
-        NativeCall,
-        message::{Message, Token},
-    };
     let mut menu = key_item_menu(70);
     let rename_gem = item(499);
     let data = menu.resources.as_ref().unwrap().session.clone();
@@ -2245,6 +2237,28 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
         .party
         .change_item(&data, &rename_gem, 1)
         .unwrap();
+
+    let mut modded = menu.clone();
+    let resources = Arc::make_mut(modded.resources.as_mut().unwrap());
+    let name = "ÉLLoydTheSecond";
+    Arc::make_mut(&mut resources.data)
+        .initial_names
+        .insert(character(1), name.into());
+    let mut rename = |keys: &[Action]| {
+        press(&mut modded, Accept);
+        settle(&mut modded);
+        assert_eq!(modded.rename.value, name);
+        for &key in keys {
+            press(&mut modded, key);
+        }
+        settle(&mut modded);
+    };
+    rename(&[Up, Accept]);
+    rename(&[Right, Alternate, Up, Right, Right, Accept]);
+    rename(&[Right, Alternate, Accept, Right, Accept, Cancel, Up, Accept]);
+    assert_eq!(modded.character_name(0), "ÉMoydTheSeco");
+    modded.party().validate(&data).unwrap();
+
     assert_eq!(press(&mut menu, Accept), Some(2));
     settle(&mut menu);
     assert_eq!(menu.page, Page::Rename);
@@ -2306,16 +2320,19 @@ fn rename_gem_preserves_names_through_cancel_save_and_dialogue() {
     };
     restored.progress.party.validate(&data).unwrap();
     assert_eq!(restored.progress.party.items[&rename_gem], 1);
-    let program = native_calls([(NativeCall::ConfigureDialogue, [0, 0, -2, 4, 0, 0, 0, 0])]);
+    let (program, _) = symphonia_script_compiler::scenario::compile_program(
+        "renamed",
+        r#"script scenario;
+        events { entry entry; auxiliary lines; }
+        task entry() { native::configure_dialogue(0, 0, -2, 4, 0, 0, name, name); end; }
+        lines: messages32 { name = message_control(1, 1) + j"\0"; }"#,
+        &Default::default(),
+    )
+    .unwrap();
+    let program = Arc::new(program);
     let library = ResourceLibrary {
         library: Some(common::library()),
         text: Arc::new(common::game_text()),
-        messages: vec![Message {
-            tokens: vec![Token::Control {
-                opcode: 1,
-                expression: symphonia_script::message::Expression::Constant(1),
-            }],
-        }],
         ..Default::default()
     };
     let mut world = GameWorld::default();
@@ -3114,10 +3131,10 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
     assert_eq!(restored.pending_skit().unwrap().key, key);
     let library = common::library();
     let mut snapshot = library.snapshot();
-    let definition = skits.definitions.get(&key).unwrap();
-    let program =
-        resonance_content::scenario::capture_program(&mut snapshot, &definition.script, &|| false)
+    let (selected, program) =
+        resonance_content::skit::document::capture_scenario(&mut snapshot, &key, &|| false)
             .unwrap();
+    let selected = Arc::new(selected);
     assert!(
         resonance_game::skit::Prepared::load_one(
             skits.clone(),
@@ -3136,12 +3153,6 @@ fn skit_playback_suspends_field_and_persists_viewed_state() {
         restored.pending_skit().unwrap().key,
         key,
         "a failed preparation must retain the pending request"
-    );
-    let selected = Arc::new(
-        resonance_content::skit::document::capture_selected(&mut snapshot, &key, &program, &|| {
-            false
-        })
-        .unwrap(),
     );
     let files = resonance_content::prepared::Files::capture_snapshot(
         &snapshot,
@@ -3430,20 +3441,12 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
         .flat_map(u16::to_be_bytes)
         .collect();
     let idle = Arc::new(symphonia_script::Program::decode(&idle).unwrap());
-    for (key, definition) in catalog.definitions.iter() {
+    for (key, _) in catalog.definitions.iter() {
         let result = (|| -> anyhow::Result<()> {
             let mut snapshot = library.snapshot();
-            let program = resonance_content::scenario::capture_program(
-                &mut snapshot,
-                &definition.script,
-                &|| false,
-            )?;
-            let selected = Arc::new(resonance_content::skit::document::capture_selected(
-                &mut snapshot,
-                key,
-                &program,
-                &|| false,
-            )?);
+            let (selected, program) =
+                resonance_content::skit::document::capture_scenario(&mut snapshot, key, &|| false)?;
+            let selected = Arc::new(selected);
             let files = resonance_content::prepared::Files::capture_snapshot(
                 &snapshot,
                 || false,
@@ -3454,7 +3457,7 @@ fn cooked_skit_scenarios_have_complete_native_and_portrait_resources() {
                 skits: Some(selected.clone()),
                 text: text.clone(),
                 session_data: Some(data.clone()),
-                messages: files.json_or_default(definition.messages.as_deref())?,
+                menu_data: data.rules.clone(),
                 actor_names: ResourceLibrary::character_names(),
                 ..Default::default()
             });

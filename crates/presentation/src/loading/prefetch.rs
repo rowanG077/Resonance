@@ -107,8 +107,10 @@ impl FieldPending {
                     }
                     Ok(())
                 },
-                &assets,
-                party.as_ref(),
+                crate::new_game::FieldState {
+                    assets: &assets,
+                    party: party.as_ref(),
+                },
             )
             .map(Arc::new)
         })?;

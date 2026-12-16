@@ -17,6 +17,7 @@ pub(crate) fn dialogue_input() -> FieldInput {
 pub(crate) struct Scene {
     pub(crate) field: FieldSession,
     pub(crate) audio: crate::field_audio::validation::Playback,
+    files: Arc<resonance_content::prepared::Files>,
 }
 
 impl std::ops::Deref for Scene {
@@ -40,28 +41,34 @@ impl Scene {
         resonance_content::sound::Key::new(library.native_asset("sound", id)?.key)
     }
 
+    pub(crate) fn prepare(root: &std::path::Path, map: u32) -> Result<new_game::FieldPackage> {
+        let library = resonance_content::library::Library::open(root, &[])?;
+        let field = library.native_key::<resonance_content::field::document::Definition>(map)?;
+        new_game::FieldPackage::capture(
+            &library,
+            &field,
+            &mut Default::default(),
+            || false,
+            resonance_content::diagnostics::Diagnostics::new(true),
+        )
+    }
+
     pub(crate) fn story(
         root: &std::path::Path,
         map: u32,
         story: i32,
         configure: impl FnOnce(&mut FieldEntry) -> Result<()>,
     ) -> Result<Self> {
-        let library = resonance_content::library::Library::open(root, &[])?;
-        let field = library.native_key::<resonance_content::field::document::Definition>(map)?;
-        let package =
-            new_game::FieldPackage::prepare(root, &field, &mut Default::default(), || false)?;
-        let data = Arc::new(resonance_content::session::SessionData::load(
-            &package.files,
-        )?);
+        let package = Self::prepare(root, map)?;
         let mut entry = FieldEntry {
             persistent: resonance_events::PersistentState {
                 party: Some(resonance_events::party::Party::new(
-                    &data,
+                    &package.data,
                     Default::default(),
                 )?),
                 ..Default::default()
             },
-            data: Some(data),
+            data: Some(package.data.clone()),
             available_fields: package.files.catalogue()?.clone(),
             ..Default::default()
         };
@@ -101,6 +108,18 @@ impl Scene {
         self.events.world.party.as_mut().unwrap()
     }
     pub(crate) fn step(&mut self, input: FieldInput) -> Result<()> {
+        if let Some(request) = self.field.pending_skit() {
+            let selected = new_game::PreparedSkit::capture(
+                self.files.clone(),
+                self.field.events.resources().clone(),
+                request.key.clone(),
+                self.audio.assets(),
+                self.field.events.skit_assets()?,
+                || false,
+            )?;
+            self.field.activate_skit(selected.prepared)?;
+            self.audio.enter(selected.audio, &mut self.field)?;
+        }
         self.field.step(input)?;
         self.audio.step(&mut self.field)
     }
@@ -187,6 +206,7 @@ impl Scene {
             new_game::FieldPackage::prepare(root, &request.map, &mut Default::default(), || false)?;
         let mut field = package.transition(&self.field)?;
         self.audio.enter(package.audio.clone(), &mut field)?;
+        self.files = package.files;
         self.field.events.cancel();
         self.field = field;
         Ok(())
@@ -198,16 +218,16 @@ impl Scene {
         }
         Ok(done)
     }
-    pub(crate) fn enter(
-        package: &new_game::FieldPackage,
-        mut entry: resonance_game::field::FieldEntry,
-    ) -> Result<Self> {
-        entry.skits = Some(package.skits.clone());
+    pub(crate) fn enter(package: &new_game::FieldPackage, entry: FieldEntry) -> Result<Self> {
         let kind = entry.kind;
         let mut field = package.enter(entry)?;
         package.queue_entry(&mut field, kind);
         let audio =
-            crate::field_audio::validation::Playback::new((*package.audio).clone(), &mut field);
-        Ok(Self { field, audio })
+            crate::field_audio::validation::Playback::new(package.audio.clone(), &mut field);
+        Ok(Self {
+            field,
+            audio,
+            files: package.files.clone(),
+        })
     }
 }

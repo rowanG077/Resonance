@@ -57,7 +57,7 @@ fn capture(
     boot: bool,
     hour: u8,
     diagnostics: Diagnostics,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> anyhow::Result<Prepared> {
     use anyhow::{Context as ContextExt, ensure};
     use resonance_content::{
@@ -72,16 +72,36 @@ fn capture(
     } else {
         &definition.night_field
     };
-    let (_, assets) = document::capture_scene(&mut snapshot, map, &cancelled)?;
-    preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-    let audio = super::audio::PlaybackAssets::capture(
-        &mut snapshot,
-        &definition,
-        diagnostics.clone(),
-        &cancelled,
-    )?;
-    let program =
-        resonance_content::scenario::capture_program(&mut snapshot, &assets.script, &cancelled)?;
+    let field = document::Definition::read(&mut snapshot, map)?;
+    let capture = snapshot.concurrent();
+    let (mut assets, audio, program) = std::thread::scope(|scope| -> anyhow::Result<_> {
+        let mut scripts = capture.view();
+        let script = &field.script;
+        let cancelled = &cancelled;
+        let worker = scope.spawn(move || {
+            resonance_content::scenario::capture_program(&mut scripts, script, cancelled)
+        });
+        let mut scene = capture.view();
+        let assets = field.capture_scene(&mut scene, map, cancelled, None, &mut |_, _| Ok(()))?;
+        preparation::ui(&mut scene, &diagnostics, cancelled)?;
+        let audio = super::audio::PlaybackAssets::capture(
+            &mut scene,
+            &definition,
+            diagnostics.clone(),
+            cancelled,
+        )?;
+        let program = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("title script preparation panicked"))??;
+        Ok((assets, audio, program))
+    })?;
+    let mut snapshot = capture.finish()?;
+    let references = program
+        .assets()
+        .iter()
+        .map(|asset| library.asset_reference(&asset.kind, &asset.path))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    document::script::capture(&mut snapshot, &mut assets, &references, &cancelled)?;
     let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
     ensure!(
         !assets.texture_animations.is_empty(),
