@@ -194,7 +194,13 @@ fn ranch_actors(rel: &Rel, id: u16) -> Result<BTreeMap<u8, CinematicActor>> {
     let mut actors = BTreeMap::new();
     for (first, count, table) in [(1, 3, 0x27c), (4, 4, 0x2c4)] {
         let offset = table + usize::from(id - 522) * count * 8;
-        for (index, row) in rel.slice(5, offset, count * 8)?.chunks_exact(8).enumerate() {
+        for (index, row) in rel
+            .slice(5, offset, count * 8)?
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .enumerate()
+        {
             let (begin, end) = (dol::u32(row, 0)?, dol::u32(row, 4)?);
             let ticks = if first == 1 { 47 } else { 95 };
             ensure!(

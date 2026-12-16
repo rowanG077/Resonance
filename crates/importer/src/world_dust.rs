@@ -13,7 +13,7 @@ pub fn cook(root: &Path, library: &Path) -> Result<()> {
         .collect::<Vec<_>>();
     for (index, output) in outputs.iter().enumerate() {
         let (texture, _) = tpl_texture(tpl, index)?;
-        crate::output::write(&output, &texture)?;
+        crate::output::write(output, &texture)?;
     }
     Ok(())
 }

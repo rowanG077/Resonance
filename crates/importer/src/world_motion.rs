@@ -48,9 +48,13 @@ fn curve<const N: usize>(
     width: usize,
     scale: f32,
     mode: u8,
-    controls: bool,
-    eased: bool,
 ) -> Result<Curve<N>> {
+    // Quaternion curves use modes 4/5 for controls and easing, vectors use 2/3.
+    let (controls, eased) = if N == 4 {
+        (matches!(mode, 4 | 5), mode == 5)
+    } else {
+        (mode >= 2, mode == 3)
+    };
     let mut result = Curve {
         value: Vec::new(),
         incoming: Vec::new(),
@@ -170,19 +174,7 @@ impl<'a> Decoded<'a> {
                 "invalid world portal animation key times"
             );
             let scale_curve = (flags & 2 != 0)
-                .then(|| {
-                    curve(
-                        bytes,
-                        &keys,
-                        0,
-                        0,
-                        width,
-                        scale,
-                        scale_mode,
-                        scale_mode >= 2,
-                        scale_mode == 3,
-                    )
-                })
+                .then(|| curve(bytes, &keys, 0, 0, width, scale, scale_mode))
                 .transpose()?;
             let vector_stride = if scale_curve.is_some() { 3 * width } else { 0 };
             let scale_controls = usize::from(scale_curve.is_some() && scale_mode >= 2);
@@ -197,8 +189,6 @@ impl<'a> Decoded<'a> {
                         2,
                         1. / 16384.,
                         rotation_mode,
-                        matches!(rotation_mode, 4 | 5),
-                        rotation_mode == 5,
                     )
                 })
                 .transpose()?;
@@ -215,8 +205,6 @@ impl<'a> Decoded<'a> {
                         width,
                         scale,
                         translation_mode,
-                        translation_mode >= 2,
-                        translation_mode == 3,
                     )
                 })
                 .transpose()?;
@@ -355,15 +343,12 @@ fn error<const N: usize>(a: [f32; N], mut b: [f32; N], rotation: bool, tolerance
 }
 
 fn subdivide<const N: usize>(
-    a: f32,
-    b: f32,
-    av: [f32; N],
-    bv: [f32; N],
+    (a, av): (f32, [f32; N]),
+    (b, bv): (f32, [f32; N]),
     rotation: bool,
     tolerance: f32,
     sample: &impl Fn(f32) -> [f32; N],
-    times: &mut Vec<f32>,
-    values: &mut Vec<[f32; N]>,
+    (times, values): (&mut Vec<f32>, &mut Vec<[f32; N]>),
     depth: u8,
 ) -> Result<()> {
     ensure!(times.len() < 100_000, "portal motion has too many keys");
@@ -389,27 +374,21 @@ fn subdivide<const N: usize>(
         ensure!(depth < 40, "portal curve exceeds float precision");
         let mv = sample(mid);
         subdivide(
-            a,
-            mid,
-            av,
-            mv,
+            (a, av),
+            (mid, mv),
             rotation,
             tolerance,
             sample,
-            times,
-            values,
+            (times, values),
             depth + 1,
         )?;
         subdivide(
-            mid,
-            b,
-            mv,
-            bv,
+            (mid, mv),
+            (b, bv),
             rotation,
             tolerance,
             sample,
-            times,
-            values,
+            (times, values),
             depth + 1,
         )?;
     } else {
@@ -512,15 +491,12 @@ fn bake<const N: usize>(
         let av = *values.last().unwrap();
         let bv = sample(b);
         subdivide(
-            a,
-            b,
-            av,
-            bv,
+            (a, av),
+            (b, bv),
             rotation,
             tolerance,
             &sample,
-            &mut times,
-            &mut values,
+            (&mut times, &mut values),
             0,
         )?;
     }

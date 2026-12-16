@@ -60,7 +60,7 @@ fn native_archive(extracted: &Path, exe: &[u8]) -> Result<Vec<u8>> {
     native_archive::read_named(&extracted.join("disc1/files"), name)
 }
 
-fn native_model<'a>(bank: &'a [u8], selector: u32) -> Result<&'a [u8]> {
+fn native_model(bank: &[u8], selector: u32) -> Result<&[u8]> {
     let index = (selector & 0xffff) as usize;
     ensure!(
         selector < 0x40000,
@@ -319,11 +319,11 @@ fn preview(
                     .iter()
                     .map(|material| {
                         let y = |binding: &Option<resonance_content::TextureBinding>| {
-                            binding
-                                .as_ref()
-                                .is_some_and(|b| b.texture == chosen)
-                                .then_some(shift)
-                                .unwrap_or(0.)
+                            if binding.as_ref().is_some_and(|b| b.texture == chosen) {
+                                shift
+                            } else {
+                                0.
+                            }
                         };
                         [0., y(&material.color), 0., y(&material.multiply)]
                     })
@@ -339,7 +339,7 @@ fn preview(
         .filter(|name| name.starts_with(prefix))
         .cloned()
         .collect();
-    for pointer in row[16..].chunks_exact(4) {
+    for pointer in row[16..].as_chunks::<4>().0 {
         let pointer = dol::u32(pointer, 0)?;
         if pointer == 0 {
             continue;

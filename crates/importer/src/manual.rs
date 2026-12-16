@@ -21,8 +21,8 @@ fn convert(exe: &[u8]) -> Result<TrainingManual> {
     let flags = dol::slice(exe, 0x8019d814, MANUAL_CHAPTERS * 5)?;
     let topics = dol::slice(exe, 0x801a0bdc, MANUAL_CHAPTERS * 5 * 8)?;
     let mut chapters = Vec::with_capacity(MANUAL_CHAPTERS);
-    for chapter in 0..MANUAL_CHAPTERS {
-        let count = usize::from(counts[chapter]);
+    for (chapter, &count) in counts.iter().enumerate() {
+        let count = usize::from(count);
         ensure!((1..=5).contains(&count), "invalid manual chapter length");
         let mut entries = Vec::with_capacity(count);
         for topic in 0..count {

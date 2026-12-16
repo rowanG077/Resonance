@@ -85,7 +85,7 @@ fn cook_title(
     for (index, image) in names.iter().enumerate() {
         let (width, height, rgba) = menu_sprites::decode_image(&tpl, index)
             .with_context(|| format!("location title {name} image {index}"))?;
-        if index == 2 && width <= 8 && rgba.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+        if index == 2 && width <= 8 && rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
             document.push(None);
             continue;
         }

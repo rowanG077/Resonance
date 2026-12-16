@@ -52,7 +52,9 @@ fn convert(exe: &[u8]) -> Result<Document> {
         );
         let mut options = Vec::new();
         for (id, row) in dol::slice(exe, address, count * 16)?
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .enumerate()
         {
             let mask = u16::from(row[12]);
@@ -120,13 +122,15 @@ fn convert(exe: &[u8]) -> Result<Document> {
     };
     let mut presets = Vec::new();
     for (id, source) in dol::slice(exe, PRESETS, 3 * 60)?
-        .chunks_exact(60)
+        .as_chunks::<60>()
+        .0
+        .iter()
         .enumerate()
     {
-        let members: Vec<&[u8]> = source[32..59].chunks_exact(3).collect();
-        let mut default = members[0];
+        let members = source[32..59].as_chunks::<3>().0;
+        let mut default = &members[0];
         let mut best = 0;
-        for candidate in &members {
+        for candidate in members {
             let count = members.iter().filter(|other| *other == candidate).count();
             if count > best {
                 default = candidate;
@@ -136,7 +140,7 @@ fn convert(exe: &[u8]) -> Result<Document> {
         let [action, skill_magic, position] = order_names(default)?;
         let mut characters = BTreeMap::new();
         for (index, row) in members.iter().enumerate() {
-            if *row == default {
+            if row == default {
                 continue;
             }
             let [member_action, member_skill, member_position] = order_names(row)?;

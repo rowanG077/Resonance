@@ -267,21 +267,36 @@ fn indexed(list: &[u8], cursor: &mut usize, kind: u8) -> Result<usize> {
     })
 }
 
-fn display(
-    list: &[u8],
+struct DisplayList<'a> {
     source: usize,
     name: String,
-    object: &[u8],
-    position: &Array,
-    normal_array: Option<&Array>,
-    color_array: Option<&Array>,
-    uvs: &[Array],
+    object: &'a [u8],
+    position: &'a Array,
+    normal_array: Option<&'a Array>,
+    color_array: Option<&'a Array>,
+    uvs: &'a [Array],
     vcd: u32,
     mode: u32,
     textures: Vec<u32>,
-    texture_tables: &[Option<String>],
-    matrices: &[u32],
-) -> Result<Mesh> {
+    texture_tables: &'a [Option<String>],
+    matrices: &'a [u32],
+}
+
+fn display(list: &[u8], draw: DisplayList<'_>) -> Result<Mesh> {
+    let DisplayList {
+        source,
+        name,
+        object,
+        position,
+        normal_array,
+        color_array,
+        uvs,
+        vcd,
+        mode,
+        textures,
+        texture_tables,
+        matrices,
+    } = draw;
     let kind = |shift: u32| ((vcd >> shift) & 3) as u8;
     ensure!(
         vcd & !0x3fff == 0
@@ -548,18 +563,20 @@ fn geometry(resource: &[u8]) -> Result<Vec<Mesh>> {
             };
             meshes.push(display(
                 bytes(object, start, size)?,
-                index,
-                draw_name,
-                object,
-                &position,
-                normal_array.as_ref(),
-                color_array.as_ref(),
-                &uvs,
-                vcd.context("terrain draw has no vertex layout")?,
-                mode.context("terrain draw has no material mode")?,
-                textures.clone(),
-                &texture_tables,
-                &matrices,
+                DisplayList {
+                    source: index,
+                    name: draw_name,
+                    object,
+                    position: &position,
+                    normal_array: normal_array.as_ref(),
+                    color_array: color_array.as_ref(),
+                    uvs: &uvs,
+                    vcd: vcd.context("terrain draw has no vertex layout")?,
+                    mode: mode.context("terrain draw has no material mode")?,
+                    textures: textures.clone(),
+                    texture_tables: &texture_tables,
+                    matrices: &matrices,
+                },
             )?);
             draw += 1;
         }
@@ -821,9 +838,9 @@ fn bind_transform(index: usize, nodes: &[Node]) -> Result<glam::Mat4> {
     Ok(matrix)
 }
 
-fn decode_resource(
-    resource: &[u8],
-) -> Result<(Vec<u8>, Vec<Mesh>, Vec<Node>, Vec<Option<usize>>, Vec<bool>)> {
+type DecodedModel = (Vec<u8>, Vec<Mesh>, Vec<Node>, Vec<Option<usize>>, Vec<bool>);
+
+fn decode_resource(resource: &[u8]) -> Result<DecodedModel> {
     let source_meshes = geometry(resource)?;
     let model = model(resource)?;
     let mut buffer = Vec::new();
@@ -875,9 +892,7 @@ fn decode_resource(
     let mut instance_parents = Vec::new();
     let mut instance_detached = Vec::new();
     for mesh in &source_meshes {
-        let parents = if mesh.joints.is_some() {
-            vec![None]
-        } else if model.is_empty() {
+        let parents = if mesh.joints.is_some() || model.is_empty() {
             vec![None]
         } else {
             model
@@ -964,10 +979,7 @@ fn decode_resource(
     ))
 }
 
-fn decode(
-    tile: &[u8],
-    layer: usize,
-) -> Result<(Vec<u8>, Vec<Mesh>, Vec<Node>, Vec<Option<usize>>, Vec<bool>)> {
+fn decode(tile: &[u8], layer: usize) -> Result<DecodedModel> {
     ensure!(
         matches!(layer, 0 | 2),
         "terrain visual layer must be 0 or 2"
@@ -1020,12 +1032,11 @@ fn project(
             .is_some_and(|colors| colors.iter().any(|color| color[3] < 0.999))
     };
     for mesh in &meshes {
-        if vertex_blend(mesh) {
-            if let Some(image) = mesh.textures.first() {
-                if let Some(blend) = alpha.get_mut((image & 0x1fff) as usize) {
-                    *blend = true;
-                }
-            }
+        if vertex_blend(mesh)
+            && let Some(image) = mesh.textures.first()
+            && let Some(blend) = alpha.get_mut((image & 0x1fff) as usize)
+        {
+            *blend = true;
         }
     }
     let mut draw_order = vec![0; meshes.len()];
@@ -1429,8 +1440,10 @@ mod tests {
             );
         }
         let stored: Vec<f32> = wrapped[wrapped.len() - 16..]
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         assert_eq!(stored, [0.46875, 129. / 256., 1.875, 4. * 129. / 256.]);
         // An axis that clamps keeps its size, and an untouched model its bytes.

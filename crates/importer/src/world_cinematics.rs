@@ -33,7 +33,7 @@ pub fn camera(source: &[u8]) -> Result<Vec<u8>> {
     let count = dol::u32(source, 8)? as usize;
     let target = dol::u32(source, 4)? as usize + 12;
     ensure!(
-        count >= 2 && count <= 10_000,
+        (2..=10_000).contains(&count),
         "invalid cinematic camera key count"
     );
     let mut keys = Vec::with_capacity(count);

@@ -84,7 +84,9 @@ pub(crate) fn source_bindings(
     for (world, (address, count)) in LOCATIONS.into_iter().enumerate() {
         let mut names = BTreeMap::new();
         for (index, row) in dol::slice(exe, address, count * 20)?
-            .chunks_exact(20)
+            .as_chunks::<20>()
+            .0
+            .iter()
             .enumerate()
             .skip(1)
         {
@@ -119,22 +121,17 @@ fn native_locations(
     let shop_bindings = crate::authoring::read_json(library, "bindings/shops.jsonc")?;
     let formations = crate::battle_formations::source_bindings(extracted)?;
     let mut locations = BTreeMap::new();
-    for world in 0..2 {
+    for (world, (expected, count)) in LOCATIONS.into_iter().enumerate() {
         let address = dol::u32(dol::slice(exe, WORLD_TABLES + world as u32 * 4, 4)?, 0)?;
-        ensure!(
-            address == LOCATIONS[world].0,
-            "unknown world location table"
-        );
-        let rows: Vec<_> = dol::slice(exe, address, LOCATIONS[world].1 * 20)?
-            .chunks_exact(20)
-            .collect();
+        ensure!(address == expected, "unknown world location table");
+        let rows = dol::slice(exe, address, count * 20)?.as_chunks::<20>().0;
         ensure!(
             rows.last().is_some_and(|row| {
                 [dol::u32(row, 0).ok(), dol::u32(row, 4).ok()].contains(&Some(u32::MAX))
             }),
             "missing world location terminator"
         );
-        for (index, row) in rows.into_iter().enumerate().skip(1) {
+        for (index, row) in rows.iter().enumerate().skip(1) {
             let x = dol::u32(row, 0)? as i32;
             let z = dol::u32(row, 4)? as i32;
             if x == -1 || z == -1 {
@@ -253,7 +250,7 @@ fn native_locations(
         }
     }
     let mut result = locations;
-    for row in dol::slice(exe, REWARDS, 22 * 4)?.chunks_exact(4) {
+    for row in dol::slice(exe, REWARDS, 22 * 4)?.as_chunks::<4>().0 {
         let id = dol::u16(row, 0)?;
         if id == 0 {
             break;
@@ -270,7 +267,7 @@ fn native_locations(
             "duplicate world reward"
         );
     }
-    for row in dol::slice(exe, REQUIREMENTS, 43 * 4)?.chunks_exact(4) {
+    for row in dol::slice(exe, REQUIREMENTS, 43 * 4)?.as_chunks::<4>().0 {
         let id = dol::u16(row, 0)?;
         if id == 0 {
             break;
@@ -357,7 +354,7 @@ fn controller_rules(landmarks: &mut Locations, rel: &Rel) -> Result<()> {
                 && at < 0x8c + 12 * 12),
         "unexpected guidepost relocation"
     );
-    for (index, row) in guideposts[..12 * 12].chunks_exact(12).enumerate() {
+    for (index, row) in guideposts[..12 * 12].as_chunks::<12>().0.iter().enumerate() {
         let id = dol::u16(row, 4)?;
         let flags = [dol::u16(row, 6)?, dol::u16(row, 8)?, dol::u16(row, 10)?];
         ensure!(

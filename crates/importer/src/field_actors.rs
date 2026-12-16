@@ -460,8 +460,9 @@ pub(crate) fn cook_from_source(
             let name = animation_name(resource_id);
             selected_banks.insert(resource_id, name);
         } else if let Some(model) = models.0.get(&resource_id) {
-            if !native_models.contains_key(&resource_id) {
-                native_models.insert(resource_id, model.key()?);
+            if let std::collections::btree_map::Entry::Vacant(e) = native_models.entry(resource_id)
+            {
+                e.insert(model.key()?);
                 actors.models.push(ModelBinding::Local(Actor {
                     model: model.key()?,
                     hidden_geometry: None,
@@ -515,8 +516,8 @@ pub(crate) fn cook_from_source(
         };
         local_bindings(
             extracted,
-            &exe,
-            &archive,
+            exe,
+            archive,
             &root,
             &models.0,
             &mut actors,

@@ -82,8 +82,10 @@ pub(crate) fn convert(exe: &[u8]) -> Result<NativeSkills> {
             "unsupported EX definition {id}"
         );
         let bonuses = row[12..16]
-            .chunks_exact(2)
-            .filter(|b| b != &[0, 0])
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .filter(|&&b| b != [0, 0])
             .map(|b| {
                 ensure!(b[1] > 0, "zero EX stat bonus for {id}");
                 Ok(ExStatBonus {
@@ -132,8 +134,10 @@ pub(crate) fn convert(exe: &[u8]) -> Result<NativeSkills> {
     let mut native_compounds = BTreeMap::new();
     let mut referenced = BTreeSet::new();
     for (index, (choice, recipe)) in choices
-        .chunks_exact(16)
-        .zip(recipes.chunks_exact(196))
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(recipes.as_chunks::<196>().0)
         .enumerate()
     {
         let character = PartyCharacter::try_from(index as u8 + 1)?;
@@ -148,7 +152,7 @@ pub(crate) fn convert(exe: &[u8]) -> Result<NativeSkills> {
             "save-point TP skill does not match its caster"
         );
         let mut levels = BTreeMap::new();
-        for (level, row) in choice.chunks_exact(4).enumerate() {
+        for (level, row) in choice.as_chunks::<4>().0.iter().enumerate() {
             let names = row
                 .iter()
                 .map(|&id| {
@@ -165,7 +169,7 @@ pub(crate) fn convert(exe: &[u8]) -> Result<NativeSkills> {
         }
         let mut compounds = BTreeMap::new();
         let mut distinct = BTreeSet::new();
-        for (local_id, row) in recipe[4..].chunks_exact(8).enumerate() {
+        for (local_id, row) in recipe[4..].as_chunks::<8>().0.iter().enumerate() {
             let id = u32::from(dol::u16(row, 0)?);
             ensure!(distinct.insert(id), "duplicate compound EX skill {id}");
             referenced.insert(id);
@@ -266,7 +270,7 @@ pub(crate) fn convert(exe: &[u8]) -> Result<NativeSkills> {
         compounds: native_compounds,
         configuration: ex_skills::Configuration {
             gem_items: [40, 41, 42, 43, 496]
-                .map(|id| crate::items::source_key(id))
+                .map(crate::items::source_key)
                 .into_iter()
                 .collect::<Result<Vec<_>>>()?
                 .try_into()

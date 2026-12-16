@@ -186,12 +186,14 @@ pub(crate) fn inline_name(exe: &[u8], address: u32, width: usize) -> Result<Stri
     Ok(std::str::from_utf8(&row[..end])?.to_owned())
 }
 
+type TexturePaths = (Vec<String>, Vec<bool>, Vec<(u32, u32)>);
+
 pub(crate) fn texture_paths(
     tpl: &[u8],
     base: &str,
     layer: &str,
     mut emit: Option<&mut dyn FnMut(String, Vec<u8>) -> Result<()>>,
-) -> Result<(Vec<String>, Vec<bool>, Vec<(u32, u32)>)> {
+) -> Result<TexturePaths> {
     let count = dol::u32(tpl, 4)? as usize;
     let mut paths = Vec::new();
     let mut alpha = Vec::new();
@@ -274,10 +276,10 @@ fn store_motion(
     local: &mut Vec<(Vec<u8>, String)>,
 ) -> Result<String> {
     let signature = (!service).then(|| motion_signature(&encoded)).transpose()?;
-    if let Some(signature) = &signature {
-        if let Some((_, path)) = local.iter().find(|(bytes, _)| bytes == signature) {
-            return Ok(path.clone());
-        }
+    if let Some(signature) = &signature
+        && let Some((_, path)) = local.iter().find(|(bytes, _)| bytes == signature)
+    {
+        return Ok(path.clone());
     }
     let path = motion_path(base, slot, service);
     ensure!(

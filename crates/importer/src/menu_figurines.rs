@@ -15,7 +15,9 @@ pub fn cook(destination: &crate::Destination) -> Result<()> {
     let title = text::pointer(&exe, TITLE)?;
     let bindings = crate::authoring::native_bindings::<Figurine, FigurineId>()?;
     let records = dol::slice(&exe, RECORDS, FIGURINE_COUNT * STRIDE)?
-        .chunks_exact(STRIDE)
+        .as_chunks::<STRIDE>()
+        .0
+        .iter()
         .enumerate()
         .map(|(id, row)| {
             let name = text::string(&exe, dol::u32(row, 0)?)

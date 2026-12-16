@@ -96,7 +96,13 @@ fn overlay(base: &mut (u32, u32, Vec<u8>), top: (u32, u32, Vec<u8>)) -> Result<(
         base.0 == top.0 && base.1 == top.1,
         "mismatched item picture overlay"
     );
-    for (below, above) in base.2.chunks_exact_mut(4).zip(top.2.chunks_exact(4)) {
+    for (below, above) in base
+        .2
+        .as_chunks_mut::<4>()
+        .0
+        .iter_mut()
+        .zip(top.2.as_chunks::<4>().0)
+    {
         let alpha = above[3];
         if alpha == 255 {
             below.copy_from_slice(above);
@@ -232,7 +238,7 @@ pub(crate) fn read(extracted: &Path) -> Result<MenuSource> {
         atlas.add_all(bank(exe, 0x8026_9380, 0xe40)?)?,
     );
     let stone = portraits.into_iter().take(9).map(|(w, h, mut rgba)| {
-        for pixel in rgba.chunks_exact_mut(4) {
+        for pixel in rgba.as_chunks_mut::<4>().0 {
             pixel[1] = pixel[0];
             pixel[2] = pixel[0];
         }

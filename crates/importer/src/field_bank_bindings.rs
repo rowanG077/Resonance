@@ -428,28 +428,40 @@ pub(crate) fn selected_tracks(
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct BankSources<'a> {
+    pub extracted: &'a Path,
+    pub library: &'a Path,
+    pub exe: &'a [u8],
+    pub motions: &'a BTreeMap<u32, Vec<u8>>,
+    pub known_labels: &'a BTreeMap<u32, BTreeMap<u16, String>>,
+    pub mappings: &'a shared_animations::BankMappings,
+}
+
 /// Read one field's reusable animation selections and their native actor rigs.
 /// The caller merges these rows across fields into the single library document.
 pub(crate) fn native_bank_bindings(
-    extracted: &Path,
-    library: &Path,
+    BankSources {
+        extracted,
+        library,
+        exe,
+        motions,
+        known_labels,
+        mappings,
+    }: BankSources<'_>,
     field_id: u32,
-    exe: &[u8],
-    motions: &BTreeMap<u32, Vec<u8>>,
-    known_labels: &BTreeMap<u32, BTreeMap<u16, String>>,
-    mappings: &shared_animations::BankMappings,
     cache: &mut Bindings,
 ) -> Result<BTreeMap<u32, Vec<AnimationBinding>>> {
     ensure!(
         (field_id as usize) < field_core::FIELD_COUNT,
         "field ID {field_id} is outside native catalogue"
     );
-    let row = dol::slice(&exe, field_core::PHASES + field_id * 24, 24)?;
-    let Some(archive) = field_core::native_archive(extracted, &exe, row, field_id as usize)? else {
+    let row = dol::slice(exe, field_core::PHASES + field_id * 24, 24)?;
+    let Some(archive) = field_core::native_archive(extracted, exe, row, field_id as usize)? else {
         return Ok(BTreeMap::new());
     };
     let resources = field_actors::Resources::read(&archive, true)?;
-    let banks = resources.animation_banks(extracted, &exe)?;
+    let banks = resources.animation_banks(extracted, exe)?;
     if banks.is_empty() {
         return Ok(BTreeMap::new());
     }

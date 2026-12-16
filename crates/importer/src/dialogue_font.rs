@@ -282,14 +282,14 @@ pub fn cook_font_styles(extracted: &Path, library: &Path) -> Result<()> {
 }
 
 fn font_styles(exe: &[u8], directory: &Path) -> Result<Vec<(String, Vec<u8>)>> {
-    let palette = dol::slice(&exe, PALETTE, 8)?;
+    let palette = dol::slice(exe, PALETTE, 8)?;
     let colors = std::array::from_fn::<_, 4, _>(|i| {
         rgb5a3(u16::from_be_bytes([palette[i * 2], palette[i * 2 + 1]]))
     });
     let mut files = (0..16)
-        .map(|index| text::pointer(&exe, 0x801f_88c0 + index * 4))
+        .map(|index| text::pointer(exe, 0x801f_88c0 + index * 4))
         .collect::<Result<Vec<_>>>()?;
-    for entry in fs::read_dir(&directory)? {
+    for entry in fs::read_dir(directory)? {
         let name = entry?.file_name().to_string_lossy().into_owned();
         if (name.ends_with("fontb0.dat") || name.ends_with("fontb1.dat")) && !files.contains(&name)
         {

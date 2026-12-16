@@ -48,7 +48,7 @@ pub(crate) fn append_shared_scenery_clips(
                 .collect::<BTreeMap<_, _>>()
                 .into();
             part.clips.push(SceneClip {
-                joints: joints,
+                joints,
                 ..crate::output::clip(motion.clone(), 12, Some(*bank))
             });
         }

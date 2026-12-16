@@ -499,7 +499,7 @@ pub(crate) fn field_sources(
     }
     let rows = dol::slice(exe, field_core::PHASES, field_core::FIELD_COUNT * 24)?;
     let mut found = BTreeMap::<u32, (usize, Vec<u8>)>::new();
-    for (field, row) in rows.chunks_exact(24).enumerate() {
+    for (field, row) in rows.as_chunks::<24>().0.iter().enumerate() {
         let Some(archive) = field_core::native_archive(extracted, exe, row, field)? else {
             continue;
         };

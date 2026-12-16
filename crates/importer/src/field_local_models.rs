@@ -62,20 +62,20 @@ pub(crate) fn local_models(id: u32, archive: &[u8]) -> Result<Vec<(usize, u32, A
     Ok(models)
 }
 
+type SharedClip = (
+    u32,
+    String,
+    Vec<crate::field_bank_bindings::Track>,
+    BTreeMap<u16, String>,
+);
+
 fn shared_clips(
     extracted: &Path,
     library: &Path,
     source: (&[u8], &[u8]),
     mappings: &shared_animations::BankMappings,
     banks: &BTreeMap<u32, String>,
-) -> Result<
-    Vec<(
-        u32,
-        String,
-        Vec<crate::field_bank_bindings::Track>,
-        BTreeMap<u16, String>,
-    )>,
-> {
+) -> Result<Vec<SharedClip>> {
     if banks.is_empty() {
         return Ok(Vec::new());
     }
@@ -275,12 +275,7 @@ fn convert(
     archive: &[u8],
     root: &str,
     section: usize,
-    shared: &[(
-        u32,
-        String,
-        Vec<crate::field_bank_bindings::Track>,
-        BTreeMap<u16, String>,
-    )],
+    shared: &[SharedClip],
     local_motions: &[(usize, &[u8])],
     output: ModelOutput<'_>,
 ) -> Result<()> {

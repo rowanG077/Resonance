@@ -94,7 +94,7 @@ fn native_areas(rel: &Rel) -> Result<Vec<Vec<Option<NativeArea>>>> {
                     let mut groups = [[0; 2]; TERRAIN_COUNT];
                     for (pair, row) in groups
                         .iter_mut()
-                        .zip(rel.slice(DATA, at, AREA_BYTES)?.chunks_exact(4))
+                        .zip(rel.slice(DATA, at, AREA_BYTES)?.as_chunks::<4>().0)
                     {
                         *pair = [dol::u16(row, 0)?, dol::u16(row, 2)?];
                     }
@@ -112,7 +112,9 @@ fn native_areas(rel: &Rel) -> Result<Vec<Vec<Option<NativeArea>>>> {
 
 fn native_surfaces(rel: &Rel) -> Result<Vec<[Option<Terrain>; 12]>> {
     rel.slice(RODATA, SURFACE_TERRAIN, 2 * SURFACES)?
-        .chunks_exact(SURFACES)
+        .as_chunks::<SURFACES>()
+        .0
+        .iter()
         .map(|row| {
             let mut values = [None; resonance_content::overworld::SURFACES];
             for (native, &id) in row.iter().enumerate() {
@@ -140,7 +142,9 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
     let surfaces = native_surfaces(&rel)?;
     let grids = rel
         .slice(RODATA, SURFACE_TERRAIN + 2 * SURFACES, 2 * ROWS * COLUMNS)?
-        .chunks_exact(ROWS * COLUMNS)
+        .as_chunks::<{ ROWS * COLUMNS }>()
+        .0
+        .iter()
         .enumerate()
         .map(|(world, grid)| {
             ensure!(
@@ -155,9 +159,7 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
                     "world grid selects an absent late encounter area"
                 );
             }
-            grid.chunks_exact(COLUMNS)
-                .map(|row| Ok(row.try_into()?))
-                .collect::<Result<Vec<[u8; COLUMNS]>>>()
+            Ok(grid.as_chunks::<COLUMNS>().0.to_vec())
         })
         .collect::<Result<Vec<_>>>()?;
     let mut counts = BTreeMap::<[u16; 2], usize>::new();
@@ -270,7 +272,9 @@ fn convert(bytes: Vec<u8>) -> Result<Definition> {
     };
     let docks = rel
         .slice(RODATA, 0x60, 8 * 32)?
-        .chunks_exact(32)
+        .as_chunks::<32>()
+        .0
+        .iter()
         .map(|pair| {
             Ok(Dock {
                 land: endpoint(&pair[..16])?,

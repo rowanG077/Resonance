@@ -13,7 +13,9 @@ fn expect_words(bytes: &[u8], offset: usize, expected: &[u16]) -> Result<()> {
             .get(offset..offset + expected.len() * 2)
             .is_some_and(|actual| {
                 actual
-                    .chunks_exact(2)
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
                     .zip(expected)
                     .all(|(a, b)| u16::from_be_bytes([a[0], a[1]]) == *b)
             }),

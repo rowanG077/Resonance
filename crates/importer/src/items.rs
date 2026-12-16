@@ -200,7 +200,9 @@ pub(crate) fn cook_with_menu(
     let mut entries = BTreeMap::new();
     let mut used_descriptions = BTreeSet::new();
     for (id, row) in dol::slice(exe, ITEMS, COUNT * STRIDE)?
-        .chunks_exact(STRIDE)
+        .as_chunks::<STRIDE>()
+        .0
+        .iter()
         .enumerate()
         .skip(1)
     {
@@ -297,7 +299,9 @@ fn descriptions(
             .with_context(|| format!("missing source equipment description {name}"))?;
         let mut suppresses = Vec::new();
         for target in overrides
-            .chunks_exact(2)
+            .as_chunks::<2>()
+            .0
+            .iter()
             .filter_map(|pair| (pair[0] == id.raw()).then_some(pair[1]))
             .chain(
                 (id == EquipmentEffectId::PhysicalAilmentImmunity)

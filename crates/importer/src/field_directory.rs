@@ -72,7 +72,9 @@ fn convert(
     let mut names = BTreeSet::new();
     let mut selected_fields = BTreeMap::new();
     for (id, row) in dol::slice(exe, PHASES, COUNT * 24)?
-        .chunks_exact(24)
+        .as_chunks::<24>()
+        .0
+        .iter()
         .enumerate()
     {
         let pointer = dol::u32(row, 0)?;
@@ -109,7 +111,9 @@ fn convert(
         .into_iter()
         .map(|(name, address, count)| {
             let values = dol::slice(exe, address, count * 2)?
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|row| {
                     let id = dol::u16(row, 0)?;
                     crate::items::source_key(u32::from(id))
