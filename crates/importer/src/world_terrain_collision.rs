@@ -40,7 +40,7 @@ fn groups(bytes: &[u8]) -> Result<Vec<CollisionGroup>> {
 }
 
 pub(crate) fn collision(tile: &[u8]) -> Result<Vec<u8>> {
-    Ok(collision_mesh::encode(&groups(section(tile, 4)?)?)?)
+    collision_mesh::encode(&groups(section(tile, 4)?)?)
 }
 
 pub fn cook(source: &Path, output: &Path) -> Result<()> {

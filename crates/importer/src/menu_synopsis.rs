@@ -150,7 +150,9 @@ fn convert(exe: &[u8]) -> Result<SynopsisData> {
     let mut entries = BTreeMap::new();
     let mut mappings = BTreeMap::new();
     for (id, row) in dol::slice(exe, ENTRIES, SYNOPSIS_COUNT * 24)?
-        .chunks_exact(24)
+        .as_chunks::<24>()
+        .0
+        .iter()
         .enumerate()
     {
         let initial = dol::u32(row, 12)?;

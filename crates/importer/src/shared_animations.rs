@@ -48,7 +48,7 @@ fn embedded_member(archive: &[u8], id: u32) -> Result<Option<&[u8]>> {
 fn embedded_model(extracted: &Path, id: u32) -> Result<Vec<u8>> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let rows = dol::slice(&exe, field_core::PHASES, field_core::FIELD_COUNT * 24)?;
-    for (field, row) in rows.chunks_exact(24).enumerate() {
+    for (field, row) in rows.as_chunks::<24>().0.iter().enumerate() {
         if let Some(archive) = field_core::native_archive(extracted, &exe, row, field)?
             && let Some(bytes) = embedded_member(&archive, id)?
         {
@@ -122,11 +122,11 @@ pub(crate) fn read_bank(
         .with_context(|| format!("no native field contains animation {id}"))
 }
 
+type NativeMotionBanks = (BTreeMap<u32, Vec<u8>>, BTreeMap<u32, u32>);
+
 /// Enumerate actual motion payloads, including members absent from the naming
 /// catalogue. Empty native slots are fallback aliases, handled separately.
-pub(crate) fn native_motion_banks(
-    extracted: &Path,
-) -> Result<(BTreeMap<u32, Vec<u8>>, BTreeMap<u32, u32>)> {
+pub(crate) fn native_motion_banks(extracted: &Path) -> Result<NativeMotionBanks> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let mut motions = BTreeMap::new();
     let mut aliases = BTreeMap::new();
@@ -188,9 +188,9 @@ fn names(ids: impl IntoIterator<Item = u32>) -> Result<BTreeMap<u32, String>> {
         .filter_map(|id| id.resource_name().map(|name| (id.raw(), name.to_owned())))
         .collect::<BTreeMap<_, _>>();
     for id in ids {
-        if !names.contains_key(&id) {
-            names.insert(id, field_actors::animation_name(id));
-        }
+        names
+            .entry(id)
+            .or_insert_with(|| field_actors::animation_name(id));
     }
     names.insert(131328, "characters/colette/package-131328".into());
     Mappings::new(names.clone())?;
@@ -535,14 +535,20 @@ pub fn cook_shared_animation_bindings(
     let batches = batches.collect::<Vec<_>>();
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let mappings = BankMappings::default();
+    let sources = field_bank_bindings::BankSources {
+        extracted,
+        library,
+        exe: &exe,
+        motions: &native,
+        known_labels: &labels,
+        mappings: &mappings,
+    };
     let targets = Mutex::new(BTreeMap::<Target, Binding>::new());
     crate::parallel::for_each(&batches, |_, fields| {
         let mut cache = field_bank_bindings::Bindings::default();
         for &field in *fields {
-            let rows = field_bank_bindings::native_bank_bindings(
-                extracted, library, field, &exe, &native, &labels, &mappings, &mut cache,
-            )
-            .with_context(|| format!("derive shared animation bindings in field {field}"))?;
+            let rows = field_bank_bindings::native_bank_bindings(sources, field, &mut cache)
+                .with_context(|| format!("derive shared animation bindings in field {field}"))?;
             let mut targets = targets.lock().unwrap();
             for (id, rows) in rows {
                 ensure!(
@@ -605,9 +611,11 @@ pub fn cook_shared_animation_bindings(
             .or_default()
             .push(actor);
     }
-    let mut definitions = SharedBankBindings::default();
-    definitions.rigs = field_bank_bindings::global_rigs(extracted, library)?;
-    definitions.tracks = tracks;
+    let mut definitions = SharedBankBindings {
+        rigs: field_bank_bindings::global_rigs(extracted, library)?,
+        tracks,
+        ..Default::default()
+    };
     definitions.banks.insert(
         131328,
         field_npc_models::cook_motion_only_npc(extracted, library)?.1,

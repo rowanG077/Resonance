@@ -85,18 +85,19 @@ fn source_movie(root: &Path, source: &str) -> Result<Option<PathBuf>> {
     Ok(second.is_file().then_some(second))
 }
 
+type MovieSources = BTreeMap<u32, (PathBuf, String)>;
+
 fn catalogue(
     root: &Path,
     selected: Option<u32>,
-) -> Result<(
-    NativeBindings<movie::Definition>,
-    BTreeMap<u32, (PathBuf, String)>,
-)> {
-    let mut found = BTreeMap::<u32, (PathBuf, String)>::new();
+) -> Result<(NativeBindings<movie::Definition>, MovieSources)> {
+    let mut found = MovieSources::new();
     let mut bindings = Vec::new();
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     for (id, row) in dol::slice(&exe, 0x801f9c80, 19 * 4)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .enumerate()
     {
         let pointer = dol::u32(row, 0)?;

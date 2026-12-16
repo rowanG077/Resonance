@@ -129,13 +129,13 @@ fn convert(exe: &[u8]) -> Result<NativeTitles> {
     let bindings = dol::slice(exe, 0x80199d84, 3 * 9 * 2)?;
     let variants = dol::slice(exe, 0x8035c938, 3)?;
     let mut selected_costumes = BTreeMap::new();
-    for (row, &variant) in bindings.chunks_exact(18).zip(variants) {
+    for (row, &variant) in bindings.as_chunks::<18>().0.iter().zip(variants) {
         ensure!(
             [1, 2, 4].contains(&variant),
             "unknown title costume variant {variant}"
         );
-        for (member, bytes) in row.chunks_exact(2).enumerate() {
-            let id = i16::from_be_bytes(bytes.try_into()?);
+        for (member, bytes) in row.as_chunks::<2>().0.iter().enumerate() {
+            let id = i16::from_be_bytes(*bytes);
             if id == -1 {
                 continue;
             }
@@ -169,7 +169,9 @@ fn convert(exe: &[u8]) -> Result<NativeTitles> {
         );
         let mut selected = Vec::with_capacity(range.len());
         for (offset, source) in rows[range.start * 16..range.end * 16]
-            .chunks_exact(16)
+            .as_chunks::<16>()
+            .0
+            .iter()
             .enumerate()
         {
             let id = offset + 1;

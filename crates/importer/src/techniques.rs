@@ -317,10 +317,12 @@ pub(crate) struct NativeActions {
 
 pub(crate) fn technique_rows(exe: &[u8]) -> Result<impl Iterator<Item = (u16, &[u8])>> {
     Ok(dol::slice(exe, TECHNIQUES, NATIVE_COUNT * STRIDE)?
-        .chunks_exact(STRIDE)
+        .as_chunks::<STRIDE>()
+        .0
+        .iter()
         .enumerate()
         .skip(1)
-        .map(|(index, row)| (index as u16, row)))
+        .map(|(index, row)| (index as u16, row.as_slice())))
 }
 
 pub(crate) fn native_actions(exe: &[u8]) -> Result<NativeActions> {
@@ -357,7 +359,7 @@ pub(crate) fn learning_lists(
     let lists = dol::slice(exe, LEARNING, PartyCharacterId::ALL.len() * LIST_BYTES)?;
     Ok(PartyCharacterId::ALL
         .into_iter()
-        .zip(lists.chunks_exact(LIST_BYTES))
+        .zip(lists.as_chunks::<LIST_BYTES>().0)
         .map(|(owner, row)| {
             let entries = row
                 .get(1..1 + usize::from(row[0]))
@@ -409,7 +411,7 @@ pub(crate) fn convert(exe: &[u8]) -> Result<NativeArtes> {
         }
     }
     let mut techniques = BTreeMap::new();
-    for (id, row) in table.chunks_exact(STRIDE).enumerate().skip(1) {
+    for (id, row) in table.as_chunks::<STRIDE>().0.iter().enumerate().skip(1) {
         let key = source_key(id as u32)?;
         ensure!(
             techniques

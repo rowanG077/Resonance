@@ -46,7 +46,7 @@ pub(crate) fn menu_labels(exe: &[u8]) -> Result<BTreeMap<String, String>> {
     }
 
     // Each route holds a text pointer followed by selection and destination IDs.
-    for row in dol::slice(exe, 0x801aaad0, 10 * 8)?.chunks_exact(8) {
+    for row in dol::slice(exe, 0x801aaad0, 10 * 8)?.as_chunks::<8>().0 {
         let name = match dol::u16(row, 6)? {
             1 => "tech",
             2 => "strategy",

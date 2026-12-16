@@ -176,7 +176,9 @@ pub fn cook(extracted: &Path, library: &Path, selected: Option<u32>) -> Result<(
         );
     }
     let rows = phases
-        .chunks_exact(24)
+        .as_chunks::<24>()
+        .0
+        .iter()
         .enumerate()
         .filter(|(id, _)| selected.is_none_or(|only| *id == only as usize))
         .collect::<Vec<_>>();

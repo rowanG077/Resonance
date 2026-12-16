@@ -124,7 +124,7 @@ fn camera_tracks(
     id: u32,
     root: &str,
     library: &Path,
-) -> Result<(BTreeMap<u32, String>, Vec<(String, Vec<u8>)>)> {
+) -> Result<(BTreeMap<u32, String>, crate::output::AssetFiles)> {
     let count = dol::u32(archive, 0)? as usize;
     let mut cameras = Vec::new();
     for section in 16..count {
@@ -205,7 +205,7 @@ fn unbound_geometry(
     archive: &[u8],
     id: u32,
     root: &str,
-) -> Result<Option<(Value, Vec<(String, Vec<u8>)>)>> {
+) -> Result<Option<(Value, crate::output::AssetFiles)>> {
     if !caller_textured_model(id, 16) {
         return Ok(None);
     }
@@ -340,13 +340,13 @@ fn prepare(
     archive: &[u8],
     resources: &field_actors::Resources,
     mappings: &shared_animations::BankMappings,
-) -> Result<Vec<(String, Vec<u8>)>> {
+) -> Result<crate::output::AssetFiles> {
     let mut scene = scene_settings(id)?;
     let water = water(id);
     let root = format!("fields/{}", field_core::field_name(id as usize));
-    let (cameras, camera_files) = camera_tracks(&archive, id, &root, library)?;
-    let panorama = panorama(&archive, id, &root)?;
-    let unbound = unbound_geometry(&archive, id, &root)?;
+    let (cameras, camera_files) = camera_tracks(archive, id, &root, library)?;
+    let panorama = panorama(archive, id, &root)?;
+    let unbound = unbound_geometry(archive, id, &root)?;
     let overlays = overlay_paths(extracted, exe, archive, id, resources)?;
     let banks = if let Some(ids) = debug_scene_bank_ids(id) {
         ids.iter()
@@ -388,7 +388,7 @@ fn prepare(
     let mut textures = Vec::<(Vec<u8>, String)>::new();
     let mut parts = Vec::new();
     for section in LAYERS {
-        let Some(model) = field_core::optional_section(&archive, section)? else {
+        let Some(model) = field_core::optional_section(archive, section)? else {
             continue;
         };
         let index = parts.len();
@@ -453,7 +453,7 @@ fn prepare(
             material.draw_order += stage.offset();
             material.depth_write = section != 2;
         }
-        if let Some(motion) = field_core::optional_section(&archive, section + 1)? {
+        if let Some(motion) = field_core::optional_section(archive, section + 1)? {
             let bindings = world_gpl::animation_bindings(model)?;
             let encoded = world_motion::encode_bound(motion, &mesh, &bindings)
                 .with_context(|| format!("field {id} scenery motion {section}"))?;

@@ -32,7 +32,9 @@ fn ingredients(bytes: &[u8]) -> Result<Vec<u16>> {
     Ok(bytes
         .get(2..end)
         .context("recipe ingredient count exceeds fixed slots")?
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|row| u16::from_be_bytes([row[0], row[1]]))
         .collect())
 }
@@ -45,14 +47,18 @@ fn item_list(exe: &[u8], address: u32) -> Result<Vec<u16>> {
     ensure!(address != 0, "null cooking item list");
     let count = (dol::u16(dol::slice(exe, address, 2)?, 0)? as i16).max(0) as usize;
     Ok(dol::slice(exe, address + 2, count * 2)?
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|row| u16::from_be_bytes([row[0], row[1]]))
         .collect())
 }
 
 fn lists(exe: &[u8], address: u32, count: usize) -> Result<Vec<Vec<u16>>> {
     dol::slice(exe, address, count * 4)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| item_list(exe, dol::u32(row, 0)?))
         .collect()
 }
@@ -88,7 +94,7 @@ struct Grade {
     extras: Vec<u16>,
 }
 
-fn grade(bytes: &[u8]) -> Result<Grade> {
+fn grade(bytes: &[u8; 24]) -> Result<Grade> {
     let mask = dol::u32(bytes, 0)?;
     ensure!(
         mask & !0xfff == 0,
@@ -169,7 +175,9 @@ pub(crate) fn cook_with_menu(
     let mut recipes = BTreeMap::new();
     let mut used_groups = BTreeSet::new();
     for (id, row) in dol::slice(exe, RECIPES, RECIPE_COUNT * 700)?
-        .chunks_exact(700)
+        .as_chunks::<700>()
+        .0
+        .iter()
         .enumerate()
     {
         let required = ingredients(&row[8..16])?
@@ -183,9 +191,11 @@ pub(crate) fn cook_with_menu(
             .collect::<Result<Vec<_>>>()?;
         let mut cooks = BTreeMap::new();
         let mut recipe_effects = None;
-        for (member, source) in row[16..].chunks_exact(76).enumerate() {
+        for (member, source) in row[16..].as_chunks::<76>().0.iter().enumerate() {
             let grades: [Grade; 3] = source[4..]
-                .chunks_exact(24)
+                .as_chunks::<24>()
+                .0
+                .iter()
                 .map(grade)
                 .collect::<Result<Vec<_>>>()?
                 .try_into()

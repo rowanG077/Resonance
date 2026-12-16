@@ -23,14 +23,14 @@ fn package(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if world_gpl::is_model(&bytes) {
         return models::expanded_member(&bytes).map(Some);
     }
-    if bytes.get(..4) == Some(&31_u32.to_be_bytes()) {
-        if let Some(body) = field_core::optional_section(&bytes, 0)? {
-            anyhow::ensure!(
-                world_gpl::is_model(body),
-                "native model package has an invalid body"
-            );
-            return Ok(Some(bytes));
-        }
+    if bytes.get(..4) == Some(&31_u32.to_be_bytes())
+        && let Some(body) = field_core::optional_section(&bytes, 0)?
+    {
+        anyhow::ensure!(
+            world_gpl::is_model(body),
+            "native model package has an invalid body"
+        );
+        return Ok(Some(bytes));
     }
     Ok(None)
 }
