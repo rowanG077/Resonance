@@ -650,6 +650,7 @@ struct SuspendedField {
     sound_bindings: super::SoundBindings,
     assets: Arc<super::Assets>,
     music: Option<Music>,
+    background_music: Option<MusicSource>,
     levels: [u8; 3],
     stereo: bool,
     reverb: [f32; 5],
@@ -808,6 +809,7 @@ impl Frames {
                     sound_bindings: std::mem::take(&mut self.sound_bindings),
                     assets: self.assets.clone(),
                     music: self.music.take(),
+                    background_music: self.background_music.take(),
                     levels: self.levels,
                     stereo: self.stereo,
                     reverb: self.studio.music_reverb(),
@@ -845,10 +847,13 @@ impl Frames {
                 debug!(source_frame = self.frame, "Battle mixer ownership began");
             }
             Command::End(resume) => {
+                if !resume {
+                    self.background_music = None;
+                    self.sound_bindings.fill(None);
+                }
                 if !resume && self.battle.is_none() {
                     // A cancelled pending Begin still needs to retire the field
                     // sources when its destination will not resume that field.
-                    self.sound_bindings.fill(None);
                     self.music = None;
                     self.sounds.clear();
                     self.stop_voice()?;
@@ -870,6 +875,7 @@ impl Frames {
                 self.stereo = state.field.stereo;
                 if resume {
                     self.music = state.field.music;
+                    self.background_music = state.field.background_music;
                     self.studio.set_music_reverb(state.field.reverb)?;
                     if let Some(music) = &mut self.music {
                         music.player.pause(false);
@@ -890,8 +896,6 @@ impl Frames {
                                 .attempt("replay field sound", result)?;
                         }
                     }
-                } else {
-                    self.sound_bindings.fill(None);
                 }
                 debug!(
                     source_frame = self.frame,
@@ -1541,9 +1545,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             if stalled {
-                // A connected sink can stop consuming. Expire the ordinary queue
-                // timeout while the battle return is still waiting for room.
-                crate::battle::retry_audio(&mut world);
+                // The first failed finish already started the queue timeout.
+                // Expire it before the retry, regardless of field load time.
                 world.resource_mut::<Control>().stalled.as_mut().unwrap().1 -=
                     super::super::QUEUE_STALL;
             } else {
@@ -1600,6 +1603,7 @@ mod tests {
         assert!(playback.finish(&mut control, false)?);
         frames.frame()?;
         assert!(frames.battle.is_none());
+        assert!(frames.background_music.is_none());
         Ok(())
     }
 
@@ -1665,6 +1669,13 @@ mod tests {
             assert!(control.in_field);
             assert_eq!(
                 frames.music.as_ref().map(|music| music.key.clone()),
+                resume.then(|| test_music_key(0))
+            );
+            assert_eq!(
+                frames
+                    .background_music
+                    .as_ref()
+                    .map(|source| source.key.clone()),
                 resume.then(|| test_music_key(0))
             );
             assert_eq!(frames.voice.is_some(), resume);
@@ -2642,6 +2653,7 @@ mod tests {
                 frames.frame()?;
             }
             frames.apply_battle_command(Command::End(true))?;
+            frames.command(AudioCommand::Music(MusicCommand::Resume))?;
             let music = frames.music.as_ref().unwrap();
             assert_eq!(music.key, test_music_key(0));
             for offset in [0, 32, 1600] {
@@ -2903,6 +2915,8 @@ mod tests {
         assert!(frames.command(cue(999, Some(1))).is_err());
         assert!(frames.command(set_volume(1, 220)).is_err());
 
+        // Preparing more media in this field must keep its earlier bindings.
+        control.enter_field((*frames.assets).clone())?;
         let mut playback = Playback::begin(&mut control, assets(), settings(), None)?;
         playback.event_audio(vec![AudioCommand::StopSound(1)])?;
         assert_eq!(frames.frame()?.unwrap(), [0.; 2]);

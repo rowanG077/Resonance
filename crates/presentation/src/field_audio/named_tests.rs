@@ -72,7 +72,7 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
         (
             "fields/iselia/field.jsonc",
             json!({
-                "script":"fields/iselia/scenario.sym", "messages":"fields/iselia/messages.jsonc",
+                "script":"fields/iselia/scenario.sym",
                 "scene":"fields/iselia/scene.jsonc", "collision":"fields/iselia/collision.jsonc",
                 "actors":"fields/iselia/actors.jsonc", "audio":{
                     "music":["audio/music/test-song"], "effects":["audio/sounds/test-cue"],
@@ -400,14 +400,8 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
             Diagnostics::new(true),
             || false,
         )?;
-        let program =
-            resonance_content::scenario::capture_program(&mut snapshot, script, &|| false)?;
-        let skits = Arc::new(skits::capture_selected(
-            &mut snapshot,
-            &skit_key,
-            &program,
-            &|| false,
-        )?);
+        let (skits, program) = skits::capture_scenario(&mut snapshot, &skit_key, &|| false)?;
+        let skits = Arc::new(skits);
         cache.capture_skits(&mut assets, &skits, Vec::new(), &mut snapshot, &|| false)?;
         let resources = Arc::new(resonance_events::ResourceLibrary {
             library: Some(library.clone()),
@@ -438,10 +432,9 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
             for command in events.world.audio_commands.drain(..) {
                 let selected = matches!(&command, AudioCommand::Named(NamedAudioCommand::Voice { sound, .. }) if sound == &sound_key(42));
                 if let AudioCommand::Named(NamedAudioCommand::Voice { sample_rate, .. }) = &command
+                    && selected
                 {
-                    if selected {
-                        assert_eq!(*sample_rate, Some(expected_rate));
-                    }
+                    assert_eq!(*sample_rate, Some(expected_rate));
                 }
                 control.send(command)?;
                 if selected {
@@ -530,8 +523,7 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
     );
     let diagnostics = Diagnostics::default();
     let mut snapshot = library.snapshot();
-    let program = resonance_content::scenario::capture_program(&mut snapshot, script, &|| false)?;
-    let skits = skits::capture_selected(&mut snapshot, &skit_key, &program, &|| false)?;
+    let (skits, _) = skits::capture_scenario(&mut snapshot, &skit_key, &|| false)?;
     let mut assets = Arc::new(Assets::silent(diagnostics.clone()));
     assert!(
         cache

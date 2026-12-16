@@ -89,7 +89,7 @@ impl Prepared {
         let subtitles = definition.subtitles.map_or_else(Vec::new, |s| s.cues);
         if !subtitles.is_empty() {
             let namespace = snapshot.library().clone();
-            let mut resources = crate::new_game::ScriptResources::new(&namespace, |path| {
+            let mut resources = crate::new_game::ScriptResources::new(&namespace, None, |path| {
                 snapshot.read(path, resonance_content::preparation::ASSET_LIMIT)
             });
             for line in subtitles.iter().flat_map(|cue| &cue.lines) {

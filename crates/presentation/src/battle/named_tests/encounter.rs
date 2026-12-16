@@ -547,13 +547,15 @@ fn normal_attacks_activate_the_authored_weapon_ribbon() -> Result<()> {
 #[ignore = "requires a complete cooked library at RESONANCE_TEST_ASSETS"]
 fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
     use resonance_battle::{
-        ActionRequest, ActorId, BattleInput, BattlePhase, BattleResult, Cue, Sound, VoicePriority,
+        ActionRequest, ActorId, BattleInput, BattlePhase, BattleResult, Cue, VoicePriority,
     };
     let library = named_library()?;
     let diagnostics = Diagnostics::new(true);
     let mut snapshot = library.snapshot();
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
     let files = Files::from_snapshot(snapshot, || false, diagnostics.clone())?;
+    let demon_fang =
+        crate::battle::native_technique(&files, symphonia_constants::TechniqueId::DemonFangLloyd)?;
     let data = SessionData::load(&files)?;
     let menus = MenuData::load(&files)?;
     let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
@@ -622,10 +624,16 @@ fn named_boss_defeat_voices_finish_before_victory() -> Result<()> {
         }
         battle.suppress_automatic_decisions();
         battle.set_instant_kill(true);
-        let attack =
-            battle.record_technique_acquisition(owner, resonance_battle::TechniqueId(1))?;
+        let attack = battle.record_technique_acquisition(owner, demon_fang)?;
         let mut defeat = None;
-        let defeat_cry = stream.map(Sound::Stream);
+        let defeat_cry = stream
+            .map(|id| {
+                catalogue.bind(
+                    catalogue.bindings.voices.target(id)?,
+                    resonance_content::sound::Role::RecordedVoice,
+                )
+            })
+            .transpose()?;
         let mut defeat_requests = Vec::new();
         let mut channel = Vec::new();
         let mut finished = false;

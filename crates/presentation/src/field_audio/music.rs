@@ -233,6 +233,9 @@ mod tests {
     #[test]
     fn recorded_music_keeps_fades_movie_clock_and_jingle_resume_behavior() -> Result<()> {
         let root = fixture()?;
+        let (source, mut control) = prepare(root.path())?.session();
+        let mut frames = source.decoder();
+        // The next field inherits the score and only requests its own jingle.
         write(
             root.path(),
             resonance_content::field_audio::document::MUSIC,
@@ -244,6 +247,7 @@ mod tests {
             &flac(&[-5000; 240], RATE)?,
         )?;
         let mut definition = crate::field_audio::named_tests::read_choices(root.path())?;
+        definition.music.remove(&music_key());
         definition
             .music
             .insert(resonance_content::music::Key::new("audio/music/jingle")?);
@@ -253,8 +257,6 @@ mod tests {
             br#"{"file":"audio/music/jingle.flac"}"#,
         )?;
         crate::field_audio::named_tests::write_choices(root.path(), &definition)?;
-        let (source, mut control) = prepare(root.path())?.session();
-        let mut frames = source.decoder();
         frames.command(AudioCommand::Music(MusicCommand::Play(7)))?;
         let fade = Fade::new(0., 1., 100)?;
         for frame in 0..4000u64 {
@@ -285,6 +287,8 @@ mod tests {
             "the named request for the playing native track restarted its clock"
         );
         control.movie(false)?;
+        control.leave_field()?;
+        control.enter_field(prepare(root.path())?)?;
         for _ in 0..RATE * 2 + BLOCK_FRAMES as u32 {
             frames.frame()?;
         }
@@ -292,7 +296,6 @@ mod tests {
         while !frames.frame.is_multiple_of(BLOCK_FRAMES as u64) {
             frames.frame()?;
         }
-        let background = Some(music_key());
         frames.command(AudioCommand::Music(MusicCommand::PlayJingle(8)))?;
         full_volume(&mut frames)?;
         for _ in 0..240 {
@@ -300,7 +303,7 @@ mod tests {
         }
         assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
         assert!(frames.music.is_none());
-        assert_eq!(frames.background_music, background);
+        assert_eq!(frames.background_music.as_ref().unwrap().key, music_key());
         frames.command(AudioCommand::Music(MusicCommand::Resume))?;
         full_volume(&mut frames)?;
         while !frames.frame.is_multiple_of(BLOCK_FRAMES as u64) {
@@ -312,7 +315,7 @@ mod tests {
             frames.frame()?;
         }
         assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
-        assert_eq!(frames.background_music, background);
+        assert_eq!(frames.background_music.as_ref().unwrap().key, music_key());
         control.check()?;
         Ok(())
     }

@@ -13,56 +13,24 @@ impl WorldEntry {
         cache: &mut crate::loading::Cache,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
-        if self.session.cinematic.is_none() {
-            let library = self
-                .package
-                .world
-                .files
-                .library()
-                .context("world namespace missing")?;
-            let assets = self.session.events.assets()?;
-            let mut models = crate::overworld::Package::required_models(
-                library,
+        let assets = self.session.events.persistent_assets()?;
+        let world = &self.package.world;
+        if let Some(models) =
+            crate::overworld::Package::entry_model_request(world, &self.session, &assets)?
+        {
+            self.package = Arc::new(crate::overworld::Package::capture_for(
+                world.files.library().context("world namespace missing")?,
+                cache,
                 self.session
-                    .events
-                    .world
-                    .party
+                    .cinematic
                     .as_ref()
-                    .context("world party missing")?,
+                    .map(|playback| &playback.key),
                 &assets,
-            )?;
-            for location in &self.package.world.definition.landmarks.worlds
-                [self.session.travel.state().world.index()]
-            {
-                if let Some(resonance_content::overworld::Marker::Model(key)) = self
-                    .session
-                    .locations
-                    .appearance(&location.key)
-                    .map(|appearance| appearance.marker)
-                {
-                    models.insert(key);
-                }
-            }
-            if models.iter().any(|key| {
-                !self
-                    .package
-                    .world
-                    .definition
-                    .visuals
-                    .models
-                    .contains_key(key)
-            }) {
-                self.package = Arc::new(crate::overworld::Package::capture_for(
-                    library,
-                    cache,
-                    None,
-                    &assets,
-                    &models,
-                    &cancelled,
-                    self.package.world.files.diagnostics().clone(),
-                )?);
-                self.session.install_prepared_sources(&self.package.world)?;
-            }
+                &models,
+                &cancelled,
+                world.files.diagnostics().clone(),
+            )?);
+            self.session.install_prepared_sources(&self.package.world)?;
         }
         ensure!(
             !cancelled()
@@ -72,6 +40,9 @@ impl WorldEntry {
                     .is_none_or(|operation| operation.is_pending()),
             "world entry preparation cancelled"
         );
+        self.package
+            .audio
+            .install_voice_clocks(&mut self.session.events.world);
         Ok(self)
     }
 }
@@ -107,32 +78,31 @@ impl PreparedSkit {
         let definition: document::Definition = snapshot.capture_resource(&key)?;
         let source = snapshot.read(&definition.script, preparation::JSON_LIMIT)?;
         let source = std::str::from_utf8(&source)?;
-        let program = if resonance_game::authored::script_kind(&definition.script, source)?
-            == resonance_game::authored::ScriptKind::Scenario
-        {
-            resonance_content::scenario::capture_program(
-                &mut snapshot,
-                &definition.script,
-                &cancelled,
-            )?
-        } else {
-            let mut sources = preparation::scripts(&mut snapshot, &cancelled)?;
-            // Identifier escaping is injective; each owner's persistent namespace stays distinct.
-            let mut module = String::from("scene");
-            for byte in definition.script.bytes() {
-                use std::fmt::Write;
-                write!(module, "_{byte:02x}")?;
-            }
-            sources.insert(module.clone(), source.to_owned());
-            let mut resources = ScriptResources::new(&library, |path| {
-                snapshot.read(path, preparation::ASSET_LIMIT)
-            });
-            let program =
-                resonance_game::authored::prepare_program(&module, &sources, &mut resources)?;
-            references.extend(resources.assets);
-            program
-        };
-        let mut catalog = document::capture_selected(&mut snapshot, &key, &program, &cancelled)?;
+        let (mut catalog, program) =
+            if resonance_game::authored::script_kind(&definition.script, source)?
+                == resonance_game::authored::ScriptKind::Scenario
+            {
+                document::capture_scenario(&mut snapshot, &key, &cancelled)?
+            } else {
+                let mut sources = preparation::scripts(&mut snapshot, &cancelled)?;
+                // Identifier escaping is injective; each owner's persistent namespace stays distinct.
+                let mut module = String::from("scene");
+                for byte in definition.script.bytes() {
+                    use std::fmt::Write;
+                    write!(module, "_{byte:02x}")?;
+                }
+                sources.insert(module.clone(), source.to_owned());
+                let mut resources = ScriptResources::new(&library, Some(&parent.text), |path| {
+                    snapshot.read(path, preparation::ASSET_LIMIT)
+                });
+                let program =
+                    resonance_game::authored::prepare_program(&module, &sources, &mut resources)?;
+                references.extend(resources.assets);
+                (
+                    document::capture_selected(&mut snapshot, &key, &cancelled)?,
+                    program,
+                )
+            };
         document::capture_assets(&mut snapshot, &mut catalog, references.iter(), &cancelled)?;
         crate::field_audio::Cache::default().capture_skits(
             &mut audio,
@@ -158,6 +128,12 @@ impl PreparedSkit {
 }
 
 impl Session {
+    /// Resolve queued commands against the same bank the mixer will receive.
+    pub(crate) fn select_audio(&mut self, bank: Arc<crate::field_audio::Assets>) {
+        self.audio_bank = bank.clone();
+        self.audio = Some(bank);
+    }
+
     pub(crate) fn media_preparing(&self) -> bool {
         self.audio.is_some() || self.media_capturing()
     }
@@ -218,29 +194,8 @@ impl Session {
             };
             self.pending_audio = None;
             let bank = result?;
-            let world = &mut self.events_mut().world;
-            world.voice_key_durations = bank.voice_key_durations();
-            world.voice_durations = bank.voice_durations();
-            let tick = world.tick;
-            if let Some(voice) = &mut world.voice
-                && voice.end_tick.is_none()
-            {
-                let duration = if let Some(reference) = voice.resource.asset_ref() {
-                    world
-                        .voice_key_durations
-                        .get(&resonance_content::sound::Key::new(reference.key.clone())?)
-                        .copied()
-                } else {
-                    world
-                        .voice_durations
-                        .get(&(voice.resource.as_scalar().map_err(anyhow::Error::msg)? as u32))
-                        .copied()
-                }
-                .context("selected voice has no recording clock")?;
-                voice.end_tick = Some(tick.saturating_add(duration));
-            }
-            self.audio_bank = bank.clone();
-            self.audio = Some(bank);
+            bank.install_voice_clocks(&mut self.events_mut().world);
+            self.select_audio(bank);
         }
         let missing = self
             .audio_bank
@@ -294,7 +249,7 @@ impl Session {
         }
         let files = &scene.package.files;
         let library = files.library().context("world model namespace missing")?;
-        let assets = scene.session.events.assets()?;
+        let assets = scene.session.events.persistent_assets()?;
         let models = scene.required_models(&assets)?;
         if models
             .iter()
@@ -347,13 +302,12 @@ impl Session {
                 Scene::World(world, _) => world.session.activate_skit(selected.prepared)?,
             }
             self.skit_media = Some(scope);
-            self.audio_bank = selected.audio.clone();
-            self.audio = Some(selected.audio);
+            self.select_audio(selected.audio);
             return Ok(true);
         }
         let files = self.files();
         let parent = self.events().resources().clone();
-        let references = self.events().assets()?;
+        let references = self.events().skit_assets()?;
         let key = request.key.clone();
         let audio = self.audio_bank.clone();
         self.pending_skit = Some((
@@ -378,8 +332,7 @@ impl Session {
             && self.events().world.audio_commands.is_empty()
             && let Some(scope) = self.skit_media.take()
         {
-            self.audio_bank = scope.base_audio.clone();
-            self.audio = Some(scope.base_audio);
+            self.select_audio(scope.base_audio);
         }
     }
 }

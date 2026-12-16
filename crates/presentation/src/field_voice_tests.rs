@@ -1,6 +1,33 @@
 use super::*;
 
 #[test]
+fn entry_voice_gets_a_deadline_when_its_recording_is_ready() {
+    use symphonia_script::authored::{AssetReference, ScriptValue};
+    let mut world = resonance_events::GameWorld::default();
+    let mut bank = Assets::silent(Diagnostics::new(true));
+    let id = 0x10007;
+    test_insert_voice(&mut bank, id, Arc::new(test_clip([0; 32], RATE, 1)));
+    let named = ScriptValue::Asset(AssetReference {
+        family: "sound".into(),
+        key: bank.bindings.voices.find(id).unwrap().as_str().into(),
+    });
+    for resource in [ScriptValue::Scalar(id as i32), named] {
+        world.tick = 10;
+        world.voice = Some(resonance_events::VoicePlayback {
+            resource,
+            end_tick: None,
+        });
+        Assets::silent(Diagnostics::new(true)).install_voice_clocks(&mut world);
+        assert_eq!(world.voice.as_ref().unwrap().end_tick, None);
+        bank.install_voice_clocks(&mut world);
+        assert_eq!(world.voice.as_ref().unwrap().end_tick, Some(11));
+        world.tick += 1;
+        bank.install_voice_clocks(&mut world);
+        assert_eq!(world.voice.as_ref().unwrap().end_tick, Some(11));
+    }
+}
+
+#[test]
 fn shared_voice_loader_preserves_native_pcm_and_uses_the_playback_clock() -> Result<()> {
     use resonance_content::field_audio::Voice;
     let pcm: [i16; 4] = [1234, -2345, 32767, -32768];
