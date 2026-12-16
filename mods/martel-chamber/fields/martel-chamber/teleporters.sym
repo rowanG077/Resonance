@@ -1,0 +1,135 @@
+// The scene uses the hall's animated warp01 part at both ends.
+// Keep the column actors for distance checks, with zero layers below the floor.
+pub task pad_rings() {
+    for (memory::i32[0x0824] = 0; memory::i32[0x0824] < 2; memory::i32[0x0824]++) {
+        native::create_effect_emitter(10000 + memory::i32[0x0824], 0, memory::i32[0x0824] * 6200,
+            memory::i32[0x0824] * 480 - 250, 0, scenario::EmitterRecipe::Column, 0, 0, 48, 175, 0, 10, 0, 4, 0, 0, 0, 0);
+        for (memory::i32[0x0830] = 0; memory::i32[0x0830] < 2; memory::i32[0x0830]++) {
+            memory::i32[0x0834] = native::create_model_particle("models/field/effects/white-energy-ring",
+                32767, 0, memory::i32[0x0824] * 6200, memory::i32[0x0824] * 480 - 20, 0, 0, 0, 0, 255, 0);
+            memory::i32[0x0860][memory::i32[0x0824] * 2 + memory::i32[0x0830]] = memory::i32[0x0834];
+            result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::Blend, 1);
+            result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::ScaleX, 40 + memory::i32[0x0830] * 10);
+            result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::ScaleY, 40 + memory::i32[0x0830] * 10);
+            result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::ScaleZ, 125);
+            result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::SpinZ, 12 + memory::i32[0x0830] * 12);
+            result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::Alpha, 114);
+        }
+    }
+    return;
+}
+
+pub task power_pads() {
+    native::create_confirmed_circle_trigger(604, 24, 1, 307, 0, 0, 0, 100, 1);
+    native::create_confirmed_circle_trigger(605, 24, 1, 309, 0, 6200, 480, 100, 1);
+    for (memory::i32[0x0830] = 0; memory::i32[0x0830] < 4; memory::i32[0x0830]++) {
+        memory::i32[0x0834] = memory::i32[0x0860][memory::i32[0x0830]];
+        result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::ScaleZ, 300 - memory::i32[0x0830] % 2 * 75);
+        result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::SpinZ, 40 + memory::i32[0x0830] % 2 * 40);
+        result = native::set_model_particle_property(memory::i32[0x0834], scenario::ModelParticleProperty::Alpha, 160);
+    }
+    result = native::spawn_event(609);
+    return;
+}
+
+// 0960 is the victory shot. 0964 stops proximity changes during departure.
+// A pad's presence effect is its rising-orb emitter, separate from the column.
+pub task watch_pads() {
+    loop while (memory::i32[0x0964] == 0) {
+        for (memory::i32[0x0968] = 0; memory::i32[0x0968] < 2; memory::i32[0x0968]++) {
+            memory::i32[0x096C] = 10000 + memory::i32[0x0968];
+            memory::i32[0x0970] = memory::i32[0x0968] * 6200;
+            memory::i32[0x0974] = memory::i32[0x0968] * 480;
+            if (memory::i32[0x0960] || native::measure_actor_geometry(scenario::GeometryQuery::DistanceXY, memory::i32[0x096C], scenario::ActorSelector::Controlled) <= 100) {
+                if (!native::actor_exists(memory::i32[0x096C] + 2)) {
+                    if (!memory::i32[0x0960]) {
+                        native::play_sound_simple(effects::EffectId::TeleportPadActivation, 0);
+                    };
+                    result = native::set_actor_property(memory::i32[0x096C], scenario::ActorProperty::EmitterParameter2, 60);
+                    native::move_actor(memory::i32[0x096C], 0, memory::i32[0x0970], memory::i32[0x0974], -2147483648 | 45);
+                    native::create_effect_emitter(memory::i32[0x096C] + 2, 0, memory::i32[0x0970],
+                        memory::i32[0x0974], 0, scenario::EmitterRecipe::RisingOrbs, 0, 120, 48, 58, 8, 16, 0, 560, 128, 64, 5, 0);
+                };
+            } else {
+                if (native::actor_exists(memory::i32[0x096C] + 2)) {
+                    native::despawn_actor(memory::i32[0x096C] + 2);
+                    native::move_actor(memory::i32[0x096C], 0, memory::i32[0x0970], memory::i32[0x0974] - 250, -2147483648 | 45);
+                };
+                if (native::get_actor_property(memory::i32[0x096C], scenario::ActorProperty::EmitterParameter2) > 0
+                    && native::get_actor_property(memory::i32[0x096C], scenario::ActorProperty::PositionZ) <= memory::i32[0x0974] - 250) {
+                    result = native::set_actor_property(memory::i32[0x096C], scenario::ActorProperty::EmitterParameter2, 0);
+                };
+            }
+        }
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    end;
+}
+
+// Use the timing of the adjoining temple pads. The two emitters are
+// paired by pad index (0 south, 1 north). The column releases at tick 50.
+pub task warp() {
+    native::move_actor(scenario::ActorSelector::Controlled, 0, memory::i32[0x0824] * 6200, memory::i32[0x0824] * 480, 2);
+    native::face_actor_after_movement(scenario::ActorSelector::Controlled, memory::i32[0x0824] * 180);
+    // The prompt reaches ahead of the leader. Let the watcher raise the
+    // column if the player confirmed before stepping onto the sigil.
+    if (!native::actor_exists(10002 + memory::i32[0x0824])) {
+        native::yield_command(scenario::WaitCondition::ActorMotion, scenario::ActorSelector::Controlled);
+    };
+    memory::i32[0x0964] = 1;
+    result = native::set_actor_property(10002 + memory::i32[0x0824], scenario::ActorProperty::EmitterParameter2, 16);
+    result = native::set_actor_property(10002 + memory::i32[0x0824], scenario::ActorProperty::EmitterParameter3, 32);
+    result = native::set_actor_property(10002 + memory::i32[0x0824], scenario::ActorProperty::EmitterParameter8, 2);
+    native::play_sound_simple(effects::EffectId::TeleportDissolve, 0);
+    for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 120; memory::i32[0x0808]++) {
+        if (memory::i32[0x0808] == 50) {
+            result = native::set_actor_property(10000 + memory::i32[0x0824], scenario::ActorProperty::EmitterPhase, 1);
+        };
+        if (memory::i32[0x0808] == 80) {
+            native::despawn_actor(10002 + memory::i32[0x0824]);
+        };
+        result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::Opacity, 255 - memory::i32[0x0808] * 255 / 120);
+        if (memory::i32[0x0808] >= 90) {
+            memory::i32[0x0818] = memory::i32[0x0808] - 89;
+            result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::ScaleX, 100 - memory::i32[0x0818] * 100 / 30);
+            result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::ScaleY, 100 - memory::i32[0x0818] * 100 / 30);
+            result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::ScaleZ, 100 + memory::i32[0x0818] * 200 / 30);
+            result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::Radius, 42 - memory::i32[0x0818] * 14 / 10);
+        };
+        if (memory::i32[0x0808] > 94 && memory::i32[0x0808] < 119) {
+            result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionZ,
+                native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionZ) + (memory::i32[0x0808] - 99) * 2);
+        };
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::Opacity, 0);
+    native::yield_command(scenario::WaitCondition::Ticks, 60);
+    return;
+}
+
+pub task altar_pad() {
+    native::disable_mapped_input();
+    memory::i32[0x0824] = 1;
+    call warp;
+    native::enable_mapped_input();
+    native::change_field("fields/martel-temple-0309", 1, -20, 6, 180);
+    end;
+}
+
+pub task return_pad() {
+    native::disable_mapped_input();
+    memory::i32[0x0824] = 0;
+    call warp;
+    // Match the temple hallway's camera on the return trip from the altar.
+    result = native::select_camera(scenario::CameraSelector::NextFieldEntry);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMinY, -520);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMinY, 617);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMinZ, 1396);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMinZ, -113);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMaxZ, 1396);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMaxZ, -113);
+    native::set_camera_orbit(307, 0, 0, 1890);
+    native::enable_mapped_input();
+    native::change_field("fields/martel-temple-0307", 0, 2775, 0, 0);
+    end;
+}

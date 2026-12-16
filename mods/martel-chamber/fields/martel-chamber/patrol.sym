@@ -1,0 +1,10 @@
+pub task patrol() {
+    native::disable_mapped_input();
+    memory::i32[0x080C] = memory::i32[0x0024];
+    result = native::start_enemy_battle(memory::i32[0x080C], battle::BattleDefeatPolicy::GameOver);
+    if (memory::i32[0x0024] == battle::BattleOutcome::Victory) {
+        native::despawn_actor(memory::i32[0x080C]);
+    };
+    native::enable_mapped_input();
+    end;
+}
