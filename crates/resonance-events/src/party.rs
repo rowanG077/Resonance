@@ -1349,7 +1349,7 @@ pub(crate) mod tests {
         let mut words = vec![4, 0, 0, 0];
         for (call, args) in [
             (NativeCall::RaisePartyMemberLevel, &[1, 3][..]),
-            (NativeCall::HealParty, &[0][..]),
+            (NativeCall::AdjustPartyVitals, &[0][..]),
         ] {
             for &arg in args {
                 words.extend([0x0200, arg, 0, 0x3000, 0x4000]);

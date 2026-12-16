@@ -960,7 +960,7 @@ impl NativeHost<'_> {
                     _ => unreachable!(),
                 });
             }
-            NativeCall::ReleaseResourceInstance => {
+            NativeCall::ReleaseEvent => {
                 require(self.events.len() < 32, "event command limit exceeded")?;
                 self.events.push(EventCommand::Background {
                     handle: a[0],
@@ -1525,7 +1525,7 @@ impl NativeHost<'_> {
                 let result = self.find_actor_node(a[0], &name);
                 value = Some(result.map_or(-1, |i| i as i32));
             }
-            NativeCall::ReadCoordinateRegister => {
+            NativeCall::ReadResultRegister => {
                 let value = self
                     .registers
                     .get(usize::try_from(a[0]).map_err(|_| "invalid result register")?)

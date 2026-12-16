@@ -1097,7 +1097,7 @@ fn synopsis_script_records_variants_paging_and_saved_metadata() {
     // Use the actual native ABI, including overwriting and hiding an entry.
     let edits = (0..26).map(|id| (id, 1)).chain([(1, 0), (4, 2), (25, 3)]);
     let program =
-        native_calls(edits.map(|(id, value)| (NativeCall::SetScenarioTimer, [id, value, 7])));
+        native_calls(edits.map(|(id, value)| (NativeCall::SetSynopsisRecord, [id, value, 7])));
     let mut memory = symphonia_script_vm::Memory::default();
     memory.write(0x40, Width::S32, 2000).unwrap();
     let mut world = GameWorld::default();

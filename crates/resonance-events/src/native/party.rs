@@ -589,7 +589,7 @@ impl NativeHost<'_> {
                     _ => party.remove_technique(index, &key),
                 }
             }
-            NativeCall::HealParty => {
+            NativeCall::AdjustPartyVitals => {
                 use PartyVitalsMode::*;
                 match PartyVitalsMode::try_from(scalar(0)?)
                     .map_err(|_| "unsupported party recovery mode")?
