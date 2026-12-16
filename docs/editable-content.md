@@ -1,10 +1,10 @@
 # Editing named content
 
 Resonance loads an editable filesystem library and optional mod layers. The current
-library format is **142**, declared by the base library's `content.jsonc`:
+library format is **144**, declared by the base library's `content.jsonc`:
 
 ```json
-{"game":"tales-of-symphonia","version":142}
+{"game":"tales-of-symphonia","version":144}
 ```
 
 Use a fresh current-format import. Changing that number does not convert an older
@@ -16,7 +16,9 @@ it or a README into the generated library.
 
 1. Find the resource's entry document. For example,
    `items/apple-gel/item.jsonc` owns Apple Gel's rules, text and icon;
-   `fields/iselia-0332/field.jsonc` points to that field's messages and scenery.
+   `fields/iselia-0332/field.jsonc` selects its script and scenery.
+   For [dialogue edits](cooked-library.md#dialogue-text-and-controls), patch the
+   corresponding `scenario.sym`.
 2. Create a regular mod directory outside the cook output. Preserve library-relative
    paths. Replace only the media you change, or supply a full entry document or its
    adjacent typed patch.
@@ -26,9 +28,11 @@ it or a README into the generated library.
    cargo run --release -p resonance -- --assets local/all-assets --mod mods/my-mod
    ```
 
-4. Quit and restart after editing. The application admits a new immutable namespace
-   at startup; active scenes and recordings retain their selected generation.
-   Re-entering a field is not a reload command.
+4. For an existing gameplay `.sym` file in the selected directory, save the
+   edit and re-enter the field or replay the skit. The active scene keeps its
+   current program. Re-enter the field to refresh a cutscene that belongs to
+   the field script. Restart after changing metadata, `.patch.sym`, `overlay.sym`,
+   the set of files or the order of mods.
 
 For a texture-only mod, copy the referenced KTX2 to the same path under your mod.
 No JSON change is needed when only pixels or resolution change. Keep the existing
@@ -67,6 +71,7 @@ hierarchy is involved.
 | Learning contribution | `characters/<name>/learning.jsonc` or `learning.patch.sym` |
 | Arte rules and executable action | `battle/artes/<name>/{arte,action}.jsonc` |
 | Enemy rules and optional artwork | `battle/enemies/<name>/enemy.jsonc` |
+| Victory drops | `monsters/<name>/monster.jsonc` or `battle/formations/<name>/formation.jsonc` |
 | Shared model, equipment or preview | `models/field/`, `meshes/equipment/`, `models/previews/` |
 | Field text, actors, collision or original scenario | Follow `fields/<name>/field.jsonc` |
 | Skit availability, title and script | `skits/<name>/skit.jsonc` |
@@ -93,7 +98,7 @@ An added definition is available content; acquisition is a separate contribution
 
 For an arte, add `battle/artes/my-mod/my-arte/arte.jsonc` and its selected
 `action.jsonc`, then patch the chosen character's learning map. The shipped
-Ghost Wolf contribution is:
+Ghost Wolf patch adds its arte using the full path.
 
 ```rust
 script assets;
@@ -101,42 +106,82 @@ use assets::Learning;
 use std;
 
 pub fn patch(original: Learning) -> Learning {
-    return std::map::insert(original, "ghost-wolf", Learning::Learnable {
-        arte: "battle/artes/ghost-wolf",
-        order: 260000,
-    });
+    return std::map::insert(original, "battle/artes/ghost-wolf", 260000);
 }
 ```
 
-`order` sorts contributions with their stable keys; it is not a native ID.
-Use an `overlay.sym` when an edit needs several resources, such as borrowing a
-base icon and adding stock to an existing shop. The examples use generated
-`assets::Library` and `assets::Shop::Stock`, with full item/shop keys. Collection
-functions return new values: assign their result.
+Shop stock, vendor recipes and character learning all use the full path as the
+key. The integer sets the display order. Ties sort by path. Two mods can use
+the same number freely. Inserting the same path again changes its order.
+
+An `overlay.sym` can borrow an icon and add an item to an existing shop in the
+same patch. Assign the updated shop back to the library.
+
+```rust
+let mut shop = library.shops["shops/marble-s"];
+shop.stock = std::map::insert(shop.stock, "items/unison-force", 5000);
+library.shops["shops/marble-s"] = shop;
+```
 
 Adding a learning entry does not grant it while loading an existing high-level
 party. New-game defaults apply only to new games; level learning and explicit
 acquisition hooks retain their gameplay conditions. Saved references use stable
-keys. Disabling a mod that supplies an owned or active resource produces a missing
-resource error; a different catalogue entry cannot silently take its place.
+keys. When a definition disappears, its saved progress stays inactive until
+the key returns. Players can keep playing and saving in the meantime.
+A replacement item needs the same key to inherit that ownership.
+
+### Add victory drops
+
+Use the item path as the key in `bonus_drops`. Each mod can insert its own item
+while preserving the two original Monster Book slots and other mods' entries.
+Inserting the same item path on the same owner replaces that bonus rule.
+
+For example, add `monsters/wolf-0017/monster.patch.sym` to your mod.
+
+```rust
+script assets;
+use assets::Monster;
+use std;
+
+pub fn patch(original: Monster) -> Monster {
+    let mut wolf = original;
+    wolf.bonus_drops = std::map::insert(wolf.bonus_drops, "items/apple-gel",
+        Monster::BonusDrop { chance: 25, count: 2, modifiers: true });
+    return wolf;
+}
+```
+
+Each eligible defeated wolf gets one roll for two gels. To roll once per
+formation instead, patch `battle/formations/<name>/formation.patch.sym` with
+the same code, replacing `Monster` with `Formation` throughout. Combined battles
+roll each participating formation in encounter order, including repeated ones.
+
+- `chance` is a percentage. Zero disables the entry.
+- `count` is the quantity per success. Results total identical
+  items and flag overflow when the inventory cannot hold them all.
+- `modifiers: false` keeps the listed chance fixed. With `true`, Technical
+  Smash, item bonuses and the combined-battle multiplier apply. Each monster
+  or formation gets one shared Happiness check for its eligible bonus entries
+  when it could improve their chances.
+
+Bonus rolls follow all ordinary victory rolls. Monsters go first in roster
+order, followed by formations. Entries on each owner roll in item-path order.
+Bonus items leave the Monster Book discovery slots unchanged.
 
 ## Start from a working example
 
-All seven directories under [`mods/`](../mods/README.md) are ordinary enabled mods:
+Browse the [example mods](../mods/README.md) to see what each changes and where
+to try it in the game. Enable one with `--mod mods/ghost-wolf`, or pass several
+`--mod` arguments in the order you want the layers applied.
 
-| Example | Demonstrates |
-| --- | --- |
-| [Ghost Wolf](../mods/ghost-wolf/README.md) | Authored motion, contacts, traversal, learning and Unison placement |
-| [Haste](../mods/haste/README.md) | Ally spell, action speed, named audio and an effect |
-| [Momentum Ring](../mods/momentum-ring/README.md) | Equipment property, description and shop stock |
-| [Echo Charm](../mods/echo-charm/README.md) | Conditional TP benefit with committed-action ownership |
-| [All-Multiply](../mods/all-multiply/README.md) | Item battle behavior and shared damage rules |
-| [Unison Force](../mods/unison-force/README.md) | Item acquisition and Unison-gauge benefit |
-| [Unlock Limit](../mods/unlock-limit/README.md) | Ally-targeted Over Limit item |
+Three examples patch different parts of the same Ossa Trail script.
+[Ossa Duel](../mods/ossa-duel/README.md) changes the music for one battle,
+[Moonlit Pass](../mods/moonlit-pass/README.md) adds a field and encounter, and
+[Traveller](../mods/traveller/README.md) gives Lloyd a costume and animation.
 
-Enable one with `--mod mods/ghost-wolf`, or pass several `--mod` arguments in the
-wanted layer order. Their READMEs describe acquisition and the expected gameplay.
-The existing `example_mods` integration gate exercises them individually and together.
+The [integration tests](../mods/README.md#running-the-integration-tests) cover
+the Ossa Trail examples together in `scenario_path_mods` and the seven item and
+arte mods individually and together in `example_mods`.
 
 ## Checking an edit
 
@@ -148,8 +193,8 @@ resonance --mod mods/my-mod --check-mods
 resonance --mod mods/my-mod --check-mods items/apple-gel/item.jsonc
 ```
 
-The first command validates the library schema, asset patches, final resource
-links and new-game party rules. The second also reports the selected layer, replacements and individual
+The first command loads the library and applies the patches.
+The second also reports the selected layer, replacements and individual
 property writers on standard error. For a metadata path, standard output contains
 the merged JSON. For a media path, the report identifies the selected file without
 decoding it. A removed entry is attributed to the overlay that removed it.
