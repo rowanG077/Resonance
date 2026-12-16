@@ -1,0 +1,7 @@
+{
+  "actors": [
+    {"enemy":"battle/enemies/martel-chamber/hollow-bell"}
+  ],
+  "escape_restricted": true,
+  "entry_voice": false
+}
