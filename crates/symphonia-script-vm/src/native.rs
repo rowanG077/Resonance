@@ -215,20 +215,6 @@ impl<H> NativeBindings<H> {
             }
         }
     }
-    pub fn invoke(
-        &self,
-        opcode: u8,
-        host: &mut H,
-        arguments: &[i32],
-        memory: &mut Memory,
-    ) -> Result<NativeResult, String> {
-        let values = arguments
-            .iter()
-            .copied()
-            .map(NativeValue::Scalar)
-            .collect::<Vec<_>>();
-        self.invoke_values(opcode, host, &values, memory)
-    }
     pub fn get(&self, opcode: u8) -> Option<&NativeBinding<H>> {
         self.entries[usize::from(opcode)].as_ref()
     }

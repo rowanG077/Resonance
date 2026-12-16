@@ -122,7 +122,7 @@ fn all_imported_message_expressions_match_the_original_vm() {
 
 #[test]
 fn native_message_calls_keep_eager_argument_order_and_the_shared_result_cache() {
-    use symphonia_script_vm::{NativeResult, message::evaluate_with_host};
+    use symphonia_script_vm::{NativeResult, message::evaluate_value_with_host};
     let call = |name: &str, argument| Expression::Call {
         function: name.into(),
         arguments: vec![argument],
@@ -152,15 +152,18 @@ fn native_message_calls_keep_eager_argument_order_and_the_shared_result_cache() 
     let mut memory = Memory::default();
     memory.write(100, Width::S16, 7).unwrap();
     let mut calls = Vec::new();
-    let value = evaluate_with_host(&expression, &mut memory, &mut |name, args, _| {
+    let value = evaluate_value_with_host(&expression, &mut memory, None, &mut |name, args, _| {
         calls.push((name.to_owned(), args.to_vec()));
-        Ok(NativeResult::Continue(Some(args[0] * 10)))
+        Ok(NativeResult::Continue(Some(args[0].as_scalar()? * 10)))
     })
     .unwrap();
-    assert_eq!(value, 150);
+    assert_eq!(value.as_scalar().unwrap(), 150);
     assert_eq!(
         calls,
-        [("first".into(), vec![7]), ("second".into(), vec![8])]
+        [
+            ("first".into(), vec![7.into()]),
+            ("second".into(), vec![8.into()])
+        ]
     );
     assert_eq!(memory.read(100, Width::S16).unwrap(), 8);
     assert_eq!(memory.read(0x20, Width::S32).unwrap(), 80);
@@ -168,7 +171,7 @@ fn native_message_calls_keep_eager_argument_order_and_the_shared_result_cache() 
 
 #[test]
 fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
-    use symphonia_script_vm::{Fault, NativeResult, message::evaluate_with_host};
+    use symphonia_script_vm::{Fault, NativeResult, message::evaluate_value_with_host};
     let call = Expression::Call {
         function: "no_result".into(),
         arguments: vec![],
@@ -176,9 +179,11 @@ fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
     let mut memory = Memory::default();
     memory.write(0x20, Width::S32, 77).unwrap();
     assert_eq!(
-        evaluate_with_host(&call, &mut memory, &mut |_, _, _| Ok(
+        evaluate_value_with_host(&call, &mut memory, None, &mut |_, _, _| Ok(
             NativeResult::NoStackValue
         ))
+        .unwrap()
+        .as_scalar()
         .unwrap(),
         -1
     );
@@ -188,7 +193,7 @@ fn a_resultless_native_message_root_uses_the_terminal_depth_alias() {
         arguments: vec![Expression::Constant(5), call],
     };
     assert!(matches!(
-        evaluate_with_host(&nested, &mut memory, &mut |_, _, _| Ok(
+        evaluate_value_with_host(&nested, &mut memory, None, &mut |_, _, _| Ok(
             NativeResult::NoStackValue
         )),
         Err(Fault::ValueUnderflow)
