@@ -1,0 +1,8 @@
+{
+  "sprite": {
+    "texture": "effects/moonlit-pass/beacon/star.ktx2",
+    "uv": [0, 0, 1, 1],
+    "additive": true
+  },
+  "spin": 1.5
+}

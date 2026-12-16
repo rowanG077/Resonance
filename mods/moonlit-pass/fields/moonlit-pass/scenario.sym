@@ -1,0 +1,54 @@
+script scenario;
+use std::battle;
+use std::scenario;
+
+asset Beacon: Particle = "effects/moonlit-pass/beacon";
+asset Sentry: Formation = "battle/formations/moonlit-pass/sentry";
+
+events {
+    entry entry;
+    on scenario::EventKind::Spawned(1000) => back;
+    on scenario::EventKind::Spawned(1001) => onward;
+    on scenario::EventKind::Region(2000) => challenge;
+}
+
+pub task entry() {
+    native::reset_camera_bounds();
+    native::audio_command("audio/music/rovers");
+    native::set_effect_setting(-1, 0, 115, 145, 245);
+    result = native::create_particle(Beacon, 32767, 11, 675, 650, 0, 0, 0, 75, 255, 0, 0, 0);
+    native::create_automatic_line_trigger(1000, -267, 154, 808, 312, 177, 804, 200);
+    native::create_automatic_line_trigger(1001, -203, 5045, 44, 290, 5154, 19, 200);
+    native::create_touch_line_trigger(2000, -240, 675, 533, 265, 693, 533, 200);
+    native::return_field_control(0);
+    end;
+}
+
+pub task challenge() {
+    native::remove_touch_triggers(2000);
+    result = native::start_battle_simple(Sentry, "battle/arenas/ossa-trail-1", battle::BattleDefeatPolicy::GameOver);
+    end;
+}
+
+pub task back() {
+    // Match the mine exit in 0351 so the view clears the cliff on arrival.
+    result = native::select_camera(scenario::CameraSelector::NextFieldEntry);
+    native::set_camera_orbit(335, 0, 6, 1790);
+    native::set_camera_target_offset(0, 0, 87);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMinX, -445);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMinX, -615);
+    result = native::set_camera_property(scenario::CameraProperty::PositionMinY, -1850);
+    result = native::set_camera_property(scenario::CameraProperty::TargetMinY, -237);
+    native::change_field("fields/ossa-trail-0350", -586, 366, -149, 37);
+    end;
+}
+
+pub task onward() {
+    // The original cave releases this entrance shot at its own region 2001.
+    result = native::select_camera(scenario::CameraSelector::NextFieldEntry);
+    native::set_camera_orbit(319, 0, 14, 1716);
+    native::set_camera_target_offset(0, 0, 87);
+    native::configure_camera_parameters(331, -479, 1671, 27, 729, 614, 16, 16);
+    native::change_field("fields/ossa-trail-0351", 11, 494, 543, 180);
+    end;
+}
