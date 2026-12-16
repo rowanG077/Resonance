@@ -123,20 +123,15 @@ fn trigger_query_kinds_use_record_types_and_supplied_names() {
         &["EventKind::"],
     );
     let mut modules = ModuleEdits::default();
-    let custom =
-        modules.replace_members("std::scenario", &[("Confirmed = 3,", "ModConfirmed = 3,")]);
-    assert_rendering_with(
+    modules.check_scenario(
         &bytes,
-        &custom,
-        Context::Unspecified,
+        &[("Confirmed = 3,", "ModConfirmed = 3,")],
         &["scenario::TriggerKind::ModConfirmed"],
         &[],
     );
-    let missing = modules.replace_members("std::scenario", &[("Touch = 1,", "")]);
-    assert_rendering_with(
+    modules.check_scenario(
         &bytes,
-        &missing,
-        Context::Unspecified,
+        &[("Touch = 1,", "")],
         &["kind: u16(1)"],
         &["EventKind::"],
     );
@@ -172,17 +167,12 @@ fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions(
     );
 
     let mut modules = ModuleEdits::default();
-    let custom = modules.replace_members(
-        "std::scenario",
+    let custom = modules.check_scenario(
+        &bytes,
         &[
             ("TimedClose = 1,", "Mod0xTimer = 1,"),
             ("Yellow = 512,", "ModTint = 512,"),
         ],
-    );
-    let custom = assert_rendering_with(
-        &bytes,
-        &custom,
-        Context::Unspecified,
         &[
             "scenario::DialogueFlag::Mod0xTimer",
             "scenario::DialogueFlag::ModTint",
@@ -203,14 +193,9 @@ fn dialogue_timer_and_yellow_flags_preserve_masks_widths_and_custom_definitions(
         ]
     );
 
-    let missing = modules.replace_members(
-        "std::scenario",
-        &[("Mod0xTimer = 1,", ""), ("ModTint = 512,", "")],
-    );
-    let result = assert_rendering_with(
+    let result = modules.check_scenario(
         &bytes,
-        &missing,
-        Context::Unspecified,
+        &[("Mod0xTimer = 1,", ""), ("ModTint = 512,", "")],
         &[],
         &["Mod0xTimer", "ModTint"],
     );
@@ -254,23 +239,16 @@ fn emitter_parameter_properties_preserve_slots_widths_and_supplied_names() {
     );
 
     let mut modules = ModuleEdits::default();
-    let custom = modules.replace_members(
-        "std::scenario",
-        &[("EmitterParameter2 = 115", "CustomEmitterSlot = 115")],
-    );
-    assert_rendering_with(
+    modules.check_scenario(
         &bytes,
-        &custom,
-        Context::Unspecified,
+        &[("EmitterParameter2 = 115", "CustomEmitterSlot = 115")],
         &["scenario::ActorProperty::CustomEmitterSlot"],
         &["EmitterParameter2"],
     );
 
-    let missing = modules.replace_members("std::scenario", &[("CustomEmitterSlot = 115,", "")]);
-    assert_rendering_with(
+    modules.check_scenario(
         &bytes,
-        &missing,
-        Context::Unspecified,
+        &[("CustomEmitterSlot = 115,", "")],
         &["property: u16(115)"],
         &["CustomEmitterSlot"],
     );
@@ -669,8 +647,8 @@ fn builtin_sphere_uses_optional_selected_names_and_explicit_scene_overrides() {
         let resources = modules.edit("std::resources");
         assert_eq!(resources.matches("Sphere = 24,").count(), 1);
         *resources = resources.replace("Sphere = 24,", replacement);
-        let selected = modules.definitions();
-        let result = assert_rendering_with(&bytes, &selected, Context::Field, &[], &[]);
+        let result =
+            assert_rendering_with(&bytes, &modules.definitions(), Context::Field, &[], &[]);
         if let Some(name) = expected {
             assert!(result.source.contains(name));
         } else {
@@ -683,10 +661,9 @@ fn builtin_sphere_uses_optional_selected_names_and_explicit_scene_overrides() {
     let mut modules = ModuleEdits::default();
     let resources = modules.edit("std::resources");
     resources.replace_range(enum_declaration(resources, "BuiltinFieldModelId"), "");
-    let legacy = modules.definitions();
     assert_rendering_with(
         &bytes,
-        &legacy,
+        &modules.definitions(),
         Context::Field,
         &[],
         &["BuiltinFieldModelId"],
@@ -700,10 +677,9 @@ fn builtin_sphere_uses_optional_selected_names_and_explicit_scene_overrides() {
     // A scene definition also takes precedence when the built-in enum exists.
     let mut modules = ModuleEdits::default();
     modules.edit("std::resources").push_str(scene_enum);
-    let scoped = modules.definitions();
     assert_rendering_with(
         &bytes,
-        &scoped,
+        &modules.definitions(),
         Context::FieldScene(373),
         &[marker],
         &["BuiltinFieldModelId"],

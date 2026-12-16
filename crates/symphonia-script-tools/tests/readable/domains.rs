@@ -202,8 +202,7 @@ fn actor_audio_in_battle_keeps_ignored_arguments_numeric_without_requiring_domai
     for domain in ["AmbientSoundControl", "SpatialSoundVolume"] {
         source.replace_range(enum_declaration(source, domain), "");
     }
-    let partial = modules.definitions();
-    let result = assert_rendering_with(&bytes, &partial, Context::Battle, &[], &[]);
+    let result = assert_rendering_with(&bytes, &modules.definitions(), Context::Battle, &[], &[]);
     assert!(result.identities.is_empty());
     assert!(result.source.contains("sound_id: -1"));
     assert!(result.source.contains("volume: 255"));
@@ -258,10 +257,9 @@ fn equipped_title_character_index_does_not_acquire_the_controlled_actor_alias() 
         "pub enum CharacterId {",
         "pub enum CharacterId { ExplicitRecordIndex = 999999,",
     );
-    let selected = modules.definitions();
     assert_rendering_with(
         &bytes,
-        &selected,
+        &modules.definitions(),
         Context::Unspecified,
         &["character_id: characters::CharacterId::ExplicitRecordIndex"],
         &[],
@@ -406,10 +404,9 @@ fn quest_words_use_their_own_selected_stage_enum() {
             &format!("EditedStage = {value}"),
         );
         story.replace_range(range, &renamed);
-        let selected = modules.definitions();
         assert_rendering_with(
             &bytes,
-            &selected,
+            &modules.definitions(),
             Context::Unspecified,
             &[&format!("== story::{domain}::EditedStage")],
             &[],
@@ -623,10 +620,10 @@ fn effect_cues_name_only_consumed_sound_operands() {
             assert!(result.source.contains(&format!("result = {id};")));
         }
     }
-    let mut modules = ModuleEdits::default();
-    let effects = modules.edit("std::effects");
-    *effects = effects.replace("MachineryDrive = 405,", "EditedDrive = 405,");
-    let selected = modules.definitions();
+    let selected = ModuleEdits::default().replace_members(
+        "std::effects",
+        &[("MachineryDrive = 405,", "EditedDrive = 405,")],
+    );
     assert_rendering_with(
         &bytes,
         &selected,
@@ -684,14 +681,9 @@ fn emitter_recipes_name_only_the_constructor_selector_and_follow_supplied_defini
         ),
         ("", "recipe: u16(14)", "EmitterRecipe::Portal"),
     ] {
-        let mut modules = ModuleEdits::default();
-        let module = modules.edit("std::scenario");
-        *module = module.replace("Portal = 14,", replacement);
-        let selected = modules.definitions();
-        assert_rendering_with(
+        ModuleEdits::default().check_scenario(
             &bytes,
-            &selected,
-            Context::Unspecified,
+            &[("Portal = 14,", replacement)],
             &[expected],
             &[absent],
         );

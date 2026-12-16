@@ -139,10 +139,9 @@ fn reset_bank_annotations_require_the_supplied_base_definitions() {
         enum_declaration(story, "StoryFlagBase"),
         "pub enum Unrelated { SameValue = 150 }",
     );
-    let without_base = sources.definitions();
     assert_rendering_with(
         &bytes,
-        &without_base,
+        &sources.definitions(),
         Context::Unspecified,
         &[],
         &["flag_slot("],
@@ -150,10 +149,9 @@ fn reset_bank_annotations_require_the_supplied_base_definitions() {
     sources
         .edit("std::story")
         .push_str("\npub enum StoryFlagBase { ModSceneBank = 150 }\n");
-    let renamed = sources.definitions();
     assert_rendering_with(
         &bytes,
-        &renamed,
+        &sources.definitions(),
         Context::Unspecified,
         &["flag_slot(story::StoryFlagBase::ModSceneBank, 49)"],
         &[],
@@ -356,10 +354,9 @@ fn nested_flag_banks_follow_selected_members_fallback_and_outer_precedence() {
         ),
     ] {
         *modules.edit("std::story") = story;
-        let selected = modules.definitions();
         assert_rendering_with(
             &bytes,
-            &selected,
+            &modules.definitions(),
             Context::FieldScene(211),
             &[expected],
             &[],
@@ -525,10 +522,9 @@ fn bound_before_does_not_infer_unregistered_character_ids_from_the_next_id() {
     let mut modules = ModuleEdits::default();
     *modules.edit("std::characters") =
         "script library; pub enum CharacterId { ModCompanion = 3 }".into();
-    let selected = modules.definitions();
     let result = assert_rendering_with(
         &bytes,
-        &selected,
+        &modules.definitions(),
         Context::Unspecified,
         &["FlanoirCompanion] <= 2"],
         &["bound_before"],

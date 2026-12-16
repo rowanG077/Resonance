@@ -54,6 +54,20 @@ impl ModuleEdits {
         self.definitions()
     }
 
+    /// Apply successive edits to the same module, so later removals refer to
+    /// the mod's renamed members.
+    #[track_caller]
+    fn check_scenario(
+        &mut self,
+        bytes: &[u8],
+        edits: &[(&str, &str)],
+        expected: &[&str],
+        absent: &[&str],
+    ) -> Decompilation {
+        let definitions = self.replace_members("std::scenario", edits);
+        assert_rendering_with(bytes, &definitions, Context::Unspecified, expected, absent)
+    }
+
     fn remove(&mut self, name: &'static str) {
         self.0.insert(name, None);
     }
@@ -79,10 +93,12 @@ fn compile_body(body: &str) -> Vec<u8> {
     scenario::compile("readable", &source(body), definitions()).unwrap()
 }
 
+#[track_caller]
 fn check_body(body: &str, context: Context, expected: &[&str], absent: &[&str]) -> Decompilation {
     assert_rendering(&compile_body(body), context, expected, absent)
 }
 
+#[track_caller]
 fn assert_rendering(
     bytes: &[u8],
     context: Context,
@@ -93,6 +109,7 @@ fn assert_rendering(
 }
 
 /// Check the names readers see and the exact bytes the formatted program will run.
+#[track_caller]
 fn assert_rendering_with(
     bytes: &[u8],
     definitions: &Definitions,
@@ -103,6 +120,7 @@ fn assert_rendering_with(
     formatted_rendering(bytes, definitions, context, expected, absent).0
 }
 
+#[track_caller]
 fn formatted_rendering(
     bytes: &[u8],
     definitions: &Definitions,
@@ -120,12 +138,7 @@ fn formatted_rendering(
         );
     }
     let formatted = symphonia_script_compiler::format("readable", &result.source).unwrap();
-    if formatted != result.source {
-        assert_eq!(
-            scenario::compile("readable", &result.source, definitions).unwrap(),
-            bytes
-        );
-    }
+    // Decompilation already assembled and byte-checked the unformatted source.
     assert_eq!(
         scenario::compile("readable", &formatted, definitions).unwrap(),
         bytes
@@ -142,6 +155,7 @@ fn assert_diagnostic<T>(result: Result<T, symphonia_script_compiler::Diagnostic>
     );
 }
 
+#[track_caller]
 fn assert_contains_all(source: &str, expected: &[&str]) {
     for &text in expected {
         assert!(source.contains(text), "missing {text:?} in {source}");

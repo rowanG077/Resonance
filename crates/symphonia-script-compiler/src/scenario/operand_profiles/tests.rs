@@ -360,36 +360,58 @@ fn global_roles_keep_shared_words_and_copies_out_of_unrelated_quest_domains() {
     }
 }
 
+/// A field profile accepts the original bytes with or without a scene number.
+/// Another host or even a change in auxiliary data must disable it.
+#[track_caller]
+fn check_field_profile(
+    bytes: &[u8],
+    definitions: &Definitions,
+    catalog: &[Entry],
+    scene: u16,
+    native: &str,
+    marker: &str,
+) {
+    for context in [
+        Context::Unspecified,
+        Context::Field,
+        Context::FieldScene(scene),
+    ] {
+        let result = decompile(bytes, definitions, context, catalog);
+        let matches = result
+            .identities
+            .iter()
+            .filter(|id| id.native == native)
+            .count();
+        assert_eq!(matches, 3, "{native} in {context:?}");
+    }
+    let absent = |input: &[u8], context| {
+        let result = decompile(input, definitions, context, catalog);
+        assert!(
+            !result.source.contains(marker),
+            "unexpected {marker} in {context:?}: {}",
+            result.source
+        );
+    };
+    for context in [Context::Battle, Context::Skit, Context::World] {
+        absent(bytes, context);
+    }
+    let mut changed = bytes.to_vec();
+    *changed.last_mut().unwrap() ^= 1;
+    absent(&changed, Context::Field);
+}
+
 #[test]
 fn global_roles_require_original_hash_host_word_width_address_and_parameter() {
     let bytes = global_fixture();
     let definitions = global_definitions("pub enum PalmacostaGlobalId { Counter = 42, Room = 59 }");
     let catalog = global_entries(&bytes);
-    for context in [
-        Context::Unspecified,
-        Context::Field,
-        Context::FieldScene(206),
-    ] {
-        let result = decompile(&bytes, &definitions, context, &catalog);
-        assert_eq!(
-            result
-                .identities
-                .iter()
-                .filter(|id| id.native == "memory::global_alias")
-                .count(),
-            3
-        );
-    }
-    for context in [Context::Battle, Context::Skit, Context::World] {
-        let result = decompile(&bytes, &definitions, context, &catalog);
-        assert!(!result.source.contains("PalmacostaGlobalId::"));
-    }
-    let mut changed = bytes.clone();
-    *changed.last_mut().unwrap() ^= 1;
-    assert!(
-        !decompile(&changed, &definitions, Context::Field, &catalog)
-            .source
-            .contains("PalmacostaGlobalId::")
+    check_field_profile(
+        &bytes,
+        &definitions,
+        &catalog,
+        206,
+        "memory::global_alias",
+        "PalmacostaGlobalId::",
     );
     let profile = OperandProfiles::from_catalog(&bytes, Context::Field, &catalog);
     let analysis = symphonia_script::scenario::analyze(&bytes).unwrap();
@@ -504,33 +526,13 @@ fn flag_request_profiles_require_hash_host_address_width_value_and_assignment() 
         "script library;pub enum StoryFlag{NamedFlag=150}".into(),
     )]))
     .unwrap();
-    for context in [
-        Context::Field,
-        Context::FieldScene(493),
-        Context::Unspecified,
-    ] {
-        assert_eq!(
-            decompile(&bytes, &defs, context, &catalog)
-                .identities
-                .iter()
-                .filter(|id| id.native == "memory::flag_constant32")
-                .count(),
-            3
-        );
-    }
-    for context in [Context::Battle, Context::Skit, Context::World] {
-        assert!(
-            !decompile(&bytes, &defs, context, &catalog)
-                .source
-                .contains("StoryFlag::NamedFlag")
-        );
-    }
-    let mut changed = bytes.clone();
-    *changed.last_mut().unwrap() ^= 1;
-    assert!(
-        !decompile(&changed, &defs, Context::Field, &catalog)
-            .source
-            .contains("StoryFlag::NamedFlag")
+    check_field_profile(
+        &bytes,
+        &defs,
+        &catalog,
+        493,
+        "memory::flag_constant32",
+        "StoryFlag::NamedFlag",
     );
     let mut wrong = catalog.clone();
     wrong[0].parameter = "0x814/0x10";
