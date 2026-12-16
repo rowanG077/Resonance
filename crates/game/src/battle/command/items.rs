@@ -345,7 +345,8 @@ impl List {
                 .context("inventory item definition is absent")?;
             if count == 0
                 || !definition.battle_usable
-                || definition.category.inventory_tab() != Some(InventoryTab::Items)
+                || (definition.category.inventory_tab() != Some(InventoryTab::Items)
+                    && definition.battle_use.is_none())
             {
                 continue;
             }
@@ -565,7 +566,7 @@ mod tests {
             let mut list = ready(14);
             list.row = 12;
             list.rows[12].id = item;
-            let (returned, cues) = list.step(Some(input), |item| supported(item));
+            let (returned, cues) = list.step(Some(input), supported);
             assert_eq!((returned, cues), (None, vec![cue]));
             let choice = (0..16).find_map(|_| list.step(InventoryInput::default(), |_| true).0);
             assert_eq!(choice, Some(expected));
@@ -603,11 +604,11 @@ mod tests {
         let mut list = ready(23);
         list.row = 21;
         list.rows[21].id = item;
-        let (returned, cues) = list.step(Some(MenuAction::Confirm), |item| supported(item));
+        let (returned, cues) = list.step(Some(MenuAction::Confirm), supported);
         assert_eq!(list.selected(), Some(item));
         assert_eq!(cues, [4]);
         assert!(returned.is_none() && list.closing.is_none());
-        let (_, cues) = list.step(Some(MenuAction::Details), |item| supported(item));
+        let (_, cues) = list.step(Some(MenuAction::Details), supported);
         assert_eq!(cues, [1]);
     }
 
@@ -644,6 +645,8 @@ mod tests {
             item.category = symphonia_constants::ItemCategory::Gel;
             item.battle_usable = true;
         }
+        let other_tab = native_item(session, 13).unwrap(); // Explicit AntiMagic action.
+        menus.items[&other_tab].category = symphonia_constants::ItemCategory::KeyItem;
         let mut party = resonance_events::party::Party::new(session, Default::default()).unwrap();
         party.items = keys.into_iter().map(|key| (key, 1)).collect();
         party.recent_items = vec![native_item(session, 1).unwrap()];
@@ -716,8 +719,9 @@ mod tests {
         assert!(next_owner.memory().item_statistics);
         let reopened = List::open(&next_owner.item_memory, &inventory, &battle).unwrap();
         assert_eq!((reopened.row, reopened.first), (20, 4));
-        assert_eq!(menus.item_ui_key(reopened.rows[31].id), Some(&added));
-        assert_eq!(reopened.rows[31].id, 1);
+        assert_eq!(menus.item_ui_key(reopened.rows[30].id), Some(&added));
+        assert_eq!(reopened.rows[30].id, 1);
+        assert_eq!(menus.item_ui_key(reopened.rows[31].id), Some(&other_tab));
         assert!(reopened.rows[0].recent);
         assert!(!reopened.rows[0].urgent);
         let mut fewer = party.clone();

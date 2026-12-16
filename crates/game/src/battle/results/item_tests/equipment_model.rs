@@ -220,14 +220,12 @@ fn weapon_swap_preserves_active_contacts_and_native_state() -> Result<()> {
         .context("normal ended before equipment page")?;
     let elements_before = battle.actors()[actor.index()].elements;
     let conditions_before = battle.actors()[actor.index()].conditions.clone();
-    assert!(
-        candidate
-            .menu_party
-            .as_mut()
-            .unwrap()
-            .equip_slot(&candidate.session, member, 0, Some(&replacement))
-            .map_err(anyhow::Error::msg)?
-    );
+    assert!(candidate.menu_party.as_mut().unwrap().equip_slot(
+        &candidate.session,
+        member,
+        0,
+        Some(&replacement)
+    )?);
     close_equipment(&mut candidate, &mut battle, &mut page, &mut character)?;
     assert_eq!(battle.action_definition(admitted), Some(definition));
     assert_eq!(battle.action_age(admitted), Some(age_before));

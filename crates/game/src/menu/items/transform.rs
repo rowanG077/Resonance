@@ -42,26 +42,15 @@ impl Menu {
         state.target_closing = true;
         state.row = state.transform.original_row;
         state.first = state.transform.original_first;
+        // Keep the preview notice until the closing slide finishes.
         self.inventory.clamp(self.inventory_items().len());
-        if self.inventory.transform.result.is_some() {
-            // The result stays visible over the restored row during the closing slide.
-            let id = self
-                .inventory_items()
-                .get(self.inventory.row)
-                .copied()
-                .unwrap_or(0);
-            self.inventory.notice = self.transformation_message(id).ok();
-        }
     }
 
-    fn transformation_message(&self, id: u16) -> anyhow::Result<String> {
+    fn transformation_message(
+        &self,
+        target: &resonance_content::items::Key,
+    ) -> anyhow::Result<String> {
         let data = &self.resources.as_ref().unwrap().data;
-        let target = data
-            .item_ui(id)
-            .context("unknown item UI handle")?
-            .transforms_to
-            .as_ref()
-            .context("item does not transform")?;
         Ok(data
             .label("transformed")?
             .replace("%s", &data.item_text(target)?.name))
@@ -86,7 +75,7 @@ impl Menu {
             }
             return ServiceCue::Error;
         }
-        match self.transformation_message(id) {
+        match self.transformation_message(target) {
             Ok(message) => {
                 self.inventory.transform.result = Some(id);
                 self.inventory.notice = Some(message);
