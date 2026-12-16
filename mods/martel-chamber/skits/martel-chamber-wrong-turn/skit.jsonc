@@ -1,0 +1,10 @@
+{
+  "title": "The Last Word",
+  "script": "skits/martel-chamber-wrong-turn/scenario.sym",
+  "order": 1000,
+  "notification": {
+    "trigger": "entry",
+    "location": { "field": "fields/martel-chamber" },
+    "party": ["characters/lloyd", "characters/colette", "characters/genis", "characters/kratos"]
+  }
+}

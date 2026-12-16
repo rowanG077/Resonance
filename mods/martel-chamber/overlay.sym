@@ -1,0 +1,60 @@
+script assets;
+use assets::Library;
+use std;
+
+pub fn patch(original: Library) -> Library {
+    let mut library = original;
+    let mut field = library.fields["fields/martel-chamber"];
+    // Keep the hall's stone door, interaction, ring and teleport sounds.
+    for cue in library.fields["fields/martel-temple-0307"].audio.effects {
+        field.audio.effects = std::list::push(field.audio.effects, cue);
+    }
+    library.fields["fields/martel-chamber"] = field;
+
+    // The temple block room already has the guardian's walking and idle rig.
+    let mut statue = library.field_models["models/field/fields/martel-temple-0308/unidentified-1"];
+    statue.parts[0].textures = ["models/previews/martel-chamber/hollow-bell/glass.ktx2"];
+    statue.parts[0].materials[0].blend = true;
+    library.field_models = std::map::insert(library.field_models, "models/field/martel-chamber/warden", statue);
+
+    let mut glass = library.preview_models["models/previews/monsters/golem-0058"];
+    glass.parts[0].textures = ["models/previews/martel-chamber/hollow-bell/glass.ktx2"];
+    glass.parts[0].materials[0].blend = true;
+    library.preview_models = std::map::insert(library.preview_models, "models/previews/martel-chamber/hollow-bell", glass);
+
+    let mut bell = library.monsters["monsters/golem-0058"];
+    let mut highest = bell.number;
+    for monster in std::map::values(library.monsters) {
+        if monster.number > highest {
+            highest = monster.number;
+        }
+    }
+    bell.number = highest + 1;
+    bell.name = "Hollow Bell";
+    bell.preview = "models/previews/martel-chamber/hollow-bell";
+    bell.location = "Glass Choir";
+    bell.statistics[0].hp = 3200;
+    bell.statistics[0].attack = 175;
+    bell.statistics[0].thrust = 175;
+    bell.statistics[0].experience = 95;
+    bell.statistics[0].gald = 90;
+    library.monsters = std::map::insert(library.monsters, "monsters/martel-chamber/hollow-bell", bell);
+
+    let mut warden = library.enemies["battle/enemies/golem-0058"];
+    warden.monster = "monsters/martel-chamber/hollow-bell";
+    match warden.artwork {
+        Some(original) => {
+            let mut art = original;
+            art.model = "models/previews/martel-chamber/hollow-bell";
+            warden.artwork = Some(art);
+        },
+        None => {}
+    }
+    let mut chime = warden.rules.actions.rows[0];
+    chime.execution = Some("battle/artes/enemies/martel-chamber/shatter-chime");
+    chime.weight = 55;
+    chime.approach_range = 175;
+    warden.rules.actions.rows = std::list::push(warden.rules.actions.rows, chime);
+    library.enemies = std::map::insert(library.enemies, "battle/enemies/martel-chamber/hollow-bell", warden);
+    return library;
+}

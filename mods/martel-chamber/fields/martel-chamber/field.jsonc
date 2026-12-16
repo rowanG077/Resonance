@@ -1,0 +1,16 @@
+{
+  "script": "fields/martel-chamber/scenario.sym",
+  "actors": "fields/martel-chamber/actors.jsonc",
+  "scene": "fields/martel-chamber/scene.jsonc",
+  "collision": "fields/martel-chamber/ground.glb",
+  "audio": {
+    "music": [
+      "audio/music/search-a-seal-sylvarant"
+    ],
+    "effects": [
+      "audio/sounds/effects/cue-0246",
+      "audio/sounds/effects/cue-0275",
+      "audio/sounds/effects/cue-0319"
+    ]
+  }
+}

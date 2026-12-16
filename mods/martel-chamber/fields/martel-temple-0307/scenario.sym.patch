@@ -1,0 +1,12 @@
+--- a/fields/martel-temple-0307/scenario.sym
++++ b/fields/martel-temple-0307/scenario.sym
+@@ -793,7 +793,8 @@
+     call sub_0351;
+     native::yield_command(command: scenario::WaitCondition::Ticks, value: 60);
+     native::enable_mapped_input();
+-    native::change_field(field_id: fields::FieldId::MartelTemple0309, x: 1, y: -20, z: 6, yaw: 180);
++    native::set_event_bit("martel-chamber/in-transit");
++    native::change_field("fields/martel-chamber", 0, 0, 0, 180);
+     end;
+ }
+ 
