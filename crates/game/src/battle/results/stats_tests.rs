@@ -178,6 +178,7 @@ fn current_stats_stay_live_after_a_kill_and_preview_matches_equipment_commit() -
 fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit() -> Result<()> {
     use crate::menu::{MenuAction, equipment::Focus};
     use resonance_content::menu_data::{ExStat, ExStatBonus};
+    use symphonia_constants::ServiceCue;
 
     let mut f = native_fixture(
         &[9, 1],
@@ -223,10 +224,12 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
     let session = Arc::make_mut(&mut f.candidate.session);
     session.items.get_mut(&item(1)).unwrap().equipment_kind =
         Some(symphonia_constants::EquipmentClass::Weapon);
-    session.items.get_mut(&item(2)).unwrap().equipment_kind =
-        Some(symphonia_constants::EquipmentClass::Accessory);
+    let accessory = session.items.get_mut(&item(2)).unwrap();
+    accessory.equipment_kind = Some(symphonia_constants::EquipmentClass::Accessory);
+    accessory.stack_limit = 1;
     session.items.get_mut(&item(3)).unwrap().equipment_kind =
         Some(symphonia_constants::EquipmentClass::Weapon);
+    f.candidate.party.members[0].equipment[3] = Some(item(2));
 
     let (mut state, mut character) = f.candidate.begin_equipment(&mut f.battle, 0)?;
     for _ in 0..12 {
@@ -241,11 +244,34 @@ fn accepted_draft_changes_do_not_change_current_equipment_or_stats_until_commit(
     assert_eq!(baseline.luck, 10);
     let live = f.battle.actors()[0].equipment.clone();
 
-    // Accept a +30 Luck accessory through the real menu input path.
+    // The second member cannot return an accessory to a full stack.
     for action in [MenuAction::Down; 4]
         .into_iter()
-        .chain([MenuAction::Confirm, MenuAction::Confirm])
+        .chain([MenuAction::NextTab])
     {
+        f.candidate
+            .step_equipment(&mut f.battle, &mut state, &mut character, Some(action))?;
+    }
+    let refused = f.candidate.step_equipment(
+        &mut f.battle,
+        &mut state,
+        &mut character,
+        Some(MenuAction::Alternate),
+    )?;
+    assert_eq!(refused.cue, Some(ServiceCue::Error));
+    assert!(!refused.closed && !refused.changed);
+    assert_eq!(
+        f.candidate.menu_party().members[0].equipment[3],
+        Some(item(2))
+    );
+    assert_eq!(f.candidate.menu_party().items[&item(2)], 1);
+
+    // The same draft can still equip the spare accessory on the first member.
+    for action in [
+        MenuAction::PreviousTab,
+        MenuAction::Confirm,
+        MenuAction::Confirm,
+    ] {
         f.candidate
             .step_equipment(&mut f.battle, &mut state, &mut character, Some(action))?;
     }

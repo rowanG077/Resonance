@@ -71,6 +71,8 @@ impl Pool {
 #[serde(deny_unknown_fields)]
 pub struct Formation {
     pub actors: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bonus_drops: crate::monster::BonusDrops,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserves: Vec<Reserve>,
     #[serde(

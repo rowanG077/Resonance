@@ -508,14 +508,23 @@ fn failed_strategy_return_precedes_strip_input_and_invalidates_the_lifecycle() -
 
 #[test]
 fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()> {
+    use crate::menu::unison;
     use resonance_battle::ActorAvailability;
     let mut f = super::item_tests::native_fixture(
         &[1, 2, 3, 9],
-        |party, _, _| {
+        |party, session, menus| {
             party.settings.battle_controls = [0, 1, 1, 2];
+            let arte = native_key::<ArteEntry>(session, 1)?;
+            let reserve = &mut party.members[4];
+            menus.unison_members.insert(reserve.character.clone());
+            menus.techniques.get_mut(&arte).unwrap().unison_usable = true;
+            reserve.techniques.insert(arte.clone());
+            reserve.shortcuts[0] = Some(arte.clone());
+            reserve.unison_arte = Some(arte);
             Ok(())
         },
-        |mut actors, _| {
+        |mut actors, setup| {
+            setup.story = unison::UNLOCK_STORY as u32;
             for (slot, actor) in actors.iter_mut().take(4).enumerate() {
                 actor.control_slot = resonance_battle::ControllerPort::from_index(slot).unwrap();
             }
@@ -594,6 +603,24 @@ fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()
         .party
         .formation
         .extend(formation_keys(&f.candidate.session, &[5, 6, 7, 8])?);
+    // The first reserve appears on the fourth Unison row without a live actor.
+    let mut page = f.candidate.begin_unison(&f.battle, 3)?;
+    let mut step_unison = |page: &mut unison::Unison, action| {
+        f.candidate.step_unison(&mut f.battle, page, Some(action))
+    };
+    step_unison(&mut page, MenuAction::Confirm)?;
+    assert_eq!(page.focus, unison::Focus::List);
+    let list = page.clone();
+    let rejected = step_unison(&mut page, MenuAction::Confirm)?;
+    assert_eq!(rejected.cue, Some(symphonia_constants::ServiceCue::Error));
+    assert!(!rejected.changed && !rejected.closed);
+    assert_eq!(page, list);
+    step_unison(&mut page, MenuAction::Cancel)?;
+    assert!(step_unison(&mut page, MenuAction::Alternate)?.changed);
+    let reserve = &f.candidate.persistent_party().members[4];
+    assert_eq!(reserve.unison_arte, None);
+    assert_eq!(reserve.shortcuts, f.field.members[4].shortcuts);
+
     let (mut equipment, mut character) = f.candidate.begin_equipment(&mut f.battle, 7)?;
     assert_eq!(character, 2);
     assert_eq!(

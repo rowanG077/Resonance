@@ -9,6 +9,18 @@ use std::{
 pub const MONSTER_COUNT: usize = 251;
 pub const BINDINGS: &str = "bindings/monsters.jsonc";
 pub type Key = crate::resources::Key<Monster>;
+
+/// Additional awards have no fixed Monster Book discovery slot.
+pub type BonusDrops = BTreeMap<items::Key, BonusDrop>;
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+pub struct BonusDrop {
+    pub chance: u8,
+    pub count: u8,
+    pub modifiers: bool,
+}
+
 impl crate::resources::Resource for Monster {
     const FAMILY: &'static str = "monster";
     const ROOT: &'static str = "monsters";
@@ -57,6 +69,8 @@ pub struct Data {
     pub statistics: Vec<MonsterStats>,
     pub drops: [Option<items::Key>; 2],
     pub drop_chances: [u8; 2],
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bonus_drops: BonusDrops,
     pub grade: i16,
     pub steal: Option<items::Key>,
     pub steal_chance: u8,

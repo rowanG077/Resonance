@@ -75,9 +75,9 @@ fn enemy_id(row: &[u8; 96], slot: u8) -> Result<u16> {
 }
 
 fn enemy_name(id: u16) -> Result<&'static str> {
-    Ok(MonsterId::try_from(u8::try_from(id)?)?
+    MonsterId::try_from(u8::try_from(id)?)?
         .resource_name()
-        .context("formation enemy has no name")?)
+        .context("formation enemy has no name")
 }
 
 fn formation_name(row: &[u8; 96]) -> Result<String> {
@@ -178,6 +178,7 @@ fn formation(row: &[u8; 96]) -> Result<battle_rules::Formation> {
     }
     Ok(battle_rules::Formation {
         actors,
+        bonus_drops: Default::default(),
         reserves: (0..row[5])
             .filter(|slot| !slots.contains(slot))
             .map(resource)
