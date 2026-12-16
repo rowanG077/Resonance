@@ -1,7 +1,6 @@
 //! Native scenarios: wait for a game event, hold input, and capture.
 #[cfg(test)]
-#[path = "../../../game/tests/common/menu_fixture.rs"]
-mod replay_party_source;
+use crate::menu_fixture as replay_party_source;
 mod scene;
 use super::*;
 use crate::Clock;
@@ -119,6 +118,7 @@ impl Step {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum Event {
+    LoadedSceneReady,
     FieldReady,
     FieldEmote {
         field: resonance_content::field::document::Key,
@@ -305,12 +305,18 @@ impl Event {
             .get_resource::<new_game::Session>()
             .filter(|s| s.is_field());
         Ok(match self {
-            Self::FieldReady => {
-                scene::phase(world)? == scene::Phase::Field
-                    && !world.contains_resource::<new_game::scene_fade::Fade>()
-                    && session.is_some_and(|session| {
-                        session.ready_for_field && session.field().player_has_control()
-                    })
+            Self::FieldReady | Self::LoadedSceneReady => {
+                !world.contains_resource::<new_game::scene_fade::Fade>()
+                    && match scene::phase(world)? {
+                        scene::Phase::Field => session.is_some_and(|session| {
+                            session.ready_for_field && session.field().player_has_control()
+                        }),
+                        scene::Phase::World if matches!(self, Self::LoadedSceneReady) => world
+                            .get_resource::<new_game::Session>()
+                            .and_then(|session| session.overworld())
+                            .is_some_and(|scene| scene.session.player_has_control()),
+                        _ => false,
+                    }
             }
             Self::FieldEmote { field, .. } | Self::FieldBillboard { field, .. } => {
                 scene::phase(world)? == scene::Phase::Field
@@ -595,7 +601,6 @@ pub enum Key {
     Right,
     Up,
     Down,
-    #[serde(alias = "run")]
     Walk,
     Interact,
     Skit,
@@ -976,9 +981,29 @@ pub(crate) fn scenario_consumed(world: &mut World) {
 pub struct CheckpointRecordingOptions<'a> {
     pub resolution: crate::Resolution,
     pub save_directory: Option<&'a Path>,
+    /// Explicit content layers, in the same order as the game command line.
+    pub mods: &'a [PathBuf],
     pub paranoid: bool,
     /// Send raw controller events through the ordinary input system.
     pub gamepad: bool,
+}
+
+impl CheckpointRecordingOptions<'_> {
+    fn app(&self, root: &Path, save: Option<&Path>, output: &Path, window: bool) -> Result<App> {
+        harness::app_with_target(
+            root,
+            output,
+            SaveOptions {
+                directory: Some(
+                    self.save_directory
+                        .map_or_else(|| output.join("slots"), Path::to_path_buf),
+                ),
+                load: save.map(Path::to_path_buf),
+            },
+            self,
+            window,
+        )
+    }
 }
 
 pub fn record_new_game(
@@ -1010,20 +1035,7 @@ pub fn record_battle(
     options: CheckpointRecordingOptions<'_>,
 ) -> Result<()> {
     spec.validate()?;
-    let mut app = harness::app_with_saves_mode(
-        root,
-        output,
-        SaveOptions {
-            directory: Some(
-                options
-                    .save_directory
-                    .map_or_else(|| output.join("slots"), Path::to_path_buf),
-            ),
-            load: Some(save.into()),
-        },
-        options.resolution,
-        options.paranoid,
-    )?;
+    let mut app = options.app(root, Some(save), output, false)?;
     let mut requested = false;
     app.add_systems(Update, move |world: &mut World| {
         if requested
@@ -1062,21 +1074,7 @@ pub fn record_checkpoint_window(
         !options.gamepad,
         "window replay currently uses keyboard input"
     );
-    let mut app = harness::app_with_target(
-        root,
-        output,
-        SaveOptions {
-            directory: Some(
-                options
-                    .save_directory
-                    .map_or_else(|| output.join("slots"), Path::to_path_buf),
-            ),
-            load: Some(save.into()),
-        },
-        options.resolution,
-        options.paranoid,
-        true,
-    )?;
+    let mut app = options.app(root, Some(save), output, true)?;
     install_cursor(&mut app, spec.steps.clone(), None);
     let output = output.to_owned();
     let started = Instant::now();
@@ -1165,20 +1163,7 @@ fn record(
             );
         }
     }
-    let mut app = harness::app_with_saves_mode(
-        root,
-        output,
-        SaveOptions {
-            directory: Some(
-                options
-                    .save_directory
-                    .map_or_else(|| output.join("slots"), Path::to_path_buf),
-            ),
-            load: save.map(Path::to_path_buf),
-        },
-        options.resolution,
-        options.paranoid,
-    )?;
+    let mut app = options.app(root, save, output, false)?;
     record_app(&mut app, output, spec, options.gamepad)
 }
 
@@ -1466,16 +1451,8 @@ fn shop_observation(
     party: &resonance_events::party::Party,
 ) -> Result<serde_json::Value> {
     let data = &shop.resources.data;
-    let rows = shop
-        .rows
-        .iter()
-        .map(|row| {
-            Ok(serde_json::json!({"id":data.item_ui_key(row.id)
-            .context("observed shop item is not in the menu catalogue")?,"quantity":row.quantity}))
-        })
-        .collect::<Result<Vec<_>>>()?;
     Ok(serde_json::json!({
-        "id":shop.id,"choice":shop.choice,"focus":shop.focus,"rows":rows,
+        "id":shop.id,"choice":shop.choice,"focus":shop.focus,"rows":shop.rows,
         "row":shop.row,"first":shop.first,"category":shop.category,"character":shop.character,
         "fade":shop.fade,"scroll":shop.scroll,"statistics":shop.statistics,"closed":shop.closed,
         "description_previous":item_description(data,shop.description_previous)?,
@@ -1564,7 +1541,7 @@ fn menu_observation(world: &World, menu: &resonance_game::menu::Menu) -> Result<
             .collect::<std::collections::BTreeMap<_, _>>(),
     )?;
     result["equipment"]["description_previous"] =
-        to_value(menu.equipment.description_previous.map(&item).transpose()?)?;
+        to_value(menu.equipment.description_previous.map(item).transpose()?)?;
     result["collection"]["description_previous"] =
         description(menu.collection.description_previous)?;
     result["world_map"]["description_previous"] = to_value(
@@ -1586,7 +1563,7 @@ fn menu_observation(world: &World, menu: &resonance_game::menu::Menu) -> Result<
         "description_previous":description(inventory.description_previous)?,
         "description_fade":inventory.description_fade,"description_opacity":inventory.description_opacity,
         "transform":{"original_row":inventory.transform.original_row,"original_first":inventory.transform.original_first,
-            "result":inventory.transform.result.map(&item).transpose()?}
+            "result":inventory.transform.result.map(item).transpose()?}
     });
     match menu.page {
         Page::Equip => result["equipment_count"] = json!(menu.equipment_items().len()),
@@ -2115,7 +2092,7 @@ mod tests {
                 fog: None,
             }),
             progress: SavedProgress {
-                legacy_assets: vec![],
+                script_assets: vec![],
                 script_globals: vec![0; 256],
                 script_state: Default::default(),
                 event_flags: Default::default(),

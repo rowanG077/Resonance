@@ -24,32 +24,31 @@ pub(super) fn app_with_saves(
     saves: SaveOptions,
     resolution: crate::Resolution,
 ) -> Result<App> {
-    app_with_saves_mode(root, output, saves, resolution, true)
-}
-
-pub(super) fn app_with_saves_mode(
-    root: &Path,
-    output: &Path,
-    saves: SaveOptions,
-    resolution: crate::Resolution,
-    paranoid: bool,
-) -> Result<App> {
-    app_with_target(root, output, saves, resolution, paranoid, false)
+    app_with_target(
+        root,
+        output,
+        saves,
+        &CheckpointRecordingOptions {
+            resolution,
+            paranoid: true,
+            ..Default::default()
+        },
+        false,
+    )
 }
 
 pub(super) fn app_with_target(
     root: &Path,
     output: &Path,
     saves: SaveOptions,
-    resolution: crate::Resolution,
-    paranoid: bool,
+    options: &CheckpointRecordingOptions<'_>,
     window: bool,
 ) -> Result<App> {
     ensure!(!output.exists(), "probe output must be a fresh directory");
     fs::create_dir_all(output)?;
     let (mut app, _) = crate::build_app_with_display(
         crate::RunOptions {
-            mods: Vec::new(),
+            mods: options.mods.to_vec(),
             assets: root.into(),
             reveal: saves.load.is_none(),
             saves,
@@ -58,7 +57,7 @@ pub(super) fn app_with_target(
             capture_at: None,
             capture: (!window).then(|| output.join("unused.png")),
             silent: true,
-            paranoid,
+            paranoid: options.paranoid,
             skip_intro: true,
             record_playthrough: None,
             record_title_ticks: 0,
@@ -66,7 +65,7 @@ pub(super) fn app_with_target(
             allow_incomplete_scripts: false,
             speculative: false,
         },
-        resolution,
+        options.resolution,
     )?;
     if !window {
         bevy::app::ScheduleRunnerPlugin::run_loop(std::time::Duration::ZERO).build(&mut app);

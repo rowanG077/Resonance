@@ -229,7 +229,7 @@ pub fn capture_overworld(root: &Path, output: &Path, probe: &Probe) -> Result<()
             (*package.resources).clone(),
             key,
             audio.clone(),
-            session.events.assets()?,
+            session.events.skit_assets()?,
             || false,
         )?;
         skit_files = Some(selected.files);
