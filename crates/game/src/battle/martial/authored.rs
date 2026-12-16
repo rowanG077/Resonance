@@ -10,17 +10,14 @@ use resonance_content::{
 };
 use symphonia_constants::TechniqueId;
 
+type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
+
 /// Flatten completion-relative poses once the character's motion lengths are known.
-pub(crate) fn resolve_pose_sequence<H, E, S, V, P, F>(
-    sequence: Option<Vec<PoseStep>>,
-    events: &mut Vec<(u16, Event<H, E, S, V, P, F>)>,
-    duration: u16,
-    chain_at: Option<u16>,
+pub(crate) fn append_poses<H, E, S, V, P, F>(
+    sequence: Vec<PoseStep>,
+    events: &mut Vec<TimedEvent<H, E, S, V, P, F>>,
     motion_duration: impl Fn(u16) -> Option<f32>,
-) -> Result<(u16, Option<u16>)> {
-    let Some(sequence) = sequence else {
-        return Ok((duration, chain_at));
-    };
+) -> Result<Vec<(u16, u8)>> {
     let mut previous: Option<(u16, ActionPose)> = None;
     let mut holds = Vec::new();
     for step in sequence {
@@ -54,21 +51,34 @@ pub(crate) fn resolve_pose_sequence<H, E, S, V, P, F>(
         events.push((at, Event::Pose(step.pose)));
         previous = Some((at, step.pose));
     }
+    Ok(holds)
+}
+
+pub(crate) fn pose_tick(at: u16, holds: &[(u16, u8)]) -> Result<u16> {
+    let hold: u32 = holds
+        .iter()
+        .filter(|(start, _)| *start < at)
+        .map(|(_, blend)| u32::from(*blend))
+        .sum();
+    (u32::from(at) + hold)
+        .try_into()
+        .context("martial timeline exceeds limit")
+}
+
+/// Imported recipes defer their native clock conversion until clip lengths are known.
+fn resolve_native(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f32>) -> Result<()> {
+    let Some(sequence) = attack.pose_sequence.take() else {
+        return Ok(());
+    };
+    let holds = append_poses(sequence, &mut attack.events, motion_duration)?;
     let elapsed = |at: u16, pose_clock: bool| -> Result<u16> {
         if !pose_clock && at != 0 {
             return gameplay_tick(at, 0, &holds);
         }
-        let hold: u32 = holds
-            .iter()
-            .filter(|(start, _)| *start < at)
-            .map(|(_, blend)| u32::from(*blend))
-            .sum();
-        (u32::from(at) + hold)
-            .try_into()
-            .context("martial timeline exceeds limit")
+        pose_tick(at, &holds)
     };
     let mut preceding_contacts = 0;
-    for (at, event) in &mut *events {
+    for (at, event) in &mut attack.events {
         *at = if matches!(event, Event::Contact(_) | Event::Projectile { .. }) {
             let elapsed = gameplay_tick(*at, preceding_contacts, &holds)?;
             if matches!(event, Event::Contact(_)) {
@@ -96,15 +106,16 @@ pub(crate) fn resolve_pose_sequence<H, E, S, V, P, F>(
                 .context("martial animation rate exceeds limit")?;
         }
     }
-    let duration = elapsed(duration, false)?
+    attack.duration = elapsed(attack.duration, false)?
         .checked_sub(1)
         .context("empty martial action")?;
-    let chain_at = chain_at
+    attack.chain_at = attack
+        .chain_at
         .map(|at| elapsed(at, false))
         .transpose()?
-        .filter(|at| *at <= duration);
-    events.sort_by_key(|(at, _)| *at);
-    Ok((duration, chain_at))
+        .filter(|at| *at <= attack.duration);
+    attack.events.sort_by_key(|(at, _)| *at);
+    Ok(())
 }
 
 impl Resources<'_> {
@@ -172,18 +183,12 @@ impl Technique {
         mut attack: resonance_content::battle_martial::Attack,
     ) -> Result<PreparedAttack> {
         let model = model.context("missing martial action model")?;
-        (attack.duration, attack.chain_at) = resolve_pose_sequence(
-            attack.pose_sequence.take(),
-            &mut attack.events,
-            attack.duration,
-            attack.chain_at,
-            |clip| {
-                model
-                    .motions
-                    .get(&clip)
-                    .map(|motion| motion.duration_frames)
-            },
-        )?;
+        resolve_native(&mut attack, |clip| {
+            model
+                .motions
+                .get(&clip)
+                .map(|motion| motion.duration_frames)
+        })?;
         if matches!(
             (self.character, self.catalogue),
             (
@@ -245,15 +250,14 @@ impl Technique {
         for (at, event) in &attack.events {
             let event = match event {
                 Event::Pose(source) => {
-                    if !model.motions.contains_key(&source.clip) {
-                        if resources
+                    if !model.motions.contains_key(&source.clip)
+                        && resources
                             .party_null_motions
                             .get(resources.party_owner()?)
                             .is_some_and(|slots| slots.contains(&source.clip))
-                        {
-                            // An authored empty slot keeps the current pose.
-                            continue;
-                        }
+                    {
+                        // An authored empty slot keeps the current pose.
+                        continue;
                     }
                     AttackEvent::Pose(pose(*source)?)
                 }
@@ -345,16 +349,6 @@ impl Technique {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn resolve(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f32>) -> Result<()> {
-        (attack.duration, attack.chain_at) = resolve_pose_sequence(
-            attack.pose_sequence.take(),
-            &mut attack.events,
-            attack.duration,
-            attack.chain_at,
-            motion_duration,
-        )?;
-        Ok(())
-    }
 
     #[test]
     fn consecutive_kicks_follow_clip_completion_and_blends() -> Result<()> {
@@ -393,7 +387,7 @@ mod tests {
             hurricane_hit: None,
             callback_hits: Default::default(),
         };
-        resolve(&mut attack, |clip| match clip {
+        resolve_native(&mut attack, |clip| match clip {
             34 => Some(12.),
             35 => Some(22.),
             _ => None,
@@ -422,7 +416,7 @@ mod tests {
         );
         assert!(attack.pose_sequence.is_none());
         // Re-preparation must not count the same blend holds twice.
-        resolve(&mut attack, |_| None)?;
+        resolve_native(&mut attack, |_| None)?;
         assert_eq!(attack.duration, 81);
         Ok(())
     }

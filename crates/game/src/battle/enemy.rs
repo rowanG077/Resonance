@@ -139,6 +139,43 @@ pub const SEWER_RAT: u8 = MonsterId::SewerRat34.raw();
 pub const ZOMBIE: u8 = MonsterId::Zombie.raw();
 pub const GHOUL: u8 = MonsterId::Ghoul.raw();
 
+struct EnemyAction<'a> {
+    enemy: u8,
+    model: Option<&'a resonance_battle::ModelDefinition>,
+    source: &'a battle_enemy::rules::Rules,
+    metadata: &'a resonance_content::battle_action::EnemyAction<
+        resonance_content::action::Key,
+        resonance_content::sound::Key,
+        battle_enemy::document::Key,
+    >,
+}
+
+/// Direct enemy spells have no arte metadata. Only announce an element when
+/// the damaging projectiles in the release all specify the same one.
+fn projectile_threat(
+    spell: &resonance_battle::PreparedSpell,
+) -> Option<resonance_battle::CastingThreat> {
+    use resonance_battle::{CastingThreat, HitElement, Power};
+
+    if !spell.recovery.is_empty() {
+        return None;
+    }
+    let mut hits = spell
+        .projectiles
+        .iter()
+        .filter_map(|shot| shot.definition.contact.as_ref())
+        .map(|contact| &contact.hit)
+        .filter(|hit| !matches!(hit.power, Power::Fixed(0) | Power::Percent(0)));
+    let HitElement::Element(element) = hits.next()?.element else {
+        return None;
+    };
+    hits.all(|hit| hit.element == HitElement::Element(element))
+        .then_some(CastingThreat {
+            offensive: true,
+            element: Some(element),
+        })
+}
+
 impl super::encounter::resources::Resources<'_> {
     pub(crate) fn enemy(
         &mut self,
@@ -164,6 +201,12 @@ impl super::encounter::resources::Resources<'_> {
                 .get(key)
                 .with_context(|| format!("uncaptured enemy action {key}"))?;
             self.current_arte = None;
+            let input = EnemyAction {
+                enemy,
+                model,
+                source,
+                metadata,
+            };
             let action = match selected.definition.execution {
                 Execution::NativeEnemy { .. } => {
                     let native = selected
@@ -177,29 +220,12 @@ impl super::encounter::resources::Resources<'_> {
                     {
                         self.current_arte = Some(self.enemy_arte(*technique)?);
                     }
-                    self.native_enemy(
-                        enemy,
-                        index,
-                        model,
-                        source,
-                        metadata,
-                        native,
-                        weapon_groups,
-                        bindings,
-                    )?
+                    self.native_enemy(input, index, native, weapon_groups, bindings)?
                 }
                 Execution::NativeRecipe { original_arte } => {
                     let catalogue = self.native_arte(original_arte)?;
                     self.current_arte = Some(catalogue.clone());
-                    self.enemy_cast(
-                        enemy,
-                        model,
-                        source,
-                        metadata,
-                        &catalogue,
-                        original_arte,
-                        bindings,
-                    )?
+                    self.enemy_cast(input, &catalogue, original_arte, bindings)?
                 }
                 _ => {
                     let mut action =
@@ -208,6 +234,9 @@ impl super::encounter::resources::Resources<'_> {
                     {
                         let cast = std::sync::Arc::make_mut(cast);
                         cast.armor = metadata.cast_armor;
+                        if !metadata.target_allies {
+                            cast.threat = projectile_threat(&cast.release);
+                        }
                         if let Some(ticks) = metadata.cast_ticks {
                             cast.duration = u32::from(ticks);
                             cast.profile_ticks = i16::try_from(ticks)?;
@@ -247,7 +276,6 @@ impl super::encounter::resources::Resources<'_> {
     fn enemy_spell(
         &mut self,
         key: &resonance_content::arte::document::Key,
-        model: Option<&resonance_battle::ModelDefinition>,
     ) -> Result<std::sync::Arc<resonance_battle::PreparedSpell>> {
         let action = self
             .files
@@ -259,32 +287,27 @@ impl super::encounter::resources::Resources<'_> {
             .actions
             .get(&action)
             .context("uncaptured enemy spell action")?;
-        let previous = self.current_arte.replace(key.clone());
-        let result = match selected.definition.execution {
+        match &selected.definition.execution {
             resonance_content::action::Execution::NativeRecipe { original_arte } => {
-                self.spell(original_arte)
+                let previous = self.current_arte.replace(key.clone());
+                let result = self.spell(*original_arte);
+                self.current_arte = previous;
+                result
             }
-            resonance_content::action::Execution::Spell(_) => self
-                .authored(&action, &selected.definition, model, 0)
-                .and_then(|action| match action.execution {
-                    resonance_battle::ActionExecution::Casting(cast) => Ok(cast.release.clone()),
-                    _ => anyhow::bail!("referenced enemy action is not a spell"),
-                }),
-            _ => Err(anyhow::anyhow!("referenced enemy action is not a spell")),
-        };
-        self.current_arte = previous;
-        result
+            resonance_content::action::Execution::Spell(spell) => {
+                self.with_authored(&action, None, |context| context.release(spell))
+            }
+            _ => anyhow::bail!("referenced enemy action is not a spell"),
+        }
     }
     fn enemy_cast(
         &mut self,
-        enemy: u8,
-        model: Option<&resonance_battle::ModelDefinition>,
-        source: &battle_enemy::rules::Rules,
-        metadata: &resonance_content::battle_action::EnemyAction<
-            resonance_content::action::Key,
-            resonance_content::sound::Key,
-            battle_enemy::document::Key,
-        >,
+        EnemyAction {
+            enemy,
+            model,
+            source,
+            metadata,
+        }: EnemyAction<'_>,
         catalogue: &resonance_content::arte::document::Key,
         original: u16,
         bindings: &mut resonance_battle::ActionDefinitions,
@@ -345,15 +368,13 @@ impl super::encounter::resources::Resources<'_> {
     }
     fn native_enemy(
         &mut self,
-        enemy: u8,
+        EnemyAction {
+            enemy,
+            model,
+            source,
+            metadata,
+        }: EnemyAction<'_>,
         index: usize,
-        model: Option<&resonance_battle::ModelDefinition>,
-        source: &battle_enemy::rules::Rules,
-        metadata: &resonance_content::battle_action::EnemyAction<
-            resonance_content::action::Key,
-            resonance_content::sound::Key,
-            battle_enemy::document::Key,
-        >,
         execution: &resonance_content::battle_action::EnemyExecution,
         weapon_groups: &[Vec<std::sync::Arc<resonance_battle::WeaponDefinition>>],
         bindings: &mut resonance_battle::ActionDefinitions,
@@ -524,7 +545,7 @@ impl super::encounter::resources::Resources<'_> {
                 },
                 EnemyEvent::ReleaseSpell { technique, slot } => {
                     let catalogue = self.enemy_arte(*technique)?;
-                    let definition = self.enemy_spell(&catalogue, model)?;
+                    let definition = self.enemy_spell(&catalogue)?;
                     let rule = self.catalogue.definition(&catalogue)?;
                     let tint = self
                         .tints

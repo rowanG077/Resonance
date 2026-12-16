@@ -31,13 +31,11 @@ impl NativeHost<'_> {
             .and_then(|actor| actor.enemy.as_ref())
             .ok_or("battle symbol is missing")?;
         let setup = Setup {
-            encounter: Encounter::Pool(self.resources.key::<FormationPool>(
-                &NativeValue::Scalar(i32::from(enemy.event_parameters[0])),
-            )?),
-            arena: self
-                .resources
-                .key::<Arena>(&NativeValue::Scalar(i32::from(enemy.event_parameters[1])))?,
-            native_arena: Some(enemy.event_parameters[1] as u16),
+            encounter: Encounter::Pool(
+                self.resources
+                    .key::<FormationPool>(&enemy.event_parameters[0])?,
+            ),
+            arena: self.resources.key::<Arena>(&enemy.event_parameters[1])?,
             defeat: DefeatPolicy::from_script(args[1].as_scalar()?),
             music: None,
             route: [0; 5],
@@ -80,12 +78,6 @@ impl NativeHost<'_> {
         let setup = Setup {
             encounter: Encounter::Formation(self.resources.key::<Formation>(&args[0])?),
             arena: self.resources.key::<Arena>(&args[1])?,
-            native_arena: match &args[1] {
-                NativeValue::Scalar(id) => {
-                    Some(u16::try_from(*id).map_err(|_| "invalid battle arena ID")?)
-                }
-                _ => None,
-            },
             defeat: DefeatPolicy::from_script(args[2].as_scalar()?),
             route,
             music,

@@ -330,7 +330,6 @@ impl Scenario {
             .request_battle(resonance_events::battle::Setup {
                 encounter: resonance_events::battle::Encounter::Formation(formation),
                 arena,
-                native_arena: Some(13),
                 route: [0; 5],
                 music: None,
                 defeat: resonance_events::battle::DefeatPolicy::ResumeEvent,

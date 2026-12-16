@@ -97,6 +97,17 @@ impl Resources<'_> {
     ) -> Result<battle::ActionDefinition> {
         let source = self.source()?;
         let voices_enabled = self.voices.available_voices(&source)?.is_some();
+        self.with_authored(key, model, |context| {
+            context.voices = voices_enabled;
+            context.prepare(definition, tp_cost)
+        })
+    }
+    pub(in crate::battle) fn with_authored<T>(
+        &mut self,
+        key: &action::Key,
+        model: Option<&ModelDefinition>,
+        prepare: impl FnOnce(&mut battle::authored::Context<'_>) -> Result<T>,
+    ) -> Result<T> {
         let voices = self.voices;
         let sound = &mut self.sound;
         let mut bind_sound = |key: &resonance_content::sound::Key, role| {
@@ -112,23 +123,7 @@ impl Resources<'_> {
                 0,
             )
         };
-        let threat = self
-            .current_arte
-            .as_ref()
-            .map(|key| -> Result<_> {
-                let rule = self.catalogue.definition(key)?;
-                Ok(resonance_battle::CastingThreat {
-                    catalogue: resonance_battle::TechniqueId(u16::try_from(
-                        self.files
-                            .catalogue::<resonance_content::arte::document::Entry>()?
-                            .resolve(key)?,
-                    )?),
-                    offensive: rule.capabilities.offensive,
-                    element: rule.element,
-                })
-            })
-            .transpose()?;
-        battle::authored::Context {
+        prepare(&mut battle::authored::Context {
             files: self.files,
             owner: key,
             model,
@@ -136,10 +131,8 @@ impl Resources<'_> {
             recoil: self.recoil,
             sound: &mut bind_sound,
             effect: &mut bind_effect,
-            threat,
-            voices: voices_enabled,
-        }
-        .prepare(definition, tp_cost)
+            voices: false,
+        })
     }
     pub(super) fn party(
         &mut self,
@@ -203,32 +196,17 @@ impl Resources<'_> {
                 bindings.insert(action),
             ));
         }
-        let mut keys = self.catalogue.learned_by(character)?.to_vec();
-        if let Some(original) = original {
-            let guard =
-                self.native_arte(battle::martial::special_guard(original).catalogue.raw())?;
-            if !keys.contains(&guard) {
-                keys.push(guard);
-            }
-        }
         let mut techniques = BTreeMap::new();
-        for key in keys {
+        let entries = self.catalogue.entries();
+        for key in self.catalogue.learned_by(character)? {
             self.current_arte = Some(key.clone());
-            let entry = self
-                .files
-                .catalogue::<resonance_content::arte::document::Entry>()?
-                .get(&key)?;
+            let entry = entries.get(key)?;
             let selected = self
                 .actions
                 .get(&entry.action)
                 .with_context(|| format!("uncaptured arte action {}", entry.action))?;
-            let rule = self.catalogue.definition(&key)?;
-            let cost = u16::from(rule.tp_cost);
-            let core = u16::try_from(
-                self.files
-                    .catalogue::<resonance_content::arte::document::Entry>()?
-                    .resolve(&key)?,
-            )?;
+            let cost = u16::from(entry.rules.tp_cost);
+            let core = u16::try_from(entries.resolve(key)?)?;
             let (action, special_guard) = match selected.definition.execution {
                 Execution::NativeRecipe { original_arte } => {
                     let original =
@@ -239,7 +217,7 @@ impl Resources<'_> {
                     };
                     let action = if technique.is_spell() {
                         let (mut cast, feedback) =
-                            self.casting(source.clone(), &key, original_arte, None)?;
+                            self.casting(source.clone(), key, original_arte, None)?;
                         const PRAYER_GESTURE: u16 = 80;
                         if matches!(
                             cast.release.policy,
@@ -316,10 +294,15 @@ impl Resources<'_> {
                         if let battle::ActionExecution::Casting(cast) = &mut action.execution {
                             let (mut feedback, lead) = self.casting_feedback(
                                 source.clone(),
-                                &key,
+                                key,
                                 cast.release.transition_ticks,
                             )?;
-                            Arc::make_mut(cast).incantation_lead = lead;
+                            let cast = Arc::make_mut(cast);
+                            cast.incantation_lead = lead;
+                            cast.threat = Some(resonance_battle::CastingThreat {
+                                offensive: entry.rules.capabilities.offensive,
+                                element: entry.rules.element,
+                            });
                             if cast.release_voice.is_some() {
                                 feedback.release_voice = None;
                             }
@@ -339,14 +322,12 @@ impl Resources<'_> {
                 _ => anyhow::bail!("arte action is not an ordinary martial or spell recipe"),
             };
             if !special_guard
-                && let Some(flash) = battle::contact_feedback::admission(
-                    self.tints,
-                    self.catalogue.definition(&key)?.admission_flash,
-                )
+                && let Some(flash) =
+                    battle::contact_feedback::admission(self.tints, entry.rules.admission_flash)
             {
                 self.feedback.admission_flashes.insert(action, flash);
             }
-            let ring = match self.catalogue.definition(&key)?.admission_flash {
+            let ring = match entry.rules.admission_flash {
                 Some(AdmissionFlash::Advanced) => Some(CommonEffect::AdvancedAdmission),
                 Some(AdmissionFlash::Arcane) => Some(CommonEffect::ArcaneAdmission),
                 _ => None,
@@ -539,11 +520,6 @@ impl Resources<'_> {
         battle::feedback::CastingFeedback,
     )> {
         let spell = self.spell(technique)?;
-        let core = u16::try_from(
-            self.files
-                .catalogue::<resonance_content::arte::document::Entry>()?
-                .resolve(key)?,
-        )?;
         let (feedback, incantation_lead) =
             self.casting_feedback(source.clone(), key, spell.transition_ticks)?;
         let rule = self.catalogue.definition(key)?;
@@ -567,7 +543,6 @@ impl Resources<'_> {
                 hide_primary_weapons: false,
                 release: spell,
                 threat: Some(resonance_battle::CastingThreat {
-                    catalogue: resonance_battle::TechniqueId(core),
                     offensive: rule.capabilities.offensive,
                     element: rule.element,
                 }),

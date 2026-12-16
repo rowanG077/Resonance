@@ -40,7 +40,7 @@ fn named_shared_battle_rules_bind_original_encounters_and_controls() -> Result<(
     let mut unavailable = Vec::new();
     for id in 0..u16::try_from(formations.len())? {
         let key = library.native_key::<battle_rules::Formation>(u32::from(id))?;
-        let current = encounter::enemies(&files, menu.monsters()?, &[key.clone()]);
+        let current = encounter::enemies(&files, menu.monsters()?, std::slice::from_ref(&key));
         let current = match current {
             Err(error) => {
                 assert_eq!(
@@ -357,6 +357,7 @@ fn victory_definition(
         active_expression: [0; 4],
         forced_eye_frame: None,
         blinks: vec![],
+        weapon_fallbacks: Default::default(),
         weapons: vec![],
         shadow: None,
         suppress_root_translation: [false; 3],

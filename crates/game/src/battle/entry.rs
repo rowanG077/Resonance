@@ -137,7 +137,6 @@ mod tests {
                 resonance_content::battle_rules::FormationKey::new("battle/formations/unused")?,
             ),
             arena: resonance_content::battle_stage::document::Key::new("battle/arenas/unused")?,
-            native_arena: None,
             defeat: resonance_events::battle::DefeatPolicy::GameOver,
             music: None,
         };

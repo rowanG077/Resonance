@@ -102,18 +102,18 @@ pub struct Context<'a> {
     pub recoil: &'a super::recoil::Parameters,
     pub sound: &'a mut dyn FnMut(&sound::Key, sound::Role) -> Result<engine::Sound>,
     pub effect: &'a mut dyn FnMut(&source::EffectKey) -> Result<engine::EffectAppearance>,
-    pub threat: Option<engine::CastingThreat>,
     pub voices: bool,
 }
 impl Context<'_> {
+    fn local_motion(&self, name: &str) -> Result<u16> {
+        self.motions.slot(
+            self.model.context("action pose has no owner model")?,
+            self.owner,
+            name,
+        )
+    }
     fn local_pose(&self, pose: &ActionPose<String>) -> Result<ActionPose> {
-        pose.clone().try_map(|name| {
-            self.motions.slot(
-                self.model.context("action pose has no owner model")?,
-                self.owner,
-                &name,
-            )
-        })
+        pose.clone().try_map(|name| self.local_motion(&name))
     }
     fn pose(&self, pose: ActionPose) -> Result<engine::AttackPose> {
         let duration = self
@@ -223,20 +223,12 @@ impl Context<'_> {
         })
     }
     fn martial(&mut self, source: &source::Martial) -> Result<engine::PreparedAttack> {
-        // Resolve local names before applying the same completion-relative native timing rules.
-        let model = self
-            .model
-            .context("martial action requires its owner model")?;
+        use super::martial::authored::{append_poses, pose_tick};
         let mut timeline = source
             .events
             .iter()
             .cloned()
-            .map(|(at, event)| {
-                Ok((
-                    at,
-                    event.try_map_motion(|name| self.motions.slot(model, self.owner, &name))?,
-                ))
-            })
+            .map(|(at, event)| Ok((at, event.try_map_motion(|name| self.local_motion(&name))?)))
             .collect::<Result<Vec<_>>>()?;
         let poses = source
             .pose_sequence
@@ -248,25 +240,29 @@ impl Context<'_> {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        let (end_at, chain_at) = super::martial::authored::resolve_pose_sequence(
-            (!poses.is_empty()).then_some(poses),
-            &mut timeline,
-            source.duration,
-            source.chain_at,
-            |clip| {
-                model
-                    .motions
-                    .get(&clip)
-                    .map(|motion| motion.duration_frames)
-            },
-        )?;
+        let holds = append_poses(poses, &mut timeline, |clip| {
+            self.model?
+                .motions
+                .get(&clip)
+                .map(|motion| motion.duration_frames)
+        })?;
+        // Only the appended sequence poses use the blend clock. A stable sort
+        // keeps explicit events in authored order before any same-tick poses.
+        if !holds.is_empty() {
+            for (at, _) in &mut timeline[source.events.len()..] {
+                *at = pose_tick(*at, &holds)?;
+            }
+            timeline.sort_by_key(|(at, _)| *at);
+        }
         let mut events = Vec::new();
         for (at, event) in &timeline {
             let event = match event {
                 Event::Pose(pose) => engine::AttackEvent::Pose(self.pose(*pose)?),
                 Event::Contact(contact) => {
                     let volume = super::hit::volume(contact, |attachments| {
-                        model.contact_anchors(attachments)
+                        self.model
+                            .context("attached contact requires its owner model")?
+                            .contact_anchors(attachments)
                     })?;
                     super::hit::contact(contact.duration, volume, self.hit(&contact.hit)?)
                 }
@@ -320,11 +316,12 @@ impl Context<'_> {
         Ok(engine::PreparedAttack {
             events,
             recovery: source.recovery,
-            chain_at,
-            ..engine::PreparedAttack::new(end_at)
+            chain_at: source.chain_at,
+            ..engine::PreparedAttack::new(source.duration)
         })
     }
-    fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
+    /// An enemy attack may release the spell without performing its caster's gestures.
+    pub(super) fn release(&mut self, spell: &source::Spell) -> Result<Arc<engine::PreparedSpell>> {
         let projectiles = spell
             .projectiles
             .iter()
@@ -372,7 +369,7 @@ impl Context<'_> {
                 flash: None,
             })
             .collect();
-        let release = engine::PreparedSpell {
+        Ok(Arc::new(engine::PreparedSpell {
             sounds: spell
                 .sounds
                 .iter()
@@ -389,7 +386,9 @@ impl Context<'_> {
                 source::Origin::Target { toward_caster } => {
                     engine::SpellOrigin::GroundAtRelease { toward_caster }
                 }
-                source::Origin::Fixed { position } => engine::SpellOrigin::SceneFixed { position },
+                source::Origin::Fixed { position } => {
+                    engine::SpellOrigin::FixedAtRelease { position }
+                }
             },
             transition_ticks: 0,
             stage_tint: None,
@@ -397,7 +396,10 @@ impl Context<'_> {
             duration: spell.duration,
             startup: None,
             sound: None,
-        };
+        }))
+    }
+    fn casting(&mut self, spell: &source::Spell) -> Result<engine::CastingDefinition> {
+        let release = self.release(spell)?;
         let release_pose = engine::CastReleasePose::Authored(
             spell
                 .release_pose
@@ -427,8 +429,8 @@ impl Context<'_> {
                 .collect::<Result<_>>()?,
             release_pose,
             hide_primary_weapons: false,
-            release: Arc::new(release),
-            threat: self.threat,
+            release,
+            threat: None,
         })
     }
 }

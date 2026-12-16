@@ -5,11 +5,10 @@ use symphonia_script::{NativeCall, Program, Width};
 mod source;
 
 fn resources() -> Arc<ResourceLibrary> {
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, Arc<ResourceLibrary>)> =
-        std::sync::OnceLock::new();
+    static SOURCE: std::sync::OnceLock<Arc<ResourceLibrary>> = std::sync::OnceLock::new();
     SOURCE
         .get_or_init(|| {
-            let (root, library) = source::library_with(|root| {
+            let (_, library) = source::library_with(|root| {
                 use serde_json::json;
                 source::write(
                     root,
@@ -37,16 +36,12 @@ fn resources() -> Arc<ResourceLibrary> {
             let session =
                 resonance_content::session::SessionData::load(&source::files(&library).unwrap())
                     .unwrap();
-            (
-                root,
-                Arc::new(ResourceLibrary {
-                    library: Some(library),
-                    session_data: Some(Arc::new(session)),
-                    ..Default::default()
-                }),
-            )
+            Arc::new(ResourceLibrary {
+                library: Some(library),
+                session_data: Some(Arc::new(session)),
+                ..Default::default()
+            })
         })
-        .1
         .clone()
 }
 
@@ -163,7 +158,6 @@ fn battle_holds_the_field_after_request_transfer_and_resumes_each_caller_once() 
                     &symphonia_script_vm::NativeValue::Scalar(13)
                 )
                 .unwrap(),
-            native_arena: Some(13),
             defeat: battle::DefeatPolicy::GameOver,
             music: None,
         }
