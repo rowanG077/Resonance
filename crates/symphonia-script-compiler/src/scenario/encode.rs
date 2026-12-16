@@ -1,4 +1,4 @@
-use super::{Definitions, catalog::number, literal_width};
+use super::{Definitions, POSTFIX_PRECEDENCE, PREFIX_PRECEDENCE, catalog::number, literal_width};
 use crate::{
     Diagnostic, Location,
     syntax::{self, Cursor, Kind, Token},
@@ -77,6 +77,8 @@ struct Assembly {
 struct Parser<'a> {
     assets: Vec<AssetDeclaration>,
     named: BTreeMap<String, u32>,
+    message_indices: BTreeMap<String, u16>,
+    message_offset: Option<usize>,
     offsets: Vec<usize>,
     input: Cursor<'a>,
     definitions: &'a Definitions,
@@ -86,6 +88,7 @@ struct Parser<'a> {
     labels: BTreeMap<String, usize>,
     fixups: Vec<(usize, String, Fixup)>,
     imports: BTreeSet<String>,
+    exits: Vec<String>,
     temporary: u32,
     syntax_only: bool,
     message_expressions: Vec<(usize, usize)>,
@@ -99,6 +102,73 @@ enum Fixup {
     Relative32(String),
 }
 
+fn is_message_table(input: &Cursor<'_>) -> bool {
+    (input.token().is("messages16") || input.token().is("messages32")) && input.ahead_is(1, "{")
+}
+
+/// Calls usually precede the auxiliary section. Resolve the names first so
+/// even an implicit-width push can be emitted in a single assembly pass.
+fn message_indices(mut input: Cursor<'_>) -> Result<BTreeMap<String, u16>, Diagnostic> {
+    let mut indices = BTreeMap::new();
+    while !matches!(input.token().kind, Kind::End) {
+        if !is_message_table(&input) {
+            input.advance();
+            continue;
+        }
+        if !indices.is_empty() {
+            return Err(input.at().error("duplicate message table"));
+        }
+        input.advance();
+        input.expect("{")?;
+        while !input.take("}") {
+            loop {
+                let at = input.at().clone();
+                let name = input.name()?;
+                input.expect("=")?;
+                if matches!(
+                    name.as_str(),
+                    "true"
+                        | "false"
+                        | "result"
+                        | "stack_depth"
+                        | "encoded"
+                        | "globals"
+                        | "memory"
+                        | "native"
+                        | "s8"
+                        | "s16"
+                        | "s32"
+                        | "u16"
+                        | "flags"
+                        | "bound_before"
+                        | "voice_archive"
+                        | "flag_slot"
+                ) {
+                    return Err(at.error(format!("reserved message name '{name}'")));
+                }
+                let index =
+                    u16::try_from(indices.len()).map_err(|_| at.error("too many messages"))?;
+                if indices.insert(name.clone(), index).is_some() {
+                    return Err(at.error(format!("duplicate message '{name}'")));
+                }
+                if !input.ahead_is(1, "=") {
+                    break;
+                }
+            }
+            while !input.take(";") {
+                if matches!(input.token().kind, Kind::End) || input.token().is("}") {
+                    return Err(input.at().error("expected ';' after message"));
+                }
+                input.advance();
+            }
+        }
+        if indices.is_empty() {
+            return Err(input.at().error("expected at least one message"));
+        }
+    }
+    Ok(indices)
+}
+
 impl<'a> Parser<'a> {
     fn new(input: Cursor<'a>, definitions: &'a Definitions, syntax_only: bool) -> Self {
         Self {
@@ -108,12 +178,15 @@ impl<'a> Parser<'a> {
             syntax_only,
             bytes: Vec::new(),
             named: BTreeMap::new(),
+            message_indices: BTreeMap::new(),
+            message_offset: None,
             assets: Vec::new(),
             offsets: Vec::new(),
             code_base: None,
             labels: BTreeMap::new(),
             fixups: Vec::new(),
             imports: BTreeSet::new(),
+            exits: Vec::new(),
             temporary: 0,
             message_expressions: Vec::new(),
         }
@@ -168,6 +241,12 @@ impl<'a> Parser<'a> {
         } else if let Kind::Number(n) = self.input.token().kind.clone() {
             self.input.advance();
             number(&n).ok_or_else(|| at.error("expected integer"))?
+        } else if let Kind::Word(name) = &self.input.token().kind
+            && let Some(&index) = self.message_indices.get(name)
+            && !self.input.ahead_is(1, "::")
+        {
+            self.input.advance();
+            i64::from(index)
         } else {
             let path = self.input.path()?;
             let domain = path
@@ -364,6 +443,7 @@ impl<'a> Parser<'a> {
     }
 
     fn module(mut self) -> Result<Assembly, Diagnostic> {
+        self.message_indices = message_indices(self.input.clone())?;
         while !matches!(self.input.token().kind, Kind::End) {
             if self.input.take("use") {
                 let path = self.input.path()?;
@@ -377,6 +457,12 @@ impl<'a> Parser<'a> {
                 self.input.expect(";")?;
             } else if self.input.take("asset") {
                 let name = self.input.name()?;
+                if self.message_indices.contains_key(&name) {
+                    return Err(self
+                        .input
+                        .at()
+                        .error(format!("'{name}' is already a message")));
+                }
                 self.input.expect(":")?;
                 let ty = self.input.name()?;
                 let kind = self
@@ -410,6 +496,8 @@ impl<'a> Parser<'a> {
                 self.input.expect(";")?;
             } else if self.input.take("data") {
                 self.data()?;
+            } else if is_message_table(&self.input) {
+                self.message_table()?;
             } else {
                 let public = self.input.take("pub");
                 if self.input.take("task") {
@@ -482,6 +570,15 @@ impl<'a> Parser<'a> {
             }
         }
         if !self.syntax_only {
+            if let Some(offset) = self.message_offset {
+                let header =
+                    scenario::parse_header(&self.bytes).map_err(|e| at.error(e.to_string()))?;
+                if offset == 0 || header.auxiliary_offset() != offset {
+                    return Err(
+                        at.error("message table must start at the scenario auxiliary label")
+                    );
+                }
+            }
             for &(start, end) in &self.message_expressions {
                 symphonia_script::message::Expression::from_native(&self.bytes[start..end])
                     .map_err(|e| {
@@ -498,9 +595,95 @@ impl<'a> Parser<'a> {
             offsets: self.offsets,
         })
     }
+    fn message_table(&mut self) -> Result<(), Diagnostic> {
+        let width = if self.input.take("messages16") {
+            2
+        } else {
+            self.input.expect("messages32")?;
+            4
+        };
+        let origin = self.bytes.len();
+        self.message_offset = Some(origin);
+        self.bytes
+            .resize(origin + self.message_indices.len() * width, 0);
+        self.input.expect("{")?;
+        while !self.input.take("}") {
+            let start = self.bytes.len();
+            let offset = start - origin;
+            // Chained names share the same body but occupy separate slots.
+            loop {
+                let name = self.input.name()?;
+                self.input.expect("=")?;
+                let patch = origin + usize::from(self.message_indices[&name]) * width;
+                let target = &mut self.bytes[patch..patch + width];
+                if width == 2 {
+                    let value = u16::try_from(offset)
+                        .map_err(|_| self.input.at().error("relative byte offset exceeds u16"))?;
+                    target.copy_from_slice(&value.to_be_bytes());
+                } else {
+                    let value = u32::try_from(offset)
+                        .map_err(|_| self.input.at().error("relative byte offset exceeds u32"))?;
+                    target.copy_from_slice(&value.to_be_bytes());
+                }
+                if !self.input.ahead_is(1, "=") {
+                    break;
+                }
+            }
+            self.message_part()?;
+            while self.input.take("+") {
+                self.message_part()?;
+            }
+            if self.bytes.len() == start {
+                return Err(self
+                    .input
+                    .at()
+                    .error("empty message body requires a terminator"));
+            }
+            self.input.expect(";")?;
+        }
+        Ok(())
+    }
+
+    fn message_part(&mut self) -> Result<(), Diagnostic> {
+        if let Kind::Jis(bytes) = &self.input.token().kind {
+            self.bytes.extend_from_slice(bytes);
+            self.input.advance();
+            return Ok(());
+        }
+        self.input.expect("message_control")?;
+        self.input.expect("(")?;
+        let opcode = u8::try_from(self.integer()?)
+            .map_err(|_| self.input.at().error("message control must fit u8"))?;
+        if !self.syntax_only && !matches!(opcode, 1..=9 | 17 | 18) {
+            return Err(self.input.at().error("unrecognized message control"));
+        }
+        self.input.expect(",")?;
+        self.bytes.push(opcode);
+        let start = self.bytes.len();
+        let assets = self.offsets.len();
+        self.expression(0)?;
+        if self.offsets.len() != assets {
+            return Err(self
+                .input
+                .at()
+                .error("message controls cannot reference named assets"));
+        }
+        self.emit("calc", 0)?;
+        self.emit("end", 0)?;
+        self.message_expressions.push((start, self.bytes.len()));
+        self.input.expect(")")
+    }
+
     fn data(&mut self) -> Result<(), Diagnostic> {
         self.input.expect("{")?;
         while !self.input.take("}") {
+            if matches!(self.input.token().kind, Kind::Jis(_))
+                || self.input.token().is("message_control")
+            {
+                self.message_part()?;
+                self.input.expect(";")?;
+                continue;
+            }
             let kind = self.input.name()?;
             self.input.expect("(")?;
             match kind.as_str() {
@@ -528,37 +711,17 @@ impl<'a> Parser<'a> {
                         },
                     );
                 }
-                "message_control" => {
-                    let opcode = u8::try_from(self.integer()?)
-                        .map_err(|_| self.input.at().error("message control must fit u8"))?;
-                    if !self.syntax_only && !matches!(opcode, 1..=9 | 17 | 18) {
-                        return Err(self.input.at().error("unrecognized message control"));
-                    }
-                    self.input.expect(",")?;
-                    self.bytes.push(opcode);
-                    let start = self.bytes.len();
-                    self.expression(0)?;
-                    self.emit("calc", 0)?;
-                    self.emit("end", 0)?;
-                    self.message_expressions.push((start, self.bytes.len()));
-                }
-                "sjis" => {
-                    let Kind::Text(text) = self.input.token().kind.clone() else {
-                        return Err(self.input.at().error("expected Shift-JIS text literal"));
-                    };
-                    let (bytes, _, errors) = encoding_rs::SHIFT_JIS.encode(&text);
-                    if errors {
-                        return Err(self
-                            .input
-                            .at()
-                            .error("text cannot be represented in Shift-JIS"));
-                    }
-                    self.input.advance();
-                    self.bytes.extend_from_slice(&bytes);
-                }
                 "word" | "byte" => {
                     let n = self.integer()?;
                     self.emit(if kind == "word" { ".word" } else { ".byte" }, n)?;
+                }
+                "zeros" => {
+                    let size = usize::try_from(self.integer()?)
+                        .ok()
+                        .and_then(|n| self.bytes.len().checked_add(n))
+                        .filter(|&n| n <= scenario::BINARY_LIMIT)
+                        .ok_or_else(|| self.input.at().error("invalid zero padding size"))?;
+                    self.bytes.resize(size, 0);
                 }
                 "dword" => {
                     let n = u32::try_from(self.integer()?)
@@ -585,7 +748,7 @@ impl<'a> Parser<'a> {
                 }
                 _ => {
                     return Err(self.input.at()
-                        .error("expected word, dword, byte, pc, pc32, offset, relative16, relative32, sjis, message_control or hex"));
+                        .error("expected word, dword, byte, pc, pc32, offset, relative16, relative32, Shift-JIS literal, message_control, zeros or hex"));
                 }
             }
             self.input.expect(")")?;
@@ -604,11 +767,48 @@ impl<'a> Parser<'a> {
         Ok(())
     }
     fn evaluate(&mut self) -> Result<(), Diagnostic> {
+        // Branches and argument instructions can reuse the previous calculation
+        // directly. There is no instruction to push it as part of an expression.
         if !self.input.take("result") {
             self.expression(0)?;
             self.emit("calc", 0)?;
         }
         Ok(())
+    }
+    fn switch_body(&mut self) -> Result<(), Diagnostic> {
+        self.input.expect("{")?;
+        let mut fallthrough = None;
+        loop {
+            self.input.expect("case")?;
+            let next = self.temporary();
+            loop {
+                self.input.expect("(")?;
+                self.evaluate()?;
+                self.input.expect(")")?;
+                self.branch("branch_false", next.clone())?;
+                if !self.input.take("when") {
+                    break;
+                }
+            }
+            if let Some(label) = fallthrough {
+                self.label(label)?;
+            }
+            self.block()?;
+            // Fallthrough enters the following body without evaluating its
+            // conditions. The jump exists even immediately after a break.
+            if !self.input.token().is("case") {
+                self.label(next)?;
+                break;
+            }
+            let label = self.temporary();
+            self.branch("jump", label.clone())?;
+            fallthrough = Some(label);
+            self.label(next)?;
+        }
+        if self.input.take("default") {
+            self.block()?;
+        }
+        self.input.expect("}")
     }
     fn statement(&mut self) -> Result<(), Diagnostic> {
         if self.input.ahead_is(1, ":") {
@@ -637,8 +837,93 @@ impl<'a> Parser<'a> {
                 self.block()?;
                 self.label(end)?;
             } else {
+                // A terminating semicolon preserves the original compiler's
+                // jump over an empty else arm. Both paths meet at otherwise.
+                if self.input.take(";") {
+                    self.branch("jump", otherwise.clone())?;
+                }
                 self.label(otherwise)?;
             }
+            return Ok(());
+        } else if self.input.take("break") {
+            let levels = if self.input.token().is(";") {
+                1
+            } else {
+                self.integer()?
+            };
+            let exit = usize::try_from(levels)
+                .ok()
+                .and_then(|levels| self.exits.len().checked_sub(levels))
+                .and_then(|index| self.exits.get(index))
+                .ok_or_else(|| {
+                    self.input
+                        .at()
+                        .error("break must name an enclosing loop or block")
+                })?;
+            self.branch("jump", exit.clone())?;
+        } else if self.input.token().is("block")
+            || self.input.token().is("loop")
+            || self.input.token().is("switch")
+            || self.input.token().is("for")
+        {
+            let kind = self.input.name()?;
+            let start = self.temporary();
+            let exit = self.temporary();
+            let body = self.temporary();
+            let end = self.temporary();
+            if kind == "for" {
+                self.input.expect("(")?;
+                self.evaluate()?;
+                self.input.expect(";")?;
+                self.label(start.clone())?;
+            } else if kind == "loop" {
+                self.label(start.clone())?;
+                if self.input.take("while") {
+                    self.input.expect("(")?;
+                    self.evaluate()?;
+                    self.input.expect(")")?;
+                } else {
+                    self.emit("push.s8", 1)?;
+                    self.emit("calc", 0)?;
+                }
+            }
+            // Native loops and dispatch blocks jump over their shared exit.
+            self.branch("jump", body.clone())?;
+            self.label(exit.clone())?;
+            self.branch("jump", end.clone())?;
+            self.label(body)?;
+            let repeat = match kind.as_str() {
+                "loop" => {
+                    self.branch("branch_false", exit.clone())?;
+                    Some(start)
+                }
+                "for" => {
+                    let step = self.temporary();
+                    let statements = self.temporary();
+                    self.evaluate()?;
+                    self.input.expect(";")?;
+                    self.branch("branch_false", exit.clone())?;
+                    self.branch("jump", statements.clone())?;
+                    self.label(step.clone())?;
+                    self.evaluate()?;
+                    self.input.expect(")")?;
+                    self.branch("jump", start)?;
+                    self.label(statements)?;
+                    Some(step)
+                }
+                _ => None,
+            };
+            self.exits.push(exit);
+            if kind == "switch" {
+                self.switch_body()?;
+            } else {
+                self.block()?;
+            }
+            self.exits.pop();
+            if let Some(repeat) = repeat {
+                self.branch("jump", repeat)?;
+            }
+            self.label(end)?;
             return Ok(());
         } else if self.input.take("while") {
             let start = self.temporary();
@@ -648,7 +933,9 @@ impl<'a> Parser<'a> {
             self.evaluate()?;
             self.input.expect(")")?;
             self.branch("branch_false", end.clone())?;
+            self.exits.push(end.clone());
             self.block()?;
+            self.exits.pop();
             self.branch("jump", start)?;
             self.label(end)?;
             return Ok(());
@@ -667,7 +954,8 @@ impl<'a> Parser<'a> {
         } else if self.input.take("argument") {
             self.evaluate()?;
             self.emit("arg", 0)?;
-        } else if self.input.take("eval") {
+        } else if self.input.take("result") {
+            self.input.expect("=")?;
             self.evaluate()?;
         } else if self.input.take("vm") {
             self.input.expect("::")?;
@@ -742,7 +1030,7 @@ impl<'a> Parser<'a> {
                 self.emit(&format!("push.{}", literal_width(n)), n)?;
                 Some(n)
             } else {
-                let inner = self.expression(13)?;
+                let inner = self.expression(PREFIX_PRECEDENCE)?;
                 let Kind::Symbol(op) = op else { unreachable!() };
                 let opcode = match op.as_str() {
                     "++" => 3,
@@ -877,14 +1165,16 @@ impl<'a> Parser<'a> {
             Some(n)
         };
         loop {
-            if minimum <= 14 && self.input.take("[") {
+            if minimum <= POSTFIX_PRECEDENCE && self.input.take("[") {
                 self.expression(0)?;
                 self.input.expect("]")?;
                 self.emit("calc", 0x0f)?;
                 value = None;
                 continue;
             }
-            if minimum <= 14 && (self.input.token().is("++") || self.input.token().is("--")) {
+            if minimum <= POSTFIX_PRECEDENCE
+                && (self.input.token().is("++") || self.input.token().is("--"))
+            {
                 let increment = self.input.take("++");
                 if !increment {
                     self.input.expect("--")?;

@@ -24,6 +24,10 @@ use crate::{Diagnostic, Location};
 use std::collections::BTreeMap;
 use symphonia_script::scenario::{Analysis, Instruction};
 
+// Shared by the precedence parser and the lossless expression printer.
+const PREFIX_PRECEDENCE: u8 = 13;
+const POSTFIX_PRECEDENCE: u8 = 14;
+
 /// A lifted sequence can start at a label but cannot cross a gap or enter another label.
 fn straight_line<'a>(
     analysis: &'a Analysis,

@@ -5,6 +5,7 @@ pub(crate) enum Kind {
     Word(String),
     Number(String),
     Text(String),
+    Jis(Vec<u8>),
     Symbol(String),
     Comment(String),
     End,
@@ -62,9 +63,11 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 }
             }
             (Kind::Comment(rest[..length].into()), length)
-        } else if ch == '"' {
+        } else if ch == '"' || rest.starts_with("j\"") {
+            let jis = ch == 'j';
+            let mut bytes = Vec::new();
             let mut text = String::new();
-            let mut chars = rest.char_indices().skip(1);
+            let mut chars = rest.char_indices().skip(if jis { 2 } else { 1 });
             let length = loop {
                 let Some((position, c)) = chars.next() else {
                     return Err(at.error("unterminated text literal"));
@@ -72,18 +75,38 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
                 match c {
                     '"' => break position + 1,
                     '\n' | '\r' => return Err(at.error("use \\n inside a text literal")),
-                    '\\' => text.push(match chars.next().map(|(_, c)| c) {
-                        Some('n') => '\n',
-                        Some('r') => '\r',
-                        Some('t') => '\t',
-                        Some('"') => '"',
-                        Some('\\') => '\\',
+                    '\\' => match chars.next().map(|(_, c)| c) {
+                        Some('n') => text.push('\n'),
+                        Some('r') => text.push('\r'),
+                        Some('t') => text.push('\t'),
+                        Some('"') => text.push('"'),
+                        Some('\\') => text.push('\\'),
+                        Some('0') if jis => text.push('\0'),
+                        Some('f') if jis => text.push('\x0c'),
+                        Some('x') if jis => {
+                            // A byte escape bypasses the encoder, even for an
+                            // invalid lead byte or a noncanonical encoding.
+                            encode_jis(&at, &text, &mut bytes)?;
+                            text.clear();
+                            let mut digit = || {
+                                chars
+                                    .next()
+                                    .and_then(|(_, c)| c.to_digit(16))
+                                    .ok_or_else(|| at.error("expected two hex digits after \\x"))
+                            };
+                            bytes.push((digit()? * 16 + digit()?) as u8);
+                        }
                         _ => return Err(at.error("unsupported text escape")),
-                    }),
+                    },
                     other => text.push(other),
                 }
             };
-            (Kind::Text(text), length)
+            if jis {
+                encode_jis(&at, &text, &mut bytes)?;
+                (Kind::Jis(bytes), length)
+            } else {
+                (Kind::Text(text), length)
+            }
         } else if ch.is_ascii_alphabetic() || ch == '_' {
             let length = rest
                 .bytes()
@@ -135,6 +158,15 @@ pub(crate) fn lex(file: &str, source: &str) -> Result<Vec<Token>, Diagnostic> {
         },
     });
     Ok(result)
+}
+
+fn encode_jis(at: &Location, text: &str, bytes: &mut Vec<u8>) -> Result<(), Diagnostic> {
+    let (encoded, _, errors) = encoding_rs::SHIFT_JIS.encode(text);
+    if errors {
+        return Err(at.error("text cannot be represented in Shift-JIS"));
+    }
+    bytes.extend_from_slice(&encoded);
+    Ok(())
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -299,6 +331,7 @@ pub(crate) fn parse(file: &str, source: &str) -> Result<Module, Diagnostic> {
 
 /// Both grammars consume significant tokens from the original lexer output.
 /// Formatting still has access to comments and unsplit shift operators.
+#[derive(Clone)]
 pub(crate) struct Cursor<'a> {
     remaining: &'a [Token],
     closing_angle: Option<Token>,
