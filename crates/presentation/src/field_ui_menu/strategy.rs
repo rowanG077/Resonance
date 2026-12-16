@@ -248,7 +248,7 @@ impl Drawing<'_> {
             counts[lane] += 1;
             positions.push((member, 422. - lane as f32 * 120. - overlap, 384. - overlap));
         }
-        for (member, x, y) in positions.into_iter().rev() {
+        for (slot, (member, x, y)) in positions.into_iter().enumerate().rev() {
             let role = self
                 .library
                 .catalogue::<resonance_content::characters::Entry>()?
@@ -259,6 +259,8 @@ impl Drawing<'_> {
                     .spec
                     .sprite(Sprite::StrategyCharacters, role as usize - 1)?;
                 self.sprite(rect, [x - (rect[2] as f32 - 32.).max(0.) / 2., y]);
+            } else {
+                self.shadowed_text(&(slot + 1).to_string(), [x + 6., y + 6.], 20., 2.)?;
             }
         }
         Ok(())

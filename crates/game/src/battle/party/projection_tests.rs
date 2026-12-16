@@ -77,9 +77,9 @@ pub(in crate::battle) fn extend_ex_source(root: &std::path::Path) -> Result<()> 
 }
 
 fn library() -> &'static resonance_content::library::Library {
-    static SOURCE: std::sync::OnceLock<(tempfile::TempDir, resonance_content::library::Library)> =
+    static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
         std::sync::OnceLock::new();
-    let (_, library) = SOURCE.get_or_init(|| {
+    SOURCE.get_or_init(|| {
         source::library_with(|root| {
             use serde_json::json;
             extend_ex_source(root)?;
@@ -99,8 +99,8 @@ fn library() -> &'static resonance_content::library::Library {
             Ok(())
         })
         .unwrap()
-    });
-    library
+        .1
+    })
 }
 
 pub(in crate::battle) fn fixture() -> Result<(MenuData, Member)> {
@@ -265,12 +265,15 @@ fn equipped_compounds_supply_critical_and_cost_traits_without_learned_history() 
             )
         })
         .into();
+    let cost_skill = menus.ex_skills.skills.get_mut(&skill(75)).unwrap();
+    cost_skill.save_point_tp_cost = Some(2);
     member.equipment[0] = gear([1])[0].clone();
     item_mut(&mut menus, 1).properties.critical_chance_bonus = 92;
     member.ex_skills = equipped([1, 2, 0, 0]);
     let equipped = bound_loadout(&menus, &member, Character::Lloyd)?;
     assert_eq!(equipped.attributes.damage.critical_chance_bonus, 97);
     assert!(equipped.attributes.tp_cost_reduction);
+    assert_eq!(member.technique_cost(&menus, &arte(1), true), 2);
     item_mut(&mut menus, 1).properties.critical_chance_bonus = 100;
     assert_eq!(
         bound_loadout(&menus, &member, Character::Lloyd)?
