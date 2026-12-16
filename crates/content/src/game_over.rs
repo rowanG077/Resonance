@@ -15,8 +15,8 @@ pub struct Art {
 }
 impl Art {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        let art: Self = files.json(document::PATH)?;
-        art.prepare(|path| files.read(path), files.diagnostics())
+        let art = files.document_arc::<Self>(document::PATH)?;
+        std::sync::Arc::unwrap_or_clone(art).prepare(|path| files.read(path), files.diagnostics())
     }
 
     pub fn validate(&self) -> Result<()> {

@@ -32,7 +32,7 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     ensure!(!cancelled(), "game-over preparation cancelled");
-    let art: Art = snapshot.json(PATH, preparation::JSON_LIMIT)?;
+    let art = snapshot.document::<Art>(PATH)?.clone();
     let art = art.prepare(
         |path| snapshot.read(path, preparation::ASSET_LIMIT),
         diagnostics,

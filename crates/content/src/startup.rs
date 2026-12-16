@@ -106,15 +106,13 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Definition, Option<BootAssets>)> {
     ensure!(!cancelled(), "title preparation cancelled");
-    let definition: Definition = snapshot.json(PATH, preparation::JSON_LIMIT)?;
-    definition.validate()?;
+    let definition = snapshot.document::<Definition>(PATH)?.clone();
     for path in definition.artwork.iter().flat_map(Artwork::images) {
         ensure!(!cancelled(), "title preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)?;
     }
     let boot = if boot {
-        let boot: BootAssets = snapshot.json(BOOT, preparation::JSON_LIMIT)?;
-        boot.duration()?;
+        let boot = snapshot.document::<BootAssets>(BOOT)?.clone();
         for logo in &boot.0 {
             ensure!(!cancelled(), "title preparation cancelled");
             snapshot.read(&logo.image, preparation::ASSET_LIMIT)?;

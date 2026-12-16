@@ -98,8 +98,7 @@ impl Atlas {
 
 /// Capture required files through the same layered library as other interface art.
 pub fn capture(snapshot: &mut crate::library::Snapshot) -> Result<Atlas> {
-    let atlas: Atlas = snapshot.json(MANIFEST_PATH, crate::preparation::JSON_LIMIT)?;
-    atlas.validate()?;
+    let atlas = snapshot.document::<Atlas>(MANIFEST_PATH)?.clone();
     snapshot.read(IMAGE_PATH, crate::preparation::ASSET_LIMIT)?;
     Ok(atlas)
 }
