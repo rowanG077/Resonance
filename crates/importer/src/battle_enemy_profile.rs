@@ -1,8 +1,4 @@
-//! Native actor profile bytes directly into editable battle profiles.
-use crate::{
-    dol::{signed, u16 as half, u32 as word},
-    native_archive,
-};
+//! Decode Steam’s 512-byte actor records into editable battle profiles.
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_conditions::{Condition, ConditionSet},
@@ -15,7 +11,7 @@ use resonance_content::{
 };
 
 fn float(b: &[u8], at: usize) -> Result<f32> {
-    let value = f32::from_bits(word(b, at)?);
+    let value = f32::from_le_bytes(b[at..at + 4].try_into()?);
     ensure!(
         value.is_finite(),
         "non-finite native actor profile at {at:#x}"
@@ -26,9 +22,8 @@ fn vector(b: &[u8], at: usize) -> Result<[f32; 3]> {
     Ok([float(b, at)?, float(b, at + 4)?, float(b, at + 8)?])
 }
 
-fn conditions(high: u32, low: u32, immunity: bool) -> Result<ConditionSet> {
+fn conditions(mut flags: u64, immunity: bool) -> Result<ConditionSet> {
     use Condition::*;
-    let mut flags = (u64::from(high) << 32) | u64::from(low);
     let mut result = ConditionSet::EMPTY;
     for (mask, condition) in [
         (1, PoisonMild),
@@ -90,7 +85,7 @@ fn conditions(high: u32, low: u32, immunity: bool) -> Result<ConditionSet> {
     Ok(result)
 }
 
-fn traits(flags: u32, body: u16) -> ProfileTraits {
+pub fn traits(flags: u32, body: u16) -> ProfileTraits {
     ProfileTraits {
         one_damage_per_hit: Some(flags & 4 != 0),
         initial_weakness_known: flags & 0x20 != 0,
@@ -125,50 +120,11 @@ fn traits(flags: u32, body: u16) -> ProfileTraits {
     }
 }
 
-fn voices(profile: &[u8], usual: &[u8], party: bool) -> Result<Option<Voices>> {
-    use crate::battle_audio::voice as sound;
-    let base = word(profile, 0x104)?;
-    if base == 0 {
-        return Ok(None);
-    }
-    let streams =
-        native_archive::member(usual, 11, 14)?.context("missing battle voice stream table")?;
-    let durations =
-        native_archive::member(usual, 12, 14)?.context("missing battle voice duration table")?;
-    ensure!(
-        !durations.is_empty()
-            && durations.len().is_multiple_of(2)
-            && durations.len() / 2 <= streams.len() * 8
-            && durations.len() / 2 <= 32768,
-        "invalid battle voice data"
-    );
-    let base = usize::try_from(base)?;
-    let count = if party { 58 } else { 10 };
-    let end = base
-        .checked_add(count)
-        .context("actor voice range overflow")?;
-    ensure!(end <= durations.len() / 2, "missing enemy voices");
-    let line = |at: usize| -> Option<Sound> {
-        if at >= count {
-            return None;
-        }
-        let index = base + at;
-        Some(if streams[index / 8] & (1 << (index % 8)) != 0 {
-            Sound::Stream(index as u16)
-        } else {
-            Sound::Cue(index as u16 + crate::battle_audio::VOICE_CUE_BASE)
-        })
-    };
-    let (alternate_defeat, enemy_victory) = if party {
-        (sound(half(profile, 0xf4)?), None)
-    } else {
-        (None, sound(half(profile, 0xaa)?))
-    };
-    Ok(Some(Voices {
+pub fn voices_from_lines(lines: &[Sound]) -> Voices {
+    let line = |index: usize| lines.get(index).copied();
+    Voices {
         hurt: [line(3), line(4)],
         defeat: line(6),
-        alternate_defeat,
-        enemy_victory,
         critical: line(8),
         guard: line(9),
         ally_defeated: [line(10), line(11)],
@@ -193,7 +149,8 @@ fn voices(profile: &[u8], usual: &[u8], party: bool) -> Result<Option<Voices>> {
         escape_cancel: line(53),
         taunt: line(56),
         contact_recovery: line(57),
-    }))
+        ..Voices::default()
+    }
 }
 
 fn category<T: Copy>(items: &[T], index: usize, label: &str) -> Result<T> {
@@ -203,13 +160,9 @@ fn category<T: Copy>(items: &[T], index: usize, label: &str) -> Result<T> {
         .with_context(|| format!("unknown enemy {label} {index}"))
 }
 
-/// Read one enemy profile and resolve its voice bank from the resident battle archive.
-pub(crate) fn profile(data: &[u8], nodes: &[String], usual: &[u8]) -> Result<Profile> {
-    read_profile(data, Some(nodes), usual)
-}
-
-pub(crate) fn party_profile(data: &[u8], usual: &[u8]) -> Result<Profile> {
-    let mut profile = read_profile(data, None, usual)?;
+/// Party profiles use named joints from the shared party skeleton.
+pub fn party_profile_with_voices(data: &[u8], voices: Option<Voices>) -> Result<Profile> {
+    let mut profile = read_profile(data, None, voices)?;
     let anchors = crate::world_gpl::animation_target_bindings(vec![
         (0, profile.body.head_anchor.bone.clone()),
         (1, profile.body.overlimit_bone.clone()),
@@ -219,17 +172,29 @@ pub(crate) fn party_profile(data: &[u8], usual: &[u8]) -> Result<Profile> {
     Ok(profile)
 }
 
-fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<Profile> {
-    use resonance_content::battle_profile::{RecoilWeight, Size, Species};
-    let b = data.get(..496).context("truncated actor profile")?;
+pub fn enemy_profile_with_voices(
+    data: &[u8],
+    nodes: &[String],
+    voices: Option<Voices>,
+) -> Result<Profile> {
+    read_profile(data, Some(nodes), voices)
+}
+
+fn read_profile(data: &[u8], nodes: Option<&[String]>, voices: Option<Voices>) -> Result<Profile> {
+    use resonance_content::battle_profile::{RecoilWeight, Size, Species::*};
+    let b = data
+        .first_chunk::<512>()
+        .context("truncated Steam actor profile")?;
+    let half = |at: usize| u16::from_le_bytes([b[at], b[at + 1]]);
+    let signed = |at| half(at) as i16;
     let party = nodes.is_none();
     let nodes = nodes.unwrap_or(&[]);
-    let node = |index: u8| -> Result<String> {
-        Ok(nodes
+    let node = |index: u8| {
+        nodes
             .get(usize::from(index))
             .or_else(|| nodes.first())
-            .context("enemy profile has no body joints")?
-            .clone())
+            .cloned()
+            .context("enemy profile has no body joints")
     };
     let head = HeadAnchor {
         bone: if party {
@@ -259,36 +224,40 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
         "Bone_sebone01".into()
     } else {
         nodes
-            .get(usize::from(b[0xac]))
+            .get(usize::from(b[0xb0]))
             .context("enemy Over Limit joint is missing")?
             .clone()
     };
-    let channels = usize::from(b[0xce]);
+    let channels = usize::from(b[0xd2]);
     ensure!(channels <= 4, "too many enemy expression channels");
-    let weapons = usize::from(b[0x1e4]);
-    ensure!(weapons <= 8, "too many enemy weapon slots");
+    ensure!(b[0x1f0] <= 8, "too many enemy weapon slots");
     ensure!(
-        b[0xeb] == 0 || b[0xea] != 0,
+        b[0xef] == 0 || b[0xee] != 0,
         "invalid movement effect interval"
     );
-    let flags = word(b, 0x5c)?;
+    let flags = u32::from_le_bytes(b[0x5c..0x60].try_into()?);
+    // Steam sets bit 6 on every enemy. No known attack applies this ailment.
+    let mut immunities = u64::from_le_bytes(b[0x18..0x20].try_into()?);
+    if !party {
+        immunities &= !0x40;
+    }
     let expressions = (0..channels)
         .map(|index| Expression {
             texture: match (party, index) {
                 (true, 0) => ExpressionTexture::Role(FacialTexture::Eyes),
                 (true, 1) => ExpressionTexture::Role(FacialTexture::Mouth),
-                _ => ExpressionTexture::Slot(usize::from(b[0xd3 + index])),
+                _ => ExpressionTexture::Slot(usize::from(b[0xd7 + index])),
             },
-            frames: b[0xcf + index],
-            idle: b[0xd7 + index],
-            active: b[0xdb + index],
-            rescue: b[0xdf + index],
+            frames: b[0xd3 + index],
+            idle: b[0xdb + index],
+            active: b[0xdf + index],
+            rescue: b[0xe3 + index],
             blink: (index == 0 && flags & 0x8000 != 0).then_some([1, 2]),
             blink_exclude: vec![2, 3, 10],
         })
         .collect();
-    let body = half(b, 0xb4)?;
-    let color: [u8; 4] = b[0x108..0x10c].try_into()?;
+    let body = half(0xb8);
+    let color: [u8; 4] = b[0x114..0x118].try_into()?;
     let shadow = (color[3] != 0 && (party || flags & 8 == 0))
         .then(|| float(b, 0x88).map(|scale| Shadow { scale, color }))
         .transpose()?;
@@ -303,26 +272,27 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
     };
     let profile = Profile {
         body: ProfileBody {
+            marker_radii: Default::default(),
             walk_speed: float(b, 0x20)?,
             run_speed: float(b, 0x24)?,
             turn_ticks: b[0x2c],
             idle_ticks: b[0x94],
             idle_variation: b[0x95],
             initial_motion: b[0x97],
-            initial_motion_override: b[0xc1],
+            initial_motion_override: b[0xc5],
             body_alpha: b[0x9b],
             expressions,
             weapon_styles: std::array::from_fn(|slot| {
-                let flags = b[0x124 + slot * 24];
+                let flags = b[0x130 + slot * 24];
                 WeaponStyle {
                     before_body: flags & 1 != 0,
                     toon: flags & 2 != 0,
                     additive: flags & 0x10 != 0,
                 }
             }),
-            initial_conditions: conditions(word(b, 0x10)?, word(b, 0x14)?, false)?,
-            intrinsic_conditions: conditions(word(b, 0x38)?, word(b, 0x3c)?, false)?,
-            immunities: conditions(word(b, 0x18)?, word(b, 0x1c)?, true)?,
+            initial_conditions: conditions(u64::from_le_bytes(b[0x10..0x18].try_into()?), false)?,
+            intrinsic_conditions: conditions(u64::from_le_bytes(b[0x38..0x40].try_into()?), false)?,
+            immunities: conditions(immunities, true)?,
             recoil_weight: category(
                 &[
                     RecoilWeight::Normal,
@@ -335,28 +305,17 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
             )?,
             species: category(
                 &[
-                    Species::Unknown,
-                    Species::Plant,
-                    Species::Undead,
-                    Species::Beast,
-                    Species::Magical,
-                    Species::Machine,
-                    Species::Human,
-                    Species::Bird,
-                    Species::Insect,
-                    Species::Aquatic,
-                    Species::Immaterial,
-                    Species::Dragon,
-                    Species::Angel,
+                    Unknown, Plant, Undead, Beast, Magical, Machine, Human, Bird, Insect, Aquatic,
+                    Immaterial, Dragon, Angel,
                 ],
-                usize::from(half(b, 0x2a)?),
+                usize::from(half(0x2a)),
                 "species",
             )?,
             stun_resistance: b[0x2d],
             stagger_threshold: b[0x2e],
             guard_reduction: b[0x2f],
             stagger_ticks: b[0x55],
-            guard_pressure_limit: signed(b, 0x58)?.max(0) as u32,
+            guard_pressure_limit: signed(0x58).max(0) as u32,
             traits: traits(flags, body),
             hosted_body: (body & 0x20 != 0).then_some(HostedBody {
                 release_on_hurt: body & 0x40 != 0,
@@ -364,42 +323,42 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
                 release_on_defeat: body & 0x1000 != 0,
                 launch_on_release: body & 0x80 != 0,
             }),
-            armor: b[0x11b],
+            armor: b[0x127],
             center_offset: vector(b, 0x60)?,
             target_anchor: target,
             head_anchor: head,
             model_scale: float(b, 0x84)?,
             shadow,
             effect_scale: float(b, 0x8c)?,
-            passive_effects: std::iter::once((half(b, 0xbe)?, b[0xc0]))
-                .chain((0..6).map(|slot| (u16::from(b[0xc2 + slot]), b[0xc8 + slot])))
+            passive_effects: std::iter::once((half(0xc2), b[0xc4]))
+                .chain((0..6).map(|slot| (u16::from(b[0xc6 + slot]), b[0xcc + slot])))
                 .filter(|(interval, _)| *interval != 0)
                 .map(|(interval, program)| RecurringEffect {
                     program: u16::from(program),
                     interval,
                 })
                 .collect(),
-            idle_effect: (b[0xe8] != 0).then_some(RecurringEffect {
-                program: u16::from(b[0xe9]),
-                interval: u16::from(b[0xe8]),
+            idle_effect: (b[0xec] != 0).then_some(RecurringEffect {
+                program: u16::from(b[0xed]),
+                interval: u16::from(b[0xec]),
             }),
-            movement_effect: (b[0xeb] != 0).then_some(RecurringEffect {
-                program: u16::from(b[0xeb]),
-                interval: u16::from(b[0xea]),
+            movement_effect: (b[0xef] != 0).then_some(RecurringEffect {
+                program: u16::from(b[0xef]),
+                interval: u16::from(b[0xee]),
             }),
             size: category(
                 &[Size::Small, Size::Medium, Size::Large, Size::Huge],
-                usize::from(b[0xe7]),
+                usize::from(b[0xeb]),
                 "size",
             )?,
             death_motion: b[0x9c],
             overlimit_bone,
-            overlimit_scale: float(b, 0xb0)?,
-            overlimit_gain: b[0xad],
-            initial_overlimit: signed(b, 0xae)?,
+            overlimit_scale: float(b, 0xb4)?,
+            overlimit_gain: b[0xb1],
+            initial_overlimit: signed(0xb2),
             ground_offset: float(b, 0x90)?,
             casting: Casting {
-                base_ticks: signed(b, 0x56)?,
+                base_ticks: signed(0x56),
                 chant_once: b[0x30] & 4 != 0,
                 chant_loop_start: scaled_frame(0x9d)?.abs(),
                 recovery_motion: (b[0xa6] != 0).then_some(b[0xa6]),
@@ -418,7 +377,7 @@ fn read_profile(data: &[u8], nodes: Option<&[String]>, usual: &[u8]) -> Result<P
                 release_loop_start: scaled_frame(0xa8)?,
             },
         },
-        voices: voices(b, usual, party)?,
+        voices,
     };
     profile.blinks()?;
     Ok(profile)
@@ -445,23 +404,26 @@ mod information_tests {
 
     #[test]
     fn native_profile_rejects_nonfinite_rates_and_casting_frame_overflow() -> Result<()> {
-        let mut source = [0; 496];
+        let mut source = [0; 512];
         let nodes = ["root".to_owned()];
         for rate in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            source[0xa0..0xa4].copy_from_slice(&rate.to_bits().to_be_bytes());
-            assert!(profile(&source, &nodes, &[]).is_err());
+            source[0xa0..0xa4].copy_from_slice(&rate.to_le_bytes());
+            assert!(enemy_profile_with_voices(&source, &nodes, None).is_err());
         }
-        source[0xa0..0xa4].copy_from_slice(&f32::MAX.to_bits().to_be_bytes());
+        source[0xa0..0xa4].copy_from_slice(&f32::MAX.to_le_bytes());
         for offset in [0x9d, 0xa4, 0xa8] {
             source[offset] = 2;
-            assert!(profile(&source, &nodes, &[]).is_err(), "frame {offset:#x}");
+            assert!(
+                enemy_profile_with_voices(&source, &nodes, None).is_err(),
+                "frame {offset:#x}"
+            );
             source[offset] = 0;
         }
-        source[0xa0..0xa4].copy_from_slice(&(-0.5_f32).to_bits().to_be_bytes());
+        source[0xa0..0xa4].copy_from_slice(&(-0.5_f32).to_le_bytes());
         source[0x9d] = 2;
         source[0xa4] = 4;
         source[0xa8] = 6;
-        let prepared = profile(&source, &nodes, &[])?;
+        let prepared = enemy_profile_with_voices(&source, &nodes, None)?;
         assert_eq!(prepared.casting.chant_loop_start, 1.);
         assert_eq!(prepared.casting.release_start, -2.);
         assert_eq!(prepared.casting.release_loop_start, -3.);
