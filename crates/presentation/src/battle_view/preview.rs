@@ -1,33 +1,40 @@
 //! A standalone particle stage. Use the same effect timeline, geometry and
 //! materials as an encounter, without loading a battle, title or player data.
-use super::{ActorOrder, LAYER, effects};
+use super::{ActorOrder, AssetsForView, LAYER, Part, RenderInstances, effects, model_particles};
 use crate::{Resolution, materials::GeometryMesh, scene::SampledImages};
 use anyhow::{Result, ensure};
 use bevy::{
+    asset::io::{AssetSourceBuilder, memory::MemoryAssetReader},
     camera::{RenderTarget, visibility::RenderLayers},
     image::{CompressedImageFormats, ImageLoaderSettings, ImageSampler},
     prelude::*,
 };
 use resonance_battle::{
-    Activity, Actor, ActorFrame, ActorId, BattleFrame, Cue, EffectRequest, Effects,
-    EquipmentAttributes, ResourceId, Side,
+    Activity, Actor, ActorFrame, ActorId, BattleFrame, Cue, EffectAppearance, EffectRequest,
+    Effects, EquipmentAttributes, Side,
 };
 use resonance_content::{
-    battle_effect::document, diagnostics::Diagnostics, library::Library, preparation::ASSET_LIMIT,
+    battle_effect::document, diagnostics::Diagnostics, library::Library,
+    model_preview::document::TOON_RAMP, preparation::ASSET_LIMIT, prepared::Files,
 };
-use resonance_game::battle::{ActionResources, EffectResource, effect_program, encounter};
+use resonance_game::battle::encounter;
 use std::{path::PathBuf, sync::Arc, time::Duration};
 
 struct Source {
     root: PathBuf,
     mods: Vec<PathBuf>,
     key: String,
+    meshes: MemoryAssetReader,
+    revision: u64,
 }
 
 struct Stage {
     initial: Effects,
     playing: Effects,
     draws: effects::Effects,
+    models: model_particles::Pool,
+    toon: Handle<Image>,
+    ready: bool,
     frame: BattleFrame,
     request: EffectRequest,
     tick: u32,
@@ -35,38 +42,28 @@ struct Stage {
 }
 
 impl Source {
-    fn load(&self, images: &mut Assets<Image>) -> Result<Stage> {
+    fn load(&mut self, images: &mut Assets<Image>, server: &AssetServer) -> Result<Stage> {
         let diagnostics = Diagnostics::new(true);
         let mut files = Library::open_paths(&self.root, &self.mods)?.snapshot();
         let path = format!("{}/effect.jsonc", self.key);
         let source = Arc::new(document::capture(&mut files, &path, &diagnostics, &|| {
             false
         })?);
-        let resource = ResourceId(0);
-        // A particle can trigger another program on contact with the floor.
-        let mut requests = ActionResources::default();
-        let appearance = requests.effect_member(
-            &EffectResource {
-                bank: Some(source.clone()),
-                resource,
-                members: Vec::new(),
-                models: default(),
-            },
-            0,
-        )?;
-        let members = &requests.effects[&resource].members;
-        let bank = effect_program::prepare(
-            &source,
-            resource,
-            members,
-            Default::default(),
-            &mut |_| Ok(None),
-            &diagnostics,
-        )?;
+        let lit = source
+            .actors
+            .iter()
+            .any(|a| a.model_visual().is_ok_and(|v| v.lit));
+        if lit {
+            files.read(TOON_RAMP, ASSET_LIMIT)?;
+        }
+        let files = Files::from_snapshot(files, || false, diagnostics.clone())?;
+        let (bank, render, templates) = encounter::preview_effect(&files, &source)?;
+        let appearance = EffectAppearance {
+            resource: render.resource,
+            member: 0,
+        };
         let initial = Effects::new(vec![bank], None, 1, diagnostics.clone())?;
-        let render = encounter::render_effects(resource, &source, members, None, &diagnostics)?;
-        // R must re-read changed texture bytes, even when the path is unchanged.
-        let draws = effects::Effects::load_with(vec![render], None, diagnostics, |path| {
+        let mut image = |path: &str| -> Result<_> {
             let settings = ImageLoaderSettings {
                 sampler: ImageSampler::linear(),
                 ..default()
@@ -75,9 +72,39 @@ impl Source {
                 path,
                 &settings,
                 CompressedImageFormats::NONE,
-                files.read(path, ASSET_LIMIT)?.to_vec(),
+                files.read(path)?.to_vec(),
             )?))
-        })?;
+        };
+        let draws = effects::Effects::load_with(vec![render], None, diagnostics, &mut image)?;
+        let toon = if lit { image(TOON_RAMP)? } else { default() };
+        // Give edited GLBs fresh Bevy handles on R, including their labeled submeshes.
+        let mut models = model_particles::Pool::default();
+        let revision = self.revision + 1;
+        for model in templates {
+            let RenderInstances::Particles(offsets) = model.instances else {
+                anyhow::bail!("effect preview requires particle models");
+            };
+            let mut parts = Vec::new();
+            for spec in model.parts {
+                let path = format!("{revision}/{}", spec.scene.mesh);
+                self.meshes
+                    .root
+                    .insert_asset(path.as_ref(), files.read(&spec.scene.mesh)?.to_vec());
+                let gltf = server.load(format!("effect://{path}"));
+                let textures = spec
+                    .scene
+                    .textures
+                    .iter()
+                    .map(|p| image(p))
+                    .collect::<Result<_>>()?;
+                parts.push(Part::unbound(spec.into(), gltf, textures));
+            }
+            models.load(model.resource, parts, offsets, model.suppressed_nodes)?;
+        }
+        self.meshes
+            .root
+            .remove_dir(self.revision.to_string().as_ref());
+        self.revision = revision;
         let state = Actor::new(
             Side::Party,
             default(),
@@ -102,6 +129,9 @@ impl Source {
             playing: initial.clone(),
             initial,
             draws,
+            models,
+            toon,
+            ready: false,
             frame,
             tick: 0,
             gap: 0,
@@ -120,6 +150,14 @@ impl Source {
 }
 
 impl Stage {
+    fn front_view(&self) -> Vec3 {
+        if self.models.stats().templates > 0 {
+            Vec3::new(0., 130., 3600.)
+        } else {
+            Vec3::new(0., 40., 900.)
+        }
+    }
+
     fn seek(&mut self, to: u32) -> Result<()> {
         if self.tick > to {
             self.playing = self.initial.clone();
@@ -154,8 +192,19 @@ struct Player {
 }
 
 pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<()> {
-    let source = Source { root, mods, key };
+    let meshes = MemoryAssetReader::default();
+    let mut source = Source {
+        root,
+        mods,
+        key,
+        meshes: meshes.clone(),
+        revision: 0,
+    };
     let mut app = App::new();
+    app.register_asset_source(
+        "effect",
+        AssetSourceBuilder::new(move || Box::new(meshes.clone())),
+    );
     let size = Resolution {
         width: 960,
         height: 720,
@@ -173,13 +222,18 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
             .disable::<bevy::gilrs::GilrsPlugin>(),
     )
     .add_plugins((
+        crate::materials::install,
         crate::install_surface_material,
         crate::anti_aliasing::AntiAliasingPlugin,
     ))
     .init_resource::<GeometryMesh>()
     .insert_resource(crate::display::Display(size))
     .insert_resource(ClearColor(Color::srgb(0.055, 0.075, 0.12)));
-    let stage = source.load(&mut app.world_mut().resource_mut::<Assets<Image>>())?;
+    let server = app.world().resource::<AssetServer>().clone();
+    let stage = source.load(
+        &mut app.world_mut().resource_mut::<Assets<Image>>(),
+        &server,
+    )?;
     let targets = crate::display::Targets::new(
         &mut app.world_mut().resource_mut::<Assets<Image>>(),
         size,
@@ -188,11 +242,11 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
     app.insert_resource(targets);
     app.insert_resource(Player {
         source,
+        view_offset: stage.front_view(),
         stage,
         paused: false,
         elapsed: Duration::ZERO,
         skip_delta: false,
-        view_offset: Vec3::new(0., 40., 900.),
     })
     .add_systems(
         Startup,
@@ -232,9 +286,8 @@ fn play(
     mut window: Single<&mut Window>,
     mut camera: Single<&mut Transform, With<Camera3d>>,
     mut commands: Commands,
-    mesh: Res<GeometryMesh>,
-    mut surfaces: ResMut<Assets<crate::TitleSurface>>,
-    mut images: ResMut<Assets<Image>>,
+    server: Res<AssetServer>,
+    mut assets: AssetsForView,
     mut sampled: ResMut<SampledImages>,
     mut exit: MessageWriter<AppExit>,
 ) {
@@ -251,11 +304,11 @@ fn play(
     };
     if keys.just_pressed(KeyCode::KeyR) {
         player.skip_delta = true;
-        match player.source.load(&mut images) {
+        match player.source.load(&mut assets.images, &server) {
             Ok(stage) => {
-                std::mem::replace(&mut player.stage, stage)
-                    .draws
-                    .despawn(&mut commands);
+                let old = std::mem::replace(&mut player.stage, stage);
+                old.draws.despawn(&mut commands);
+                old.models.despawn(&mut commands);
                 player.elapsed = Duration::ZERO;
                 info!("Reloaded {}", player.source.key);
             }
@@ -295,38 +348,62 @@ fn play(
     if keys.just_pressed(KeyCode::KeyV) {
         if camera.rotation == Quat::IDENTITY {
             camera.rotation = Quat::from_rotation_x(-55_f32.to_radians());
-            *offset = Vec3::new(0., 20., 1800.);
+            *offset = Vec3::new(0., 55., 4600.);
         } else {
             camera.rotation = Quat::IDENTITY;
-            *offset = Vec3::new(0., 40., 900.);
+            *offset = stage.front_view();
         }
     }
     let speed = delta.as_secs_f32() * offset.z;
     offset.x += axis(KeyCode::KeyD, KeyCode::KeyA) * speed * 0.2;
     offset.y += axis(KeyCode::KeyW, KeyCode::KeyS) * speed * 0.2;
-    offset.z = (offset.z + axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * speed).clamp(60., 3500.);
+    offset.z = (offset.z + axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * speed).clamp(60., 8000.);
     camera.translation = camera.rotation * *offset;
     let result = (|| -> Result<()> {
+        if !stage.ready {
+            stage.ready = stage.models.prepare(
+                &mut default(),
+                &server,
+                &mut assets,
+                &mut sampled,
+                &stage.toon,
+                &stage.draws.model_styles(),
+                &Diagnostics::new(true),
+            )?;
+            if !stage.ready {
+                return Ok(());
+            }
+        }
         stage.seek(next)?;
         stage.draws.prepare(
             &mut commands,
-            &mesh.0,
-            (&mut surfaces, &mut images),
+            &assets.geometry_mesh.0,
+            (&mut assets.surfaces, &mut assets.images),
             &mut sampled,
             None,
             &mut default(),
         )?;
+        let particles = stage.playing.frames();
+        let order = ActorOrder {
+            actors: vec![0],
+            independent: vec![],
+        };
+        stage.draws.apply_models(
+            &mut stage.models,
+            &particles,
+            &order,
+            [300., 800., -200.],
+            &mut commands,
+            &mut assets.surfaces,
+        )?;
         stage.draws.apply(
             (&stage.frame, &[]),
             &default(),
-            &stage.playing.frames(),
+            &particles,
             &[],
             Mat3::from_quat(camera.rotation),
             &mut commands,
-            &ActorOrder {
-                actors: vec![0],
-                independent: vec![],
-            },
+            &order,
         )
     })();
     if let Err(error) = result {

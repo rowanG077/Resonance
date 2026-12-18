@@ -14,7 +14,7 @@ mod preparation;
 mod render;
 pub(crate) mod resources;
 use anyhow::{Context, Result, ensure};
-pub use preparation::{PrepareOptions, PreparedEnemyMember, PreparedPartyMember};
+pub use preparation::{PrepareOptions, PreparedEnemyMember, PreparedPartyMember, preview_effect};
 pub use render::{
     AccessoryStyle, ModelAccessory, RenderEffect, RenderInstances, RenderModel, RenderTrail,
     TargetAnchor, effects as render_effects,
