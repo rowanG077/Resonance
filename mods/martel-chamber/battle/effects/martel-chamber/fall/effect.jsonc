@@ -67,12 +67,12 @@
     {"kind": "spawn", "particle": "mark", "birth": {"color": [121, 120, 255, 225]}},
     {"kind": "spawn", "particle": "clock", "birth": {"color": [225, 253, 255, 245]}},
     {"kind": "spawn", "particle": "needle"},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [67, 0, 0], "angles": [-90, 98, 0]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [34, 0, 58], "angles": [-90, -60, 0]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-33, 0, 58], "angles": [-90, -71, 0]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-67, 0, 0], "angles": [-90, 278, 0]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-34, 0, -58], "angles": [-90, 120, 0]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [34, 0, -58], "angles": [-90, 109, 0]}}
+    {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [67, 0, 0], "angles": [-90, 98, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [34, 0, 58], "angles": [-90, -60, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [-33, 0, 58], "angles": [-90, -71, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [-67, 0, 0], "angles": [-90, 278, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [-34, 0, -58], "angles": [-90, 120, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 40, "birth": {"offset": [34, 0, -58], "angles": [-90, 109, 0]}}
   ]],
   "artwork": {
     "models": {
