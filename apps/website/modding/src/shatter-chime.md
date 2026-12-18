@@ -6,7 +6,7 @@ a seal appears on the floor, then the strike drives a ring of glass up
 through the stone. The player can back away, guard, or risk finishing
 a combo before the blow lands.
 
-![Shatter Chime in combat. The guardian has brought its fist down and ten prisms surround it.](images/shatter-chime.png)
+![Shatter Chime in combat. The guardian has brought its fist down and clusters of glass rise through the floor.](images/shatter-chime.png)
 
 Use the full room project for this chapter. If you haven't made a working
 copy yet, copy [the entire mod](https://github.com/rowanG077/Resonance/tree/main/mods/martel-chamber)
@@ -78,26 +78,39 @@ beside the preview.
   light use additive blending while the actual shards use alpha so
   their darker violet facets survive against a bright arena.
 
-**Keep the base of a crystal on the floor.** The prisms are billboards.
-They face the camera, so looking down on the ring tilts them. Press
-**V** again for the front view. In the first `prism` spawn at tick 42,
-temporarily change `birth.angles` from `[0, 0, -17]` to `[0, 0, 0]`.
-Reload with **R** and step through ticks 42–50.
+## Grow a crystal from the floor
 
-The upright sprite grows around its center. Its height starts at 16,
-grows by 24 per tick and slows by 2.9 per tick. The center starts at 8,
-rises by 12 and slows by 1.45. That's half of each value, so the bottom
-edge stays at floor level. By the time you see tick 42, the first update
-has made the prism 40 units tall and raised its center to 20.
-For a taller crystal, try 30 for the first
-number in `size_velocity` and 15 for the second number in `velocity`.
-To keep this crystal upright from either view, also set `orientation`
-to `"fixed_world"` in the `prism` template's `visual` block. This stops
-all ten prisms from turning with the camera.
+Pause at tick 50 and switch views with **V**. Look at the two smaller
+crystals branching off each tall one. Their silhouettes change with the
+view because each cluster is a 3D mesh. The floor seal stays flat.
+
+The `prism` template uses `kind: "model_particle"`. Follow its
+`binding.slot` to entry `0` in `artwork.models`. Its first layer loads `battle/effects/martel-chamber/glass-choir/cluster.glb`.
+The bottom of each crystal extends below the mesh origin. The arena
+hides those roots, giving the glass a broad base as it breaks through.
+The standalone preview has no floor, so you can see both ends.
+
+The `prism` template uses three settings to make it grow.
+
+- `model_ground_relative` places the mesh at floor height. Its origin
+  stays still throughout the effect.
+- `angles` starts with −90° around X. This turns the mesh's local Z
+  axis up. Each spawn changes the second angle to vary the direction
+  the smaller crystals lean.
+- `geometry.Size` scales the mesh along its local axes. The first
+  two values keep the base at 75% of its original width and depth.
+  The third starts at 0.02, just 2% of full height. Negative
+  acceleration slows the rise as the tips reach their full height.
+
+To try a taller cluster, change the third number in `Size.velocity`
+to `0.19` and the third in `Size.acceleration` to `-0.019`. Press
+**R**, then step through ticks 42–52. The roots stay in place.
+To change the shape, edit `glass` in `tools/martel_chamber_arena.py`
+and regenerate the [arena and models](martel-chamber.md#build-a-round-arena).
 
 The separate [glass hit](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/effects/martel-chamber/glass-hit/effect.jsonc)
-borrows the same atlas. A single bright star and five chips mark a
-contact. Change its `glint` color and preview it separately.
+borrows the same atlas for the star and spins five copies of
+`shard.glb` away from the contact point. Change its `glint` color and preview it separately.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-hit
@@ -213,11 +226,13 @@ The bright band runs from 235 to 485 units. The other two contacts
 use a `cylinder` of radius 187. Players can read the attack by shape
 even with the sound off.
 
-The markings appear 46 ticks apart. Contacts start at 42, 88, 134 and 180.
-Each group of `spire` particles starts one tick earlier in the effect
-to account for the delay before its first update. The camera pulls back
-for all four beats. Reaction armor ends on the last beat, leaving time
-to counterattack while the Golem recovers.
+The markings appear 46 ticks apart. Contacts start at 42, 88, 134 and
+180. Each wave of glass starts at the inside of the marked area and
+spreads outward. For the first ring, compare the `spire` spawns at
+effect ticks 41 and 43. The first eight clusters grow at radius 313,
+then the next eight rise at radius 401. Both rows stay within the
+marked band. The camera pulls back for all four strikes. Reaction
+armor ends just after the last strike, leaving time to counterattack.
 
 **Try it first.** In the overlay, temporarily change
 `choir.requirements.hp_percent` to `Some(100)`. The `priority` flag
