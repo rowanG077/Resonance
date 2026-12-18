@@ -99,6 +99,35 @@ fn left(slot: usize) -> f32 {
     12. + slot as f32 * CARD_SPACING
 }
 
+/// Match the Strategy rows, which follow party rotation and omit absent actors.
+pub(super) fn formation_number(
+    batch: &mut Batch,
+    font: &BitmapFont,
+    frame: &BattleFrame,
+    slot: usize,
+    [x, y]: [f32; 2],
+    tint: [f32; 4],
+) -> Result<()> {
+    let row = frame
+        .actors
+        .iter()
+        .filter(|actor| {
+            actor.side == Side::Party
+                && actor.availability != resonance_battle::ActorAvailability::Absent
+                && actor.control_slot.index() < slot
+        })
+        .count();
+    let glyph = font
+        .glyphs
+        .get(&['1', '2', '3', '4'][row])
+        .context("missing formation number")?;
+    let [u, v, w, h] = glyph.rect.map(|n| n as f32);
+    let uv = [u, v, u + w, v + h];
+    batch.quad([x + 2., y + 2., x + 22., y + 26.], uv, [0., 0., 0., 0.5]);
+    batch.quad([x, y, x + 20., y + 24.], uv, tint);
+    Ok(())
+}
+
 pub(super) fn card_rect(slot: usize) -> [f32; 4] {
     let x = left(slot);
     [x, TOP + 8., x + CARD_SPACING, TOP + 72.]
@@ -430,7 +459,7 @@ impl Artwork {
         let mut patterned_digits = Batch::default();
         let mut reserved_commands = Batch::default();
         let mut cast_targets = Vec::new();
-        for (((id, actor), &character), &queued) in actors
+        for (((id, actor), character), &queued) in actors
             .into_iter()
             .zip(party.characters)
             .zip(party.queued_techniques)
@@ -438,7 +467,6 @@ impl Artwork {
             if actor.availability == resonance_battle::ActorAvailability::Absent {
                 continue;
             }
-            let character = character.index();
             let slot = actor.control_slot.index();
             let x = left(slot);
             let portrait = self.party_portrait(
@@ -448,7 +476,10 @@ impl Artwork {
                     .and_then(|n| n.frame.actors.get(id))
                     .map(|a| (a, time.visit)),
             );
-            if self.art.portraits[character].is_some() {
+            let role = self.character_role(character)?;
+            if let Some(character) = role.map(|role| role.index())
+                && self.art.portraits[character].is_some()
+            {
                 let source_top = f32::from(portrait.row) * 64.;
                 let top = TOP + 8. + portrait.offset_y;
                 let portraits = if actor.conditions.effective().contains(Condition::Petrified) {
@@ -461,6 +492,15 @@ impl Artwork {
                     [1., source_top + 1., 63., source_top + 63.],
                     portrait.color,
                 );
+            } else if role.is_none() {
+                formation_number(
+                    &mut digits,
+                    &self.art.font,
+                    frame,
+                    slot,
+                    [x + 14., TOP + 22. + portrait.offset_y],
+                    portrait.color,
+                )?;
             }
             status_badges(
                 &mut stat_icons,
@@ -478,7 +518,7 @@ impl Artwork {
                     self.windows.input_atlas(),
                     &self.settings.keymap,
                     resonance_content::input::StandardAction::Confirm,
-                    self.numbers.presentation_tick / 8 % 2 != 0,
+                    !(self.numbers.presentation_tick / 8).is_multiple_of(2),
                     self.windows.prompt_device(),
                 )
                 .map(|v| v as f32);
@@ -727,7 +767,10 @@ mod tests {
         artwork.render_party(
             &frame,
             PartyHudInput {
-                characters: &[Character::Lloyd, Character::Colette],
+                characters: &fixtures::party_keys(
+                    &artwork,
+                    &[Character::Lloyd, Character::Colette],
+                )?,
                 queued_techniques: &[true, false],
                 names: &[None; 2],
             },
@@ -836,7 +879,7 @@ mod tests {
         use resonance_content::diagnostics::Diagnostics;
 
         let edit = |document: &mut serde_json::Value| {
-            document["portraits"]["lloyd"] = serde_json::json!("ui/dialogue.json");
+            document["portraits"]["lloyd"] = serde_json::json!("ui/dialogue.jsonc");
         };
         let path = resonance_content::battle_ui::document::PATH;
         assert!(test_artwork_with(path, edit, &Diagnostics::new(true)).is_err());
@@ -880,12 +923,15 @@ mod tests {
             artwork.render(
                 (&frame, &frame),
                 PartyHudInput {
-                    characters: &[
-                        Character::Lloyd,
-                        Character::Sheena,
-                        Character::Zelos,
-                        Character::Kratos,
-                    ],
+                    characters: &fixtures::party_keys(
+                        &artwork,
+                        &[
+                            Character::Lloyd,
+                            Character::Sheena,
+                            Character::Zelos,
+                            Character::Kratos,
+                        ],
+                    )?,
                     queued_techniques: &[queued, false, false, false],
                     names: &[Some("Custom Name"), None, None, None],
                 },

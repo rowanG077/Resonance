@@ -2,6 +2,9 @@
 use anyhow::{Result, ensure};
 use std::collections::VecDeque;
 
+mod parameters;
+pub use parameters::{Buses, Parameters, optional};
+
 // Leave time for any queued input, including a delay from a previous preset.
 const MAX_PREDELAY_SECONDS: f32 = 0.1;
 const TAIL_FADE_FRAMES: u32 = crate::SOURCE_RATE / 10;
@@ -288,8 +291,10 @@ pub fn mix_studio<S: Copy + Into<i32>>(
         append(&mut output, studio.process([[0; 2]; 3]));
     }
     let audible = output
-        .chunks_exact(2)
-        .rposition(|frame| frame != [0, 0])
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .rposition(|frame| *frame != [0, 0])
         .map_or(1, |at| at + 1);
     output.truncate((audible * 2).max(length));
     Ok(output)

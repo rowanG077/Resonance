@@ -1,0 +1,125 @@
+script scenario;
+use std::battle;
+use std::characters;
+use std::effects;
+use std::scenario;
+use std::story;
+use std::treasure;
+
+asset Orb: Item = "items/martel-chamber/glass-orb";
+asset Warden: Formation = "battle/formations/martel-chamber/warden";
+asset Temple: Arena = "battle/arenas/martel-chamber";
+
+asset OrbWaiting: Flag = "martel-chamber/orb-waiting";
+asset Energized: Flag = "martel-chamber/lock";
+asset Visited: Flag = "martel-chamber/visited";
+asset InTransit: Flag = "martel-chamber/in-transit";
+asset WestSeal: Flag = "martel-chamber/west";
+asset EastSeal: Flag = "martel-chamber/east";
+asset Supplies: Flag = "martel-chamber/supplies";
+
+events {
+    entry entry;
+    auxiliary auxiliary;
+    on scenario::EventKind::Region(620) => frame_towers;
+    on scenario::EventKind::Region(621) => follow;
+    on scenario::EventKind::Spawned(610) => west;
+    on scenario::EventKind::Spawned(611) => middle;
+    on scenario::EventKind::Spawned(612) => east;
+    on scenario::EventKind::Spawned(607) => pick_up;
+    on scenario::EventKind::Spawned(608) => glint;
+    on scenario::EventKind::Spawned(609) => watch_pads;
+    on scenario::EventKind::Spawned(603) => awaken;
+    on scenario::EventKind::Spawned(630) => currents;
+    on scenario::EventKind::Spawned(606) => inscription;
+    on scenario::EventKind::Region(622) => west_seal;
+    on scenario::EventKind::Region(623) => east_seal;
+    on scenario::EventKind::Spawned(604) => return_pad;
+    on scenario::EventKind::Spawned(605) => altar_pad;
+    on scenario::EventKind::ActorInteraction(5500) => patrol;
+}
+
+pub task entry() {
+    native::audio_command("audio/music/search-a-seal-sylvarant");
+    // Ease the camera and its aim together when changing shots.
+    result = native::set_camera_property(scenario::CameraProperty::PositionRate, 11);
+    result = native::set_camera_property(scenario::CameraProperty::TargetRate, 11);
+    native::set_effect_setting(-1, 0, 240, 246, 255);
+    native::configure_rendering(scenario::RenderingCommand::Enabled, scenario::RenderingToggle::Enabled);
+    native::create_treasure_chest(Supplies, "items/life-bottle", treasure::TreasureKind::Chest, 2040, 2540, 240, 0);
+    memory::i32[0x0804] = -1;
+    memory::i32[0x0820] = native::test_event_bit(Energized) || native::test_event_bit(OrbWaiting) || native::get_item_count(Orb) > 0;
+    // The inner boundary frames all three pillars. The outer one releases
+    // the camera before the leader reaches either edge of the landing.
+    native::create_touch_line_trigger(620, -870, 4090, 480, 870, 4090, 480, 100);
+    native::create_touch_line_trigger(620, -870, 4750, 480, 870, 4750, 480, 100);
+    native::create_touch_line_trigger(620, -870, 4090, 480, -870, 4750, 480, 100);
+    native::create_touch_line_trigger(620, 870, 4090, 480, 870, 4750, 480, 100);
+    native::create_touch_line_trigger(621, -985, 3960, 480, 985, 3960, 480, 100);
+    native::create_touch_line_trigger(621, -985, 4890, 480, 985, 4890, 480, 100);
+    native::create_touch_line_trigger(621, -985, 3960, 480, -985, 4890, 480, 100);
+    native::create_touch_line_trigger(621, 985, 3960, 480, 985, 4890, 480, 100);
+    native::create_confirmed_circle_trigger(606, 15, 0, 0, -510, 5410, 480, 128, 130);
+    call towers;
+    // warp01 is authored in hall coordinates at (0, 2775.7, 6.8).
+    native::set_actor_position(scenario::ActorSelector::SecondScenery, 0, -2776, 0);
+    native::set_actor_position(scenario::ActorSelector::ThirdScenery, 0, 3424, 480);
+    call pad_rings;
+    if (!native::test_event_bit(Energized)) {
+        call block;
+    };
+    // Both temple departures mark the crossing. Loading a checkpoint on
+    // the same sigil must leave the leader exactly where the player saved.
+    if (native::test_event_bit(InTransit)) {
+        native::clear_event_bit(InTransit);
+        native::disable_mapped_input();
+        if (!native::test_event_bit(Visited) && memory::i32[0x0820] == 0 && globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+            call arrival;
+            native::set_event_bit(Visited);
+        } else {
+            call receive_leader;
+        }
+        native::enable_mapped_input();
+    };
+    if (native::test_event_bit(Energized)) {
+        call power_pads;
+    } else {
+        if (memory::i32[0x0820] == 0) {
+            call gate;
+            native::spawn_enemy_actor(
+                5000, "battle/encounter-pools/martel-chamber/patrol", Temple,
+                -740, 935, 0, 90, 2, 6, 5500, "models/field/props/encounter-skull",
+                0, 0, 0, 175, 0
+            );
+            native::spawn_enemy_actor(
+                5001, "battle/encounter-pools/martel-chamber/patrol", Temple,
+                625, 3050, 240, 270, 2, 6, 5500, "models/field/props/encounter-skull",
+                0, 0, 0, 175, 0
+            );
+        } else {
+            if (native::test_event_bit(OrbWaiting)) {
+                call orb;
+                call offer_orb;
+            } else {
+                call enable_block;
+            }
+            call light_west;
+            call light_east;
+        }
+    }
+    call exploration_camera;
+    native::return_field_control(0);
+    end;
+}
+
+include "puzzles/gate.sym";
+include "puzzles/towers.sym";
+include "cutscenes/inscription.sym";
+include "pedestal.sym";
+include "camera.sym";
+include "cutscenes/arrival.sym";
+include "cutscenes/common.sym";
+include "patrol.sym";
+include "cutscenes/warden.sym";
+include "teleporters.sym";
+include "dialogue.sym";

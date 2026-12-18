@@ -1,0 +1,81 @@
+:root {
+    --content-max-width: 780px;
+    --sidebar-target-width: 312px;
+}
+
+.navy {
+    --bg: #253147;
+    --fg: #f2f1e9;
+    --links: #ffe4a3;
+    --inline-code-color: #b7e5ef;
+    --icons: #c4ccdc;
+    --sidebar-bg: #1b2537;
+    --sidebar-active: #ffdf97;
+    --sidebar-fg: #d7dfef;
+    --table-border-color: #465873;
+    --table-header-bg: #354964;
+    --table-alternate-bg: #2b3a51;
+}
+
+.light {
+    --bg: #fffdf8;
+    --fg: #253147;
+    --links: #285985;
+    --inline-code-color: #754715;
+    --sidebar-bg: #edf0f5;
+    --sidebar-active: #794712;
+    --sidebar-fg: #35465e;
+    --table-header-bg: #e2e8ef;
+    --table-alternate-bg: #f3f5f7;
+}
+
+.menu-title { color: var(--fg); font-size: 1.8rem; font-weight: 600; }
+.chapter .part-title { font-size: 1.2rem; letter-spacing: .08em; text-transform: uppercase; }
+.chapter a.active { font-weight: bold; }
+main h1 { margin-top: 1.1em; letter-spacing: -.025em; line-height: 1.2; }
+main h2 { margin-top: 1.8em; padding-bottom: .35em; border-bottom: 1px solid var(--table-border-color); }
+.content :is(p, ol, ul) { line-height: 1.65; }
+.content li + li { margin-top: .5em; }
+.content a:not(.header) { text-decoration: underline; text-underline-offset: .15em; }
+main pre code { padding: 1.6rem; line-height: 1.5; border-radius: .4rem; }
+/* Use a text label so the button needs no data URL for its icon. */
+pre > .buttons button.clip-button::before,
+pre > .buttons button.clip-button:hover::before {
+    content: "Copy";
+    font: 600 1.3rem "Open Sans", sans-serif;
+    filter: none;
+}
+main table { width: 100%; font-size: .94em; line-height: 1.5; }
+main table :is(th, td) { padding: .6em .8em; vertical-align: top; text-align: start; }
+#gel-layers {
+    margin: 2em 0;
+    padding: 1.2em;
+    border: 1px solid var(--table-border-color);
+    border-radius: .5em;
+    min-width: 0;
+}
+#gel-layers legend { font-weight: bold; padding: 0 .4em; }
+#gel-layers label { display: inline-block; font-size: .9em; margin: 0 1em 1em 0; }
+#gel-layers select {
+    display: block;
+    margin-top: .3em;
+    border: 1px solid var(--icons);
+    border-radius: .3em;
+    background: var(--bg);
+    color: var(--fg);
+    padding: .45em;
+    font: inherit;
+}
+#gel-layers tr:last-child td, #gel-layers output { font-weight: bold; }
+#gel-layers output { display: block; margin-top: 1em; }
+#gel-layers pre code { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media print {
+    #gel-layers { display: none; }
+}
+@media (max-width: 600px) {
+    main h1 { font-size: 2.6rem; }
+    main h2 { font-size: 2.1rem; }
+    .menu-title { font-size: 1.4rem; }
+    main table code { overflow-wrap: anywhere; }
+    main table :is(th, td) { padding: .45em; }
+}

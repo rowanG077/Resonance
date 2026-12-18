@@ -1,0 +1,285 @@
+{
+  "settings": "fields/settings.jsonc",
+  "parts": [
+    {
+      "mesh": "fields/martel-chamber/choir.glb",
+      "textures": [
+        "fields/martel-temple-0307/textures/part-0-texture-0.ktx2",
+        "fields/martel-temple-0307/textures/part-0-texture-1.ktx2",
+        "fields/martel-temple-0309/textures/part-0-texture-0.ktx2",
+        "fields/martel-temple-0308/textures/part-0-texture-0.ktx2",
+        "fields/thoda-geyser-0009/textures/part-2-texture-4.ktx2",
+        "fields/thoda-geyser-0009/textures/part-2-texture-5.ktx2",
+        "fields/thoda-geyser-0009/textures/part-2-texture-2.ktx2",
+        "fields/palmacosta-0054/textures/part-1-texture-0.ktx2",
+        "fields/palmacosta-0054/textures/part-0-texture-2.ktx2"
+      ],
+      "materials": [
+        {
+          "meshes": [
+            0
+          ],
+          "cull": "none",
+          "color": {
+            "texture": 0
+          }
+        },
+        {
+          "meshes": [
+            1
+          ],
+          "cull": "none",
+          "color": {
+            "texture": 1
+          }
+        },
+        {
+          "meshes": [
+            2
+          ],
+          "cull": "none",
+          "color": {
+            "texture": 2
+          }
+        },
+        {
+          "meshes": [
+            3
+          ],
+          "cull": "none"
+        },
+        {
+          "meshes": [
+            4
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            7
+          ]
+        },
+        {
+          "meshes": [
+            5
+          ],
+          "cull": "none",
+          "color": {
+            "texture": 3
+          }
+        },
+        {
+          "meshes": [
+            6
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            8
+          ],
+          "color": {
+            "texture": 4
+          }
+        },
+        {
+          "meshes": [
+            7
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            9
+          ],
+          "color": {
+            "texture": 5
+          }
+        },
+        {
+          "meshes": [
+            8
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            10
+          ],
+          "color": {
+            "texture": 6
+          }
+        },
+        {
+          "meshes": [
+            9
+          ],
+          "cull": "none",
+          "blend": true,
+          "depth_write": false,
+          "draw_order": [
+            6
+          ],
+          "color": {
+            "texture": 7
+          },
+          "multiply": {
+            "texture": 7
+          }
+        },
+        {
+          "meshes": [
+            10
+          ],
+          "cull": "none",
+          "color": {
+            "texture": 8
+          },
+          "draw_order": [
+            4
+          ]
+        }
+      ]
+    },
+    {
+      "autoplay": true,
+      "clips": [
+        {
+          "motion": "fields/martel-temple-0307/animations/part-1-motion-0.glb",
+          "slots": [
+            0
+          ]
+        }
+      ],
+      "materials": [
+        {
+          "blend": true,
+          "color": {
+            "texture": 0
+          },
+          "draw_order": [
+            65536
+          ],
+          "meshes": [
+            0
+          ],
+          "vertex_color": false
+        },
+        {
+          "blend": true,
+          "color": {
+            "texture": 0
+          },
+          "draw_order": [
+            65537
+          ],
+          "meshes": [
+            1
+          ]
+        }
+      ],
+      "mesh": "fields/martel-temple-0307/meshes/part-1.glb",
+      "resource": 10,
+      "textures": [
+        "fields/martel-temple-0307/textures/part-1-texture-0.ktx2"
+      ]
+    },
+    {
+      "autoplay": true,
+      "clips": [
+        {
+          "motion": "fields/martel-temple-0307/animations/part-1-motion-0.glb",
+          "slots": [
+            0
+          ]
+        }
+      ],
+      "materials": [
+        {
+          "blend": true,
+          "color": {
+            "texture": 0
+          },
+          "draw_order": [
+            458752
+          ],
+          "meshes": [
+            0
+          ],
+          "vertex_color": false
+        },
+        {
+          "blend": true,
+          "color": {
+            "texture": 0
+          },
+          "draw_order": [
+            458753
+          ],
+          "meshes": [
+            1
+          ]
+        }
+      ],
+      "mesh": "fields/martel-temple-0307/meshes/part-1.glb",
+      "resource": 2,
+      "textures": [
+        "fields/martel-temple-0307/textures/part-1-texture-0.ktx2"
+      ]
+    }
+  ],
+  "texture_animations": [
+    {
+      "actor": 999996,
+      "clock": "field",
+      "texture": 4,
+      "motion": {
+        "kind": "scroll",
+        "velocity": [
+          0,
+          -0.032
+        ]
+      }
+    },
+    {
+      "actor": 999996,
+      "clock": "field",
+      "texture": 5,
+      "motion": {
+        "kind": "scroll",
+        "velocity": [
+          0,
+          -0.006
+        ]
+      }
+    },
+    {
+      "actor": 999996,
+      "clock": "field",
+      "texture": 6,
+      "motion": {
+        "kind": "scroll",
+        "velocity": [
+          0,
+          -0.01
+        ]
+      }
+    },
+    {
+      "actor": 999996,
+      "clock": "effect",
+      "motion": {
+        "kind": "scroll",
+        "velocity": [
+          -0.00125,
+          -0.00125
+        ],
+        "wave": {
+          "amplitude": -0.025,
+          "degrees_per_tick": 2.0
+        }
+      },
+      "texture": 7
+    }
+  ]
+}

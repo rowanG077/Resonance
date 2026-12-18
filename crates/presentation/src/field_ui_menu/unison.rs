@@ -33,16 +33,25 @@ impl Drawing<'_> {
             .context("Unison title was not prepared")?;
         self.heading(&format!("{title} Loadout"))?;
         self.framed([16., 60., 604., 242.], true)?;
-        for (index, &id) in page
+        let mut choices = Vec::new();
+        let mut selected = None;
+        for (index, id) in page
             .party
             .formation
             .iter()
             .take(page.party_count())
             .enumerate()
         {
-            let member = usize::from(id - 1);
+            let member = page.party.member_index(id).map_err(anyhow::Error::msg)?;
             let y = 72. + index as f32 * 54.;
             if index == page.state.character {
+                selected = match page.state.focus {
+                    Focus::Loadout => page.party.members[member].unison_arte.as_ref(),
+                    Focus::List => {
+                        choices = page.arte_keys(member).collect();
+                        choices.get(page.state.row).copied()
+                    }
+                };
                 self.highlight(
                     [
                         28.,
@@ -72,6 +81,7 @@ impl Drawing<'_> {
             if page.state.focus == Focus::Loadout {
                 let name = page.party.members[member]
                     .unison_arte
+                    .as_ref()
                     .map(|id| page.data.technique_text(id).map(|t| t.name.as_str()))
                     .transpose()?
                     .unwrap_or("-");
@@ -98,8 +108,8 @@ impl Drawing<'_> {
                 self.input_hint(map, action, label, [x, 326.], right)?;
             }
         }
-        if let Some(selected) = page.selection() {
-            let description = &page.data.technique_text(selected.technique)?.description;
+        if let Some(key) = selected {
+            let description = &page.data.technique_text(key)?.description;
             for (line, text) in self
                 .wrap_notice(description, 16., 576.)?
                 .iter()
@@ -120,14 +130,13 @@ impl Drawing<'_> {
             self.plane += 2;
             self.shade([260., 64., 612., 302.]);
             self.frame([260., 64., 352., 238.])?;
-            let choices = page.techniques();
             self.text_size(
                 &format!("{}/{}", page.state.row + 1, choices.len()),
                 [276., 66.],
                 [12., 16.],
                 GOLD,
             )?;
-            for (offset, &id) in choices
+            for (offset, &key) in choices
                 .iter()
                 .skip(page.state.first)
                 .take(VISIBLE_TECHNIQUES)
@@ -138,7 +147,7 @@ impl Drawing<'_> {
                     self.highlight([272., y, 328., 24.], 255);
                 }
                 self.fitted_text(
-                    &page.data.technique_text(id)?.name,
+                    &page.data.technique_text(key)?.name,
                     [288., y],
                     [18., 22.],
                     312.,

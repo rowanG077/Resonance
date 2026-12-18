@@ -1,6 +1,6 @@
-//! Field sound banks directly into named FLAC files or editable effect recipes.
+//! Field sound banks directly into named FLACs or editable effect recipes.
 //! The shared audio mapping is assembled by the caller alongside battle speech.
-use crate::{audio_music, dol};
+use crate::{audio_music, dol, output};
 use anyhow::{Context, Result, ensure};
 use resonance_audio::{
     data::{Event, EventKind, Score, ScoreOrigin, VoiceSource},
@@ -18,7 +18,8 @@ use resonance_audio_cook::{
     bank::{Bank, Page},
     decode, instrument,
 };
-use resonance_content::library::Mappings;
+use resonance_content::sound;
+type Mappings = BTreeMap<u32, sound::Key>;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -38,6 +39,37 @@ const BANKS: [&str; 9] = [
     "se_ev06.snd",
     "se_ev07.snd",
 ];
+
+pub(crate) fn source_key(id: u16) -> Result<sound::Key> {
+    let name = EffectId::try_from(id)
+        .ok()
+        .and_then(EffectId::resource_name)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("cue-{id:04}"));
+    sound::Key::new(format!("audio/sounds/effects/{name}"))
+}
+
+fn selected_sounds(source: &Bank<'_>, selected: Option<u16>) -> Vec<u16> {
+    source
+        .sound_ids()
+        .filter(|id| selected.is_none_or(|wanted| wanted == *id))
+        .collect()
+}
+
+fn resolved_bank<'a>(
+    bytes: &'a [u8],
+    common: &Bank<'a>,
+    instruments: &Bank<'a>,
+    residents: &[Bank<'a>],
+) -> Result<Bank<'a>> {
+    let mut bank = Bank::parse(bytes)?;
+    bank.inherit_objects(common);
+    bank.inherit_objects(instruments);
+    bank.inherit_unique_objects(residents);
+    bank.inherit_samples(instruments);
+    bank.inherit_samples(common);
+    Ok(bank)
+}
 
 /// Convert the field/common effect catalogue, or one ID for a focused check.
 /// The returned targets are relative to `audio/mappings.json`.
@@ -66,44 +98,35 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
     let mut sample_paths = BTreeSet::new();
 
     for (bank_index, source) in banks.iter().enumerate() {
-        for id in source.sound_ids() {
-            if selected.is_some_and(|wanted| wanted != id) {
-                continue;
-            }
+        let ids = selected_sounds(source, selected);
+        if ids.is_empty() {
+            continue;
+        }
+        let bank = resolved_bank(&native[bank_index], &banks[0], &instruments, &banks)?;
+        for id in ids {
             ensure!(
                 !bindings.contains_key(&u32::from(id)),
                 "duplicate field effect ID {id}"
             );
-            let mut bank = Bank::parse(&native[bank_index])?;
-            bank.inherit_objects(&banks[0]);
-            bank.inherit_objects(&instruments);
-            bank.inherit_unique_objects(&banks);
-            bank.inherit_samples(&instruments);
-            bank.inherit_samples(&banks[0]);
             let loaded = prepare_sound(&bank, id, &sustains, &tables, reverbs)?;
-            let name = EffectId::try_from(id)
-                .ok()
-                .and_then(EffectId::resource_name)
-                .map(str::to_owned)
-                .unwrap_or_else(|| format!("cue-{id:04}"));
+            let key = source_key(id)?;
             let relative = if let Some(pcm) =
                 resonance_audio::effect::bake::simple_pcm(Arc::clone(&loaded))?
             {
-                if pcm.iter().all(|&s| s == 0) {
-                    let frames = u32::try_from(pcm.len() / 2)?;
-                    let relative = format!("effects/silence-{frames}-frames.json");
-                    write_json(
-                        &library.join("audio").join(&relative),
+                if pcm.iter().all(|&sample| sample == 0) {
+                    let relative = format!("{}/recipe.jsonc", key.as_str());
+                    output::json(
+                        &library.join(&relative),
                         &Definition::Silence(Silence {
-                            frames,
+                            frames: u32::try_from(pcm.len() / 2)?,
                             sample_rate: resonance_audio::SOURCE_RATE,
                         }),
                     )?;
                     relative
                 } else {
-                    let relative = format!("effects/{name}.flac");
-                    crate::output::flac(
-                        &library.join("audio").join(&relative),
+                    let relative = format!("{}/sound.flac", key.as_str());
+                    output::flac(
+                        &library.join(&relative),
                         2,
                         resonance_audio::SOURCE_RATE,
                         &[&pcm],
@@ -143,12 +166,15 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
                     let stem = old_path
                         .rsplit_once('/')
                         .map_or(old_path.as_str(), |(_, stem)| stem);
+                    let stem = stem
+                        .strip_suffix(".json")
+                        .context("native effect program name must end in .json")?;
                     // Event banks may reuse a program ID with different local
                     // samples. Keep that bank's editable program distinct.
                     let path = if bank_index == 0 {
-                        format!("audio/effects/programs/{stem}")
+                        format!("audio/effects/programs/{stem}/program.jsonc")
                     } else {
-                        format!("audio/effects/programs/event-{bank_index:02}-{stem}")
+                        format!("audio/effects/programs/event-{bank_index:02}-{stem}/program.jsonc")
                     };
                     let shared_samples = instructions.iter().filter_map(|command| {
                         if let resonance_audio::data::Command::StartSample { sample } = command {
@@ -158,7 +184,7 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
                         Ok((sample, program.samples.get(&sample)
                             .with_context(|| format!("effect {id} program {program_id} sample {sample} is missing"))?.clone()))
                     }).collect::<Result<BTreeMap<_, EditableSample>>>()?;
-                    write_json(
+                    output::json(
                         &library.join(&path),
                         &SharedProgram {
                             instructions: instructions.clone(),
@@ -172,14 +198,12 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
                         .programs
                         .insert(program_id, ProgramSource::Shared(path));
                 }
-                let relative = format!("effects/{name}.json");
-                write_json(
-                    &library.join("audio").join(&relative),
-                    &Definition::Synthesized(recipe),
-                )?;
+                let relative = format!("{}/recipe.jsonc", key.as_str());
+                output::json(&library.join(&relative), &Definition::Synthesized(recipe))?;
                 relative
             };
-            bindings.insert(u32::from(id), relative);
+            output::resource(library, &key, &sound::Definition::Effect { file: relative })?;
+            bindings.insert(u32::from(id), key);
         }
     }
     if let Some(id) = selected {
@@ -194,12 +218,12 @@ pub fn cook_effects(root: &Path, library: &Path, selected: Option<u16>) -> Resul
             bindings.len()
         );
     }
-    Mappings::new(bindings)
+    Ok(bindings)
 }
 
 /// Convert the SND battle voice cues. These are distinct from streamed AFS
 /// speech, although both live under the same human-readable speech directory.
-/// Unused native cue slots all select one shared silence definition.
+/// Unused native cue slots preserve their silent playback clocks.
 pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> Result<Mappings> {
     let disc = root.join("disc1");
     let exe = fs::read(disc.join("sys/main.dol"))?;
@@ -230,68 +254,78 @@ pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> R
     let sustains = audio_music::sustains(&exe)?;
     let tables = audio_music::tables(&exe)?;
     let reverbs = audio_music::reverbs(&exe, 1)?;
-    let names: BTreeMap<u16, String> = serde_json::from_str(include_str!("battle-cue-names.json"))?;
-    let samples: BTreeMap<String, String> =
-        serde_json::from_str(include_str!("battle-sample-names.json"))?;
-    ensure!(
-        names.len() == 741 && samples.len() == 640,
-        "incomplete battle cue names"
-    );
+    let names = crate::audio_speech::BattleNames::read()?;
+    // A few SND labels describe a different utterance from the corresponding AFS slot.
+    let cue_names: BTreeMap<u16, String> =
+        serde_json::from_str(include_str!("battle-cue-names.json"))?;
     let mut bindings = BTreeMap::new();
     let mut missing = Vec::new();
+    let mut named_cues = BTreeSet::new();
     let mut sample_paths = BTreeSet::new();
+    let mut sample_owners = BTreeMap::new();
     for (index, source) in banks.iter().enumerate() {
         let group = source.group()?;
         ensure!(
             group == 10 + index as u16,
             "unexpected battle voice group {group}"
         );
-        let ids = source
-            .sound_ids()
-            .filter(|id| selected.is_none_or(|wanted| wanted == *id))
-            .collect::<Vec<_>>();
+        let ids = selected_sounds(source, selected);
         if ids.is_empty() {
             continue;
         }
-        let mut bank = Bank::parse(&native[index])?;
-        bank.inherit_objects(&common);
-        bank.inherit_objects(&instruments);
-        bank.inherit_unique_objects(&banks[9..]);
-        bank.inherit_samples(&instruments);
-        bank.inherit_samples(&common);
+        let mut bank = resolved_bank(&native[index], &common, &instruments, &banks[9..])?;
         if group >= 19 {
             bank = bank.with_sample_payload(&payloads[usize::from(group - 19)]);
         }
         for id in ids {
-            let relative = if let Some(name) = names.get(&id) {
+            let sound = bank.sound(id)?;
+            // Two silent cues and seven absent macros have dedicated unused selectors.
+            let unused =
+                sound.object == 1602 || matches!(id, 501 | 2158..=2162 | 2166 | 2167 | 2242);
+            let (key, relative) = if !unused {
+                // Native actor voice selectors address either the AFS slot or its SND cue.
+                // The AFS recording can have an alternate label; it keeps its own media.
+                let slot = id
+                    .checked_sub(crate::battle_audio::VOICE_CUE_BASE)
+                    .context("battle cue precedes voice selectors")?;
+                // The SND header numbers the same actor banks starting at group 10.
+                let stream = names.line(u32::from(slot), group - 9)?;
+                let name = cue_names.get(&id).map_or_else(
+                    || stream.strip_suffix("-alternate").unwrap_or(&stream),
+                    String::as_str,
+                );
+                let key = sound::Key::new(format!("audio/sounds/battle/{name}"))?;
+                ensure!(
+                    named_cues.insert(key.clone()),
+                    "duplicate battle cue owner {key}"
+                );
                 let loaded = prepare_sound(&bank, id, &sustains, &tables, reverbs)
                     .with_context(|| format!("battle voice cue {id} ({name})"))?;
                 if let Some(pcm) = resonance_audio::effect::bake::simple_pcm(Arc::clone(&loaded))? {
-                    let relative = format!("speech/battle/{name}.flac");
-                    crate::output::flac(
-                        &library.join("audio").join(&relative),
+                    let relative = format!("{}/sound.flac", key.as_str());
+                    output::flac(
+                        &library.join(&relative),
                         2,
                         resonance_audio::SOURCE_RATE,
                         &[&pcm],
                     )?;
-                    relative
+                    (key, relative)
                 } else {
                     let mut editable_samples = BTreeMap::new();
+                    let path = format!("audio/speech/battle/{name}.flac");
                     for (&sample_id, sample) in &loaded.resources().samples {
-                        let key = format!("{group}:{sample_id}");
-                        let path = if sample
-                            .pcm
-                            .iter()
-                            .chain(&sample.loop_pcm)
-                            .all(|&value| value == 0)
-                        {
-                            ""
-                        } else {
-                            samples.get(&key).with_context(|| {
-                                format!("battle cue {id} sample {sample_id} lacks a name")
-                            })?
-                        };
-                        let binding = write_sample(library, path, sample, &mut sample_paths)?;
+                        if !silent(sample) {
+                            if let Some(other) = sample_owners.insert((group, sample_id), id) {
+                                anyhow::bail!(
+                                    "battle cues {other} and {id} share native sample {group}:{sample_id}"
+                                );
+                            }
+                            ensure!(
+                                !sample_paths.contains(&path),
+                                "battle cue {id} selects multiple audible samples"
+                            );
+                        }
+                        let binding = write_sample(library, &path, sample, &mut sample_paths)?;
                         editable_samples.insert(sample_id, binding);
                     }
                     let program = Program {
@@ -301,49 +335,58 @@ pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> R
                         tables: tables.clone(),
                         reverbs: None,
                     };
-                    let relative = format!("speech/battle/{name}.json");
-                    write_json(
-                        &library.join("audio").join(&relative),
+                    let relative = format!("{}/recipe.jsonc", key.as_str());
+                    output::json(
+                        &library.join(&relative),
                         &Definition::Synthesized(Recipe::from_program(&program)?),
                     )?;
-                    relative
+                    (key, relative)
                 }
-            } else {
-                let sound = bank.sound(id)?;
-                if sound.object != 1602 {
-                    if let Err(error) =
-                        bank.object(resonance_audio_cook::bank::ObjectKind::Macro, sound.object)
-                    {
-                        if selected.is_some() {
-                            return Err(error)
-                                .with_context(|| format!("battle cue {id} has no source"));
-                        }
-                        missing.push(id);
-                        continue;
+            } else if sound.object != 1602 {
+                if let Err(error) =
+                    bank.object(resonance_audio_cook::bank::ObjectKind::Macro, sound.object)
+                {
+                    if selected.is_some() {
+                        return Err(error)
+                            .with_context(|| format!("battle cue {id} has no source"));
                     }
-                    let loaded = prepare_sound(&bank, id, &sustains, &tables, reverbs)?;
-                    let pcm = resonance_audio::effect::bake::simple_pcm(loaded)
-                        .with_context(|| format!("verify empty battle cue {id}"))?
-                        .with_context(|| {
-                            format!("unnamed battle cue {id} is not simple silence")
-                        })?;
-                    ensure!(
-                        pcm.len() == 320 * 2 && pcm.iter().all(|&value| value == 0),
-                        "unnamed battle cue {id} is not silent"
-                    );
+                    missing.push(id);
+                    continue;
                 }
-                let relative = "effects/silence-320-frames.json".to_owned();
-                write_json(
-                    &library.join("audio").join(&relative),
+                let loaded = prepare_sound(&bank, id, &sustains, &tables, reverbs)?;
+                let pcm =
+                    resonance_audio::effect::bake::simple_pcm(loaded)?.with_context(|| {
+                        format!("unnamed battle cue {id} is not a native placeholder")
+                    })?;
+                ensure!(
+                    pcm.len() == 320 * 2 && pcm.iter().all(|&value| value == 0),
+                    "unnamed battle cue {id} is not silent"
+                );
+                let key = sound::Key::new(format!("audio/sounds/battle/unused-cue-{id}"))?;
+                let path = format!("{}/recipe.jsonc", key.as_str());
+                output::json(
+                    &library.join(&path),
                     &Definition::Silence(Silence {
                         frames: 320,
-                        sample_rate: 32028,
+                        sample_rate: resonance_audio::SOURCE_RATE,
                     }),
                 )?;
-                relative
+                (key, path)
+            } else {
+                let key = sound::Key::new("audio/sounds/battle/native-unused")?;
+                let path = format!("{}/recipe.jsonc", key.as_str());
+                output::json(
+                    &library.join(&path),
+                    &Definition::Silence(Silence {
+                        frames: 320,
+                        sample_rate: resonance_audio::SOURCE_RATE,
+                    }),
+                )?;
+                (key, path)
             };
+            output::resource(library, &key, &sound::Definition::Effect { file: relative })?;
             ensure!(
-                bindings.insert(u32::from(id), relative).is_none(),
+                bindings.insert(u32::from(id), key).is_none(),
                 "duplicate battle cue {id}"
             );
         }
@@ -360,6 +403,10 @@ pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> R
             bindings.len(),
             missing.len()
         );
+        ensure!(
+            named_cues.len() == 741 && sample_owners.len() == 640,
+            "incomplete native battle cue or sample owners"
+        );
         for id in missing {
             // v_52_corp21.snd has absent macros and zero-filled placeholder samples.
             if !matches!(id, 2158..=2162 | 2166 | 2167) {
@@ -367,7 +414,7 @@ pub fn cook_battle_cues(root: &Path, library: &Path, selected: Option<u16>) -> R
             }
         }
     }
-    Mappings::new(bindings)
+    Ok(bindings)
 }
 
 fn battle_payloads(disc: &Path) -> Result<Vec<Vec<u8>>> {
@@ -388,8 +435,10 @@ fn battle_payloads(disc: &Path) -> Result<Vec<Vec<u8>>> {
     let mut offsets = usual
         .get(start..end)
         .context("battle sample directory exceeds source")?
-        .chunks_exact(4)
-        .map(|row| u32::from_be_bytes(row.try_into().unwrap()) as usize)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|row| u32::from_be_bytes(*row) as usize)
         .collect::<Vec<_>>();
     let last = offsets
         .iter()
@@ -445,18 +494,21 @@ fn prepare_sound(
     )?))
 }
 
+fn silent(sample: &resonance_audio::sample::Sample) -> bool {
+    sample
+        .pcm
+        .iter()
+        .chain(&sample.loop_pcm)
+        .all(|&value| value == 0)
+}
+
 fn write_sample(
     library: &Path,
     path: &str,
     sample: &resonance_audio::sample::Sample,
     written: &mut BTreeSet<String>,
 ) -> Result<EditableSample> {
-    if sample
-        .pcm
-        .iter()
-        .chain(&sample.loop_pcm)
-        .all(|&value| value == 0)
-    {
+    if silent(sample) {
         return Ok(EditableSample {
             path: String::new(),
             silence: Some(SampleSilence {
@@ -469,7 +521,7 @@ fn write_sample(
         });
     }
     if written.insert(path.to_owned()) {
-        crate::output::flac(
+        output::flac(
             &library.join(path),
             1,
             u32::from(sample.rate),
@@ -504,8 +556,4 @@ fn score(id: u16, notes: Vec<resonance_audio::data::Note>) -> Score {
         }],
         loop_events: Vec::new(),
     }
-}
-
-fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
-    crate::output::write(path, &resonance_asset_writer::json::encode(value)?)
 }

@@ -6,9 +6,9 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 
-pub const PATH: &str = "ui/credits/credits.json";
+pub const PATH: &str = "ui/credits/credits.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Recording {
     pub path: String,
@@ -16,7 +16,7 @@ pub struct Recording {
     pub sample_rate: Option<u32>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub style: Style,
@@ -28,7 +28,7 @@ pub struct Definition {
 
 /// Text advances one normal line after its last line. Images do not advance;
 /// an explicit gap positions the following block. All distances are pixels.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Block {
     Text {
@@ -49,7 +49,17 @@ pub enum Block {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Alignment {
     #[default]
@@ -152,14 +162,13 @@ impl Definition {
 
 pub fn capture(snapshot: &mut Snapshot, cancelled: &impl Fn() -> bool) -> Result<()> {
     ensure!(!cancelled(), "credits preparation cancelled");
-    let definition: Definition = snapshot.json(PATH, preparation::JSON_LIMIT)?;
+    let definition = snapshot.document_arc::<Definition>(PATH)?;
     let manifest = definition.prepare(|path| {
         ensure!(!cancelled(), "credits preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)
     })?;
-    let dialogue: crate::font::DialogueArt =
-        snapshot.json("ui/dialogue.json", preparation::JSON_LIMIT)?;
-    dialogue.validate()?;
+    let dialogue =
+        snapshot.document_arc::<crate::font::DialogueArt>(crate::font::DialogueArt::PATH)?;
     let font = preparation::font(snapshot, &dialogue.font)?;
     for operation in &manifest.program.operations {
         if let Operation::Text { text } = operation {

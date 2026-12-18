@@ -17,7 +17,7 @@ fn source(exe: &[u8], files: &Path, id: usize) -> Result<Vec<u8>> {
     native_archive::read_named(files, &filename)
 }
 
-pub fn cook_ending(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let disc = extracted.join("disc1");
     let files = disc.join("files");
     let exe = fs::read(disc.join("sys/main.dol"))?;
@@ -48,8 +48,14 @@ pub fn cook_ending(extracted: &Path, library: &Path) -> Result<()> {
             resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?,
         ));
     }
-    for (relative, bytes) in output {
-        crate::output::write(&library.join(relative), &bytes)?;
-    }
-    crate::output::json(&library.join("ui/ending/fin.json"), &fin)
+    output.push((
+        "ui/ending/fin.jsonc".into(),
+        resonance_asset_writer::json::encode(&fin)?,
+    ));
+    crate::output::clear_scopes(
+        library,
+        &[extracted],
+        &[crate::output::Scope::Tree("ui/ending")],
+    )?;
+    crate::output::write_files(library, output)
 }

@@ -4,8 +4,8 @@ use crate::menu::techniques::{
     BattlePage, Context, Edit, EditResult, Page, Step, TargetKind, Tech, Visit,
 };
 use anyhow::{Context as _, Result, ensure};
-use resonance_battle::TechniqueId;
 use resonance_battle::{ActorId, Battle, BattlePhase, Control};
+use symphonia_constants::ServiceCue;
 
 impl Candidate {
     pub(in crate::battle) fn show_or_cycle_control_mode(
@@ -42,12 +42,14 @@ impl Candidate {
         )
     }
 
-    pub(in crate::battle) fn tech_actor(setup: &Setup, character: usize) -> Result<ActorId> {
-        let character = Character::from_index(character)?;
+    pub(in crate::battle) fn tech_actor(
+        setup: &Setup,
+        character: &CharacterKey,
+    ) -> Result<ActorId> {
         setup
             .actors
             .iter()
-            .find(|&&(_, saved)| saved == character)
+            .find(|(_, saved)| saved == character)
             .map(|&(actor, _)| actor)
             .context("Tech character has no live actor")
     }
@@ -93,25 +95,35 @@ impl Candidate {
 
     pub(super) fn apply_tech_edit(
         setup: &Setup,
+        session: &SessionData,
         battle: &mut Battle,
         party: &mut resonance_events::party::Party,
         edit: Edit,
     ) -> Result<EditResult> {
         match edit {
             Edit::Unison { member, technique } => {
-                let actor = Self::tech_actor(setup, member)?;
                 let target = party
                     .members
                     .get_mut(member)
                     .context("Unknown Unison character")?;
                 ensure!(
-                    technique.is_none_or(|id| target.techniques.contains(&id)),
+                    technique
+                        .as_ref()
+                        .is_none_or(|id| target.techniques.contains(id)),
                     "Unison arte is not learned"
                 );
-                let live = battle.prepare_unison_arte(actor, technique.map(TechniqueId))?;
+                let id = technique
+                    .as_ref()
+                    .map(|key| Self::technique_id(session, key))
+                    .transpose()?;
+                match Self::tech_actor(setup, &target.character) {
+                    Ok(actor) => battle.prepare_unison_arte(actor, id)?.commit(),
+                    // Clearing a reserve only changes the saved loadout.
+                    Err(_) if id.is_none() => {}
+                    Err(error) => return Err(error),
+                }
                 let changed = target.unison_arte != technique;
                 target.unison_arte = technique;
-                live.commit();
                 Ok(EditResult { changed, cue: None })
             }
             Edit::RemoveBinding { member, technique } => {
@@ -131,7 +143,7 @@ impl Candidate {
                     slot < party.formation.len().min(4) && value < 3,
                     "invalid Tech control edit"
                 );
-                let actor = Self::tech_actor(setup, usize::from(party.formation[slot] - 1))?;
+                let actor = Self::tech_actor(setup, &party.formation[slot])?;
                 let mode = match value {
                     0 => Control::Manual,
                     1 => Control::SemiAuto,
@@ -148,16 +160,26 @@ impl Candidate {
                 selected,
             } => {
                 ensure!(slot < 6, "invalid Tech shortcut slot");
-                let owner = Self::tech_actor(setup, member)?;
+                let owner_key = party
+                    .members
+                    .get(member)
+                    .context("Tech owner is missing")?
+                    .character
+                    .clone();
+                let owner = Self::tech_actor(setup, &owner_key)?;
                 if slot < 4 {
                     let replacement = selected
+                        .as_ref()
                         .map(|shortcut| -> Result<_> {
                             ensure!(
-                                shortcut.character == member,
+                                shortcut.character == owner_key,
                                 "player shortcut must keep its owner"
                             );
                             battle
-                                .prepared_technique(owner, TechniqueId(shortcut.technique))
+                                .prepared_technique(
+                                    owner,
+                                    Self::technique_id(session, &shortcut.technique)?,
+                                )
                                 .map(|entry| entry.action)
                                 .context("Tech shortcut action is not prepared")
                         })
@@ -174,10 +196,14 @@ impl Candidate {
                     Ok(EditResult { changed, cue: None })
                 } else {
                     let replacement = selected
+                        .as_ref()
                         .map(|shortcut| -> Result<_> {
-                            let actor = Self::tech_actor(setup, shortcut.character)?;
+                            let actor = Self::tech_actor(setup, &shortcut.character)?;
                             let entry = battle
-                                .prepared_technique(actor, TechniqueId(shortcut.technique))
+                                .prepared_technique(
+                                    actor,
+                                    Self::technique_id(session, &shortcut.technique)?,
+                                )
                                 .context("Tech assist action is not prepared")?;
                             Ok((actor, entry.action))
                         })
@@ -205,9 +231,16 @@ impl Candidate {
                 );
                 let changed = target.disabled_techniques.contains(&technique) == enabled;
                 if changed {
-                    let actor = Self::tech_actor(setup, member)?;
+                    let actor = Self::tech_actor(
+                        setup,
+                        &party
+                            .members
+                            .get(member)
+                            .context("Tech owner is missing")?
+                            .character,
+                    )?;
                     let action = battle
-                        .prepared_technique(actor, TechniqueId(technique))
+                        .prepared_technique(actor, Self::technique_id(session, &technique)?)
                         .context("Tech enabled action is not prepared")?
                         .action;
                     battle.set_technique_enabled(actor, action, enabled)?;
@@ -259,9 +292,10 @@ impl Candidate {
             Step::Edit(edit) => {
                 let result = Self::apply_tech_edit(
                     &self.setup,
+                    &self.session,
                     battle,
                     self.menu_party.as_mut().context("Tech page has no party")?,
-                    edit,
+                    edit.clone(),
                 )?;
                 self.publish_menu_edits();
                 page.state.finish_edit(
@@ -278,12 +312,21 @@ impl Candidate {
                 )
             }
         };
-        if let Some(exit) = visit.exit
-            && let Some(technique) = exit.technique
+        if let Some(exit) = &visit.exit
+            && let Some(technique) = &exit.technique
         {
-            let actor = Self::tech_actor(&self.setup, exit.member)?;
+            let actor = Self::tech_actor(
+                &self.setup,
+                &self
+                    .menu_party()
+                    .members
+                    .get(exit.member)
+                    .context("Tech owner is missing")?
+                    .character,
+            )?;
+            let technique = Self::technique_id(&self.session, technique)?;
             let prepared = *battle
-                .prepared_technique(actor, TechniqueId(technique))
+                .prepared_technique(actor, technique)
                 .context("Tech queue action is not prepared")?;
             let accepted = match prepared.capabilities.target {
                 TargetKind::Enemy => battle.technique_queue_admitted(actor, prepared.action),
@@ -312,7 +355,7 @@ impl Candidate {
             if !accepted {
                 page.state.focus = focus;
                 return Ok(Visit {
-                    cue: Some(4),
+                    cue: Some(ServiceCue::Error),
                     changed: false,
                     exit: None,
                 });

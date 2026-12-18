@@ -258,6 +258,7 @@ mod tests {
             ))
             .id();
         world.entity_mut(root).insert(super::super::Instance {
+            resource: None,
             model: super::super::Model::Actor(1),
             part: 0,
             landmark: None,

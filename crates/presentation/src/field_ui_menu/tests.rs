@@ -4,19 +4,8 @@ use super::*;
 #[test]
 #[ignore = "requires cooked menus; verifies catalogue model and control draw ordering"]
 fn monster_preview_overlays_page_content_but_keeps_rank_cursor_and_loading_visible() -> Result<()> {
-    use resonance_content::{library::Library, model_preview::document, preparation};
-    let mut fixture = Fixture::load()?;
-    let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
-    let mut snapshot = Library::open(std::path::Path::new(&root), &[])?.snapshot();
-    let catalogue = snapshot.json(
-        resonance_content::menu_data::MONSTER_BOOK_PATH,
-        preparation::JSON_LIMIT,
-    )?;
-    let (catalogue, _) =
-        document::expand_catalogue(catalogue, |p| snapshot.read(p, preparation::JSON_LIMIT))?;
-    std::sync::Arc::make_mut(&mut fixture.data)
-        .presentation
-        .monsters = Some(serde_json::from_value(catalogue)?);
+    let fixture = Fixture::load()?;
+    let monster = fixture.native_key::<resonance_content::monster::Monster>(187)?;
     let mut menu = fixture.field_menu();
     menu.page = Page::Monsters;
     menu.checkpoint
@@ -25,7 +14,7 @@ fn monster_preview_overlays_page_content_but_keeps_rank_cursor_and_loading_visib
         .progress_mut()
         .party
         .monsters = [(
-        187,
+        monster,
         resonance_events::party::MonsterKnowledge {
             seen: true,
             scanned: true,
@@ -45,7 +34,7 @@ fn monster_preview_overlays_page_content_but_keeps_rank_cursor_and_loading_visib
         let (mut page, mut controls, mut loading, mut cursor) = (0, 0, 0, 0);
         for ((plane, role, _), batch) in &drawing.batches {
             let depth = DepthBand::Field.at(*plane, role.depth());
-            for quad in batch.positions.chunks_exact(4) {
+            for quad in batch.positions.as_chunks::<4>().0 {
                 let [x, y] = [quad[0][0] + 320., (240. - quad[0][1]) * 448. / 480.];
                 if *role == DrawRole::Cursor {
                     assert!(depth > preview);
@@ -71,40 +60,48 @@ fn monster_preview_overlays_page_content_but_keeps_rank_cursor_and_loading_visib
 #[test]
 #[ignore = "requires cooked menus; verifies equipped costume markers and story defaults"]
 fn status_costume_selector_distinguishes_default_owned_and_unavailable_outfits() -> Result<()> {
-    use resonance_game::menu::status::Focus;
+    use resonance_game::menu::status::{Choice, Focus};
     let fixture = Fixture::load()?;
-    for (character, angel_progress, recovered, default) in [
-        (0, 0, false, 0),
+    for (original, angel_progress, recovered, default) in [
         (1, 0, false, 0),
-        (1, 1000, false, 3),
-        (6, 0, false, 3),
-        (6, 0, true, 0),
+        (2, 0, false, 0),
+        (2, 1000, false, 3),
+        (7, 0, false, 3),
+        (7, 0, true, 0),
     ] {
-        let costume_title = fixture.data.titles[character]
+        let owner = fixture.native_key::<resonance_content::characters::Entry>(original)?;
+        let character = fixture
+            .party
+            .member_index(&owner)
+            .map_err(anyhow::Error::msg)?;
+        let costume = fixture.native_costume(&owner, 2)?;
+        let default = fixture.native_costume(&owner, default)?;
+        let costume_title = fixture
+            .data
+            .titles
             .iter()
-            .position(|title| {
-                title.costume == Some(resonance_content::menu_data::Costume::Variant2)
-            })
-            .context("fixture has no variant 2 title")? as u8
-            + 1;
+            .find(|(_, title)| title.character == owner && title.costume.as_ref() == Some(&costume))
+            .map(|(key, _)| key.clone())
+            .context("fixture has no variant 2 title")?;
         let mut menu = fixture.field_menu();
         menu.page = Page::Status;
         menu.status.focus = Focus::Costume;
         let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
-        progress.party.formation = vec![character as u8 + 1];
-        progress.party.field_leader = character as u8 + 1;
+        progress.party.formation = vec![owner.clone()];
+        progress.party.field_leader = Some(owner.clone());
         progress.script_globals[usize::from(resonance_content::appearance::ANGEL_PROGRESS / 4)] =
             angel_progress;
         if recovered {
             progress.event_flags.insert(28);
         }
         let member = &mut progress.party.members[character];
-        member.titles = [1].into();
-        member.costume = 2;
+        member.title = fixture.session.characters[&owner].title.clone();
+        member.titles = [member.title.clone()].into();
+        member.costume = costume.clone();
         progress.party.validate(&fixture.session)?;
         assert_eq!(
             menu.status_choices(),
-            (vec![0], None),
+            (vec![Choice::Default], None),
             "unowned outfit must not mark Default equipped"
         );
 
@@ -112,20 +109,26 @@ fn status_costume_selector_distinguishes_default_owned_and_unavailable_outfits()
         progress.party.members[character].costume = default;
         assert_eq!(
             menu.status_choices(),
-            (vec![0], Some(0)),
+            (vec![Choice::Default], Some(Choice::Default)),
             "story default must be marked equipped"
         );
 
         let progress = menu.checkpoint.as_mut().unwrap().progress_mut();
         let member = &mut progress.party.members[character];
-        member.titles.insert(costume_title);
-        member.costume = 2;
+        member.titles.insert(costume_title.clone());
+        member.costume = costume;
         assert_eq!(
             menu.status_choices(),
-            (vec![0, costume_title], Some(costume_title))
+            (
+                vec![Choice::Default, Choice::Title(costume_title.clone())],
+                Some(Choice::Title(costume_title))
+            )
         );
         menu.status.focus = Focus::Title;
-        assert_eq!(menu.status_choices().1, Some(menu.member().title));
+        assert_eq!(
+            menu.status_choices().1,
+            Some(Choice::Title(menu.member().title.clone()))
+        );
     }
     Ok(())
 }
@@ -137,9 +140,11 @@ fn status_effects_keep_previous_capacity_and_complete_rows_inside_the_panel() ->
     use resonance_events::party::{Poison, StatBuff::*};
     let mut fixture = Fixture::load()?;
     let member = &mut fixture.party.members[0];
-    let weapon = usize::from(member.equipment[0]);
-    assert_ne!(weapon, 0);
-    member.equipment[1..].fill(0);
+    let weapon = member.equipment[0]
+        .clone()
+        .context("fixture weapon is missing")?;
+    assert!(fixture.session.items.contains_key(&weapon));
+    member.equipment[1..].fill(None);
     member.hp = 0;
     member.ailments.poison = Poison::Both;
     member.ailments.paralysis = true;
@@ -159,7 +164,11 @@ fn status_effects_keep_previous_capacity_and_complete_rows_inside_the_panel() ->
     .into();
     fixture.party.validate(&fixture.session)?;
     for resistance_count in 0usize..=8 {
-        let properties = &mut std::sync::Arc::make_mut(&mut fixture.data).items[weapon].properties;
+        let properties = &mut std::sync::Arc::make_mut(&mut fixture.data)
+            .items
+            .get_mut(&weapon)
+            .context("fixture weapon is missing")?
+            .properties;
         properties.descriptions.clear();
         properties.resistance = Element::ALL
             .into_iter()
@@ -175,7 +184,7 @@ fn status_effects_keep_previous_capacity_and_complete_rows_inside_the_panel() ->
         let start = 162 + resistance_count.max(1).div_ceil(2) * 26;
         for ((plane, role, _), batch) in &drawing.batches {
             if *plane == 2 && *role == DrawRole::Text {
-                for quad in batch.positions.chunks_exact(4) {
+                for quad in batch.positions.as_chunks::<4>().0 {
                     let top = ((240. - quad[0][1]) * 448. / 480.).round() as usize;
                     if top >= start {
                         rows.insert(top);
@@ -204,12 +213,17 @@ fn status_effects_keep_previous_capacity_and_complete_rows_inside_the_panel() ->
 fn status_titles_and_costumes_draw_with_numeric_growth_and_fit_the_panels() -> Result<()> {
     use resonance_game::menu::status::{Focus, VISIBLE_TITLES};
     let mut fixture = Fixture::load()?;
-    let costume_title = fixture.data.titles[0]
+    let owner = fixture.party.members[0].character.clone();
+    let costume = fixture.native_costume(&owner, 2)?;
+    let default = fixture.native_costume(&owner, 0)?;
+    let costume_title = fixture
+        .data
+        .titles
         .iter()
-        .position(|title| title.costume == Some(resonance_content::menu_data::Costume::Variant2))
-        .context("fixture has no variant 2 title")? as u8
-        + 1;
-    fixture.party.members[0].costume = 2;
+        .find(|(_, title)| title.character == owner && title.costume.as_ref() == Some(&costume))
+        .map(|(key, _)| key.clone())
+        .context("fixture has no variant 2 title")?;
+    fixture.party.members[0].costume = costume;
     let status_drawing = |fixture: &Fixture| -> Result<_> {
         let mut menu = fixture.field_menu();
         menu.page = Page::Status;
@@ -223,16 +237,23 @@ fn status_titles_and_costumes_draw_with_numeric_growth_and_fit_the_panels() -> R
         before == status_drawing(&fixture)?,
         "learning an outfit's title must not change the current outfit caption"
     );
-    fixture.party.members[0].costume = 0;
-    for (index, member) in fixture.party.members.iter_mut().enumerate() {
-        member.titles = (1..=fixture.data.titles[index].len() as u8).collect();
+    fixture.party.members[0].costume = default;
+    for member in &mut fixture.party.members {
+        member.titles = fixture
+            .data
+            .titles
+            .iter()
+            .filter(|(_, title)| title.character == member.character)
+            .map(|(key, _)| key.clone())
+            .collect();
     }
     let mut count = 0;
     for index in 0..9 {
         let mut menu = fixture.field_menu();
         let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
-        party.formation = vec![index as u8 + 1];
-        party.field_leader = index as u8 + 1;
+        let character = party.members[index].character.clone();
+        party.formation = vec![character.clone()];
+        party.field_leader = Some(character);
         menu.page = Page::Status;
         for details in [false, true] {
             menu.status.details = details;
@@ -306,10 +327,16 @@ fn status_titles_and_costumes_draw_with_numeric_growth_and_fit_the_panels() -> R
 fn world_map_draws_shared_location_names_positions_and_visibility() -> Result<()> {
     let mut fixture = Fixture::load()?;
     fixture.party.travel.visited_locations =
-        fixture.data.world_map.locations.keys().copied().collect();
+        fixture.data.world_map.locations.keys().cloned().collect();
+    let iselia = fixture.native_key::<resonance_content::overworld::landmarks::Landmark>(2)?;
+    let meltokio = fixture.native_key::<resonance_content::overworld::landmarks::Landmark>(257)?;
     let mut count = 0;
     for world in 0..2 {
-        fixture.party.travel.current_location = Some(if world == 0 { 2 } else { 257 });
+        fixture.party.travel.current_location = Some(if world == 0 {
+            iselia.clone()
+        } else {
+            meltokio.clone()
+        });
         let mut menu = fixture.field_menu();
         menu.page = Page::WorldMap;
         menu.world_map.world = world;
@@ -317,11 +344,11 @@ fn world_map_draws_shared_location_names_positions_and_visibility() -> Result<()
         fixture.drawing(15).world_map(&menu)?;
     }
     assert_eq!(count, 55);
-    fixture.party.travel.current_location = Some(2);
+    fixture.party.travel.current_location = Some(iselia.clone());
     let entry = std::sync::Arc::make_mut(&mut fixture.data)
         .world_map
         .locations
-        .get_mut(&2)
+        .get_mut(&iselia)
         .unwrap();
     entry.name = "Renamed Iselia".into();
     entry.position = [5000., 6000.];
@@ -329,7 +356,7 @@ fn world_map_draws_shared_location_names_positions_and_visibility() -> Result<()
     assert_eq!(
         menu.map_locations()
             .iter()
-            .find(|(id, _)| *id == 2)
+            .find(|(id, _)| id == &iselia)
             .unwrap()
             .1
             .map_point(),
@@ -339,16 +366,16 @@ fn world_map_draws_shared_location_names_positions_and_visibility() -> Result<()
     std::sync::Arc::make_mut(&mut fixture.data)
         .world_map
         .locations
-        .get_mut(&2)
+        .get_mut(&iselia)
         .unwrap()
         .map_listed = false;
     let menu = fixture.field_menu();
-    assert!(menu.map_locations().iter().all(|(id, _)| *id != 2));
+    assert!(menu.map_locations().iter().all(|(id, _)| id != &iselia));
     fixture.drawing(15).world_map(&menu)?; // The current-location cursor still uses its shared position.
     std::sync::Arc::make_mut(&mut fixture.data)
         .world_map
         .locations
-        .get_mut(&2)
+        .get_mut(&iselia)
         .unwrap()
         .position = [-400., 6000.];
     assert!(
@@ -505,15 +532,8 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
         .unwrap()
         .details
         .push('🙂');
-    for (id, tech) in data
-        .presentation
-        .techniques
-        .as_mut()
-        .unwrap()
-        .iter_mut()
-        .enumerate()
-    {
-        if id != usize::from(selected)
+    for (id, tech) in data.presentation.techniques.as_mut().unwrap().iter_mut() {
+        if id != &selected
             && let Some(tech) = tech
         {
             tech.description.push('🙂');
@@ -587,7 +607,7 @@ fn optional_battle_menu_text_is_admitted_when_drawn() -> Result<()> {
             .page(&fixture.party, &fixture.session, &fixture.data)
             .techniques()
             .iter()
-            .position(|&id| id != selected)
+            .position(|&id| fixture.data.arte_ui_key(id) != Some(&selected))
             .unwrap(),
         ..unison
     };
@@ -830,7 +850,7 @@ fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
     artwork.animation.trail.slots(0, [0, 0]);
     let mut cursor = |page: BattlePage<'_>, fraction: Option<f32>, tick| -> Result<Batch> {
         artwork.render_battle_page(
-            page,
+            page.clone(),
             fraction.map(|a| (page, a)),
             &fixture.font,
             &fixture.dialogue,
@@ -867,7 +887,6 @@ fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
             party: &fixture.party,
             session: &fixture.session,
             data: &fixture.data,
-            names: &fixture.data.initial_names,
             character: 0,
             stats: Default::default(),
             battle: None,
@@ -879,7 +898,7 @@ fn battle_menu_cursors_stay_visible_and_repeatable() -> Result<()> {
     let tech = BattlePage::Tech(menu.tech_page());
     for tick in 1..10 {
         assert!(
-            cursor(tech, Some(0.5), tick)? == cursor(tech, Some(0.5), tick)?,
+            cursor(tech.clone(), Some(0.5), tick)? == cursor(tech.clone(), Some(0.5), tick)?,
             "cursor changed on repeated draw of tick {tick}"
         );
     }
@@ -899,7 +918,7 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
     let id = healthy
         .items
         .iter()
-        .position(|item| {
+        .find(|(_, item)| {
             matches!(
                 item.field_use,
                 Some(ItemUse::Recover {
@@ -909,7 +928,14 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
                 })
             )
         })
-        .context("fixture has no party healing item")? as u16;
+        .map(|(key, _)| key.clone())
+        .context("fixture has no party healing item")?;
+    let original_document = fixture
+        .files
+        .document::<resonance_content::menu_data::document::Presentation>(
+            resonance_content::menu_data::PRESENTATION_PATH,
+        )?
+        .clone();
     for prompt in [
         serde_json::Value::Null,
         serde_json::Value::Bool(false),
@@ -917,37 +943,44 @@ fn serialized_item_prompts_fail_on_selection_and_recover_without_panicking() -> 
         serde_json::json!([{"button":"unknown"}]),
         serde_json::json!([{"color":"unknown"},"Use"]),
     ] {
-        let mut document: serde_json::Value = fixture
-            .files
-            .json(resonance_content::menu_data::PRESENTATION_PATH)?;
+        let mut document = original_document.clone();
         if prompt.is_null() {
-            document["items"]
+            document
+                .items
                 .as_object_mut()
                 .unwrap()
                 .remove("item_group_prompt");
         } else {
-            document["items"]["item_group_prompt"] = prompt;
+            document.items["item_group_prompt"] = prompt;
         }
         for key in ["confirm_discard", "discarded", "transformed"] {
-            document["labels"].as_object_mut().unwrap().remove(key);
+            document.labels.as_object_mut().unwrap().remove(key);
         }
-        let mut files = resonance_content::prepared::Files::new(Diagnostics::new(false));
-        for (path, bytes) in fixture.files.iter() {
-            files.insert(path.clone(), bytes.clone());
-        }
-        files.insert(
-            resonance_content::menu_data::PRESENTATION_PATH.into(),
-            serde_json::to_vec(&document)?.into(),
-        );
+        let layer = tempfile::tempdir()?;
+        let path = layer
+            .path()
+            .join(resonance_content::menu_data::PRESENTATION_PATH);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(path, serde_json::to_vec(&document)?)?;
+        let library = resonance_content::library::Library::open_paths(
+            &fixture.root,
+            &[layer.path().to_owned()],
+        )?;
+        let diagnostics = Diagnostics::new(false);
+        let mut snapshot = library.snapshot();
+        resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
+        let files =
+            resonance_content::prepared::Files::from_snapshot(snapshot, || false, diagnostics)?;
         let data = MenuData::load(&files)?;
         data.validate_gameplay()?;
-        assert_eq!(data.item_text(id)?.name, healthy.item_text(id)?.name);
+        assert_eq!(data.item_text(&id)?.name, healthy.item_text(&id)?.name);
         fixture.data = std::sync::Arc::new(data);
+        fixture.files = files;
         let mut menu = fixture.field_menu();
         menu.page = Page::Items;
-        menu.inventory.category = healthy.items[usize::from(id)].inventory_category().unwrap();
+        menu.inventory.category = healthy.items[&id].inventory_category().unwrap();
         let party = &mut menu.checkpoint.as_mut().unwrap().progress_mut().party;
-        party.items = [(id, 1)].into();
+        party.items = [(id.clone(), 1)].into();
         party.members[0].hp = 1;
         let before = serde_json::to_vec(party)?;
         fixture
@@ -1014,16 +1047,21 @@ fn cooking_commits_before_optional_popup_drawing() -> Result<()> {
     use resonance_game::field::FieldInput;
     use std::sync::Arc;
     let mut fixture = Fixture::load()?;
-    let recipe = usize::from(fixture.party.cooking.recipe);
+    let recipe = fixture
+        .party
+        .cooking
+        .recipe
+        .as_ref()
+        .context("fixture has no recipe")?;
     for ingredient in &fixture.data.cooking.recipes[recipe].required {
-        let id = match *ingredient {
+        let id = match ingredient {
             Ingredient::None => continue,
-            Ingredient::Item(id) => id,
-            Ingredient::Any(group) => fixture.data.cooking.groups[usize::from(group)].items[0],
+            Ingredient::Item(id) => id.clone(),
+            Ingredient::Any(group) => fixture.data.cooking.groups[group].items[0].clone(),
         };
         fixture
             .party
-            .change_item(&fixture.session, id, 3)
+            .change_item(&fixture.session, &id, 3)
             .map_err(anyhow::Error::msg)?;
     }
     fixture.party.members[0].hp = 1;
@@ -1083,26 +1121,29 @@ fn cooking_commits_before_optional_popup_drawing() -> Result<()> {
 #[ignore = "requires locally cooked menus; selected artwork admission only"]
 fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()> {
     let mut fixture = Fixture::load()?;
-    let unused_cursor = fixture.art.windows[&2].cursor.unwrap();
-    fixture.art.textures.get_mut(&unused_cursor).unwrap().path =
-        "missing-unselected-gold-cursor.ktx2".into();
-    fixture.art.sprites.rects.remove(&Sprite::Recipes);
-    fixture.art.sprites.named.remove(&Sprite::Recipes);
-    fixture.art.sprites.names.clear();
-    fixture.art.sprites.number_colors.clear();
-    fixture.art.sprites.bar_colors.clear();
-    fixture.art.sprites.rects.remove(&Sprite::ItemImages);
-    fixture.art.sprites.named.remove(&Sprite::ItemImages);
-    fixture
-        .art
-        .textures
-        .get_mut(&MenuArt::PORTRAIT_TEXTURES.start)
+    let mut document: resonance_content::menu::document::Definition =
+        fixture.files.json("ui/menu.jsonc")?;
+    document
+        .windows
+        .get_mut("gold")
         .unwrap()
-        .path = "missing-status-portrait.ktx2".into();
-    let atlas = fixture.art.textures[&MenuArt::ATLAS_TEXTURE].clone();
-    fixture.art.textures.insert(usize::MAX, atlas);
+        .cursor
+        .as_mut()
+        .unwrap()
+        .image = "missing-unselected-gold-cursor.ktx2".into();
+    document.images.get_mut("lloyd_portrait").unwrap().image =
+        "missing-status-portrait.ktx2".into();
     let mut world = World::new();
-    let mut artwork = fixture.artwork(&mut world)?;
+    let mut artwork = fixture.artwork_with(&mut world, Some(&document))?;
+    let atlas = artwork.spec.textures[&MenuArt::ATLAS_TEXTURE].clone();
+    artwork.spec.textures.insert(usize::MAX, atlas);
+    // Catalogue preparation rebuilds these slots from the item and recipe owners.
+    for group in [Sprite::Recipes, Sprite::ItemImages] {
+        artwork.spec.sprites.rects.remove(&group);
+    }
+    artwork.spec.sprites.names.clear();
+    artwork.spec.sprites.number_colors.clear();
+    artwork.spec.sprites.bar_colors.clear();
     // Model completed uploads for healthy textures; unavailable optional images
     // must remain errors only for the page that actually selects them.
     let mut app = App::new();
@@ -1175,12 +1216,12 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
     member.ailments.petrified = true;
     member.ailments.poison = resonance_events::party::Poison::Both;
     // Knockout uses the normal portrait without any ailment art.
-    fixture.drawing(0).portrait(0, &member, [0., 0.])?;
+    fixture.drawing(0).portrait(&member, [0., 0.])?;
     member.hp = 1;
     assert!(
         fixture
             .drawing(0)
-            .portrait(0, &member, [0., 0.])
+            .portrait(&member, [0., 0.])
             .unwrap_err()
             .to_string()
             .contains("PetrifiedPortraits")
@@ -1189,7 +1230,7 @@ fn selected_menu_art_is_checked_without_admitting_unrelated_pages() -> Result<()
     assert!(
         fixture
             .drawing(0)
-            .portrait(0, &member, [0., 0.])
+            .portrait(&member, [0., 0.])
             .unwrap_err()
             .to_string()
             .contains("ConditionIcons")
@@ -1250,28 +1291,47 @@ fn every_controller_glyph_uses_configured_input_art_without_native_button_sprite
 fn item_statistics_panel_switches_equipment_and_preserves_non_equipment_descriptions() -> Result<()>
 {
     let mut fixture = Fixture::load()?;
-    let weapon = fixture.party.members[0].equipment[0];
-    let panel = |fixture: &Fixture, id, statistics| -> Result<DrawBatches> {
+    let weapon = fixture.party.members[0].equipment[0]
+        .clone()
+        .context("fixture weapon is missing")?;
+    let panel = |fixture: &Fixture,
+                 id: &resonance_content::items::Key,
+                 statistics|
+     -> Result<DrawBatches> {
         let mut drawing = fixture.drawing(20);
-        drawing.item_information_data(&fixture.data, &fixture.session, id, statistics)?;
+        drawing.item_information_data(
+            &fixture.data,
+            &fixture.session,
+            fixture.data.item_ui_handle(id)?,
+            statistics,
+        )?;
         Ok(drawing.batches)
     };
-    let statistics = panel(&fixture, weapon, true)?;
-    assert!(panel(&fixture, weapon, false)? != statistics);
-    std::sync::Arc::make_mut(&mut fixture.data).items[usize::from(weapon)]
+    let statistics = panel(&fixture, &weapon, true)?;
+    assert!(panel(&fixture, &weapon, false)? != statistics);
+    std::sync::Arc::make_mut(&mut fixture.data)
+        .items
+        .get_mut(&weapon)
+        .context("fixture weapon is missing")?
         .properties
         .resistance
         .insert(resonance_content::menu_data::Element::Wind, 0);
     assert!(
-        panel(&fixture, weapon, true)? == statistics,
+        panel(&fixture, &weapon, true)? == statistics,
         "omit zero resistance"
     );
-    std::sync::Arc::make_mut(&mut fixture.data).items[usize::from(weapon)].equipment_stats[4] += 1;
+    std::sync::Arc::make_mut(&mut fixture.data)
+        .items
+        .get_mut(&weapon)
+        .context("fixture weapon is missing")?
+        .equipment_stats[4] += 1;
     assert!(
-        panel(&fixture, weapon, true)? != statistics,
+        panel(&fixture, &weapon, true)? != statistics,
         "draw the item's numeric value"
     );
-    let consumable = symphonia_constants::ItemId::AppleGel.raw();
-    assert!(panel(&fixture, consumable, false)? == panel(&fixture, consumable, true)?);
+    let consumable = fixture.native_key::<resonance_content::items::Entry>(u32::from(
+        symphonia_constants::ItemId::AppleGel.raw(),
+    ))?;
+    assert!(panel(&fixture, &consumable, false)? == panel(&fixture, &consumable, true)?);
     Ok(())
 }

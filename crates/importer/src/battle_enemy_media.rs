@@ -1,10 +1,12 @@
 //! Enemy models from native battle packages, sharing identical motion files.
+use crate::output::{self, clip};
 use crate::{
-    battle_equipment, dol, enemy_package::EnemyPackages, world_gpl, world_motion, world_texture,
+    battle_equipment, character_dynamics, dol, enemy_package::EnemyPackages, world_gpl,
+    world_motion, world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    CullFace, SceneClip, ScenePart, TextureAnimation,
+    CullFace, ScenePart, TextureAnimation,
     animation::{Motion, Skeleton},
     battle_model::document::{Model, enemy::Variant},
     model_behavior::ModelBehaviorBinding,
@@ -16,7 +18,6 @@ use resonance_content::{
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
 use symphonia_constants::MonsterId;
@@ -51,7 +52,7 @@ fn preview_behavior(id: MonsterId) -> Result<Option<ModelBehaviorBinding>> {
     Ok(behavior)
 }
 
-pub(crate) fn member<'a>(package: &'a [u8], field: usize) -> Result<Option<&'a [u8]>> {
+pub(crate) fn member(package: &[u8], field: usize) -> Result<Option<&[u8]>> {
     let start = dol::u32(package, field)? as usize;
     if start == 0 {
         return Ok(None);
@@ -68,17 +69,6 @@ pub(crate) fn member<'a>(package: &'a [u8], field: usize) -> Result<Option<&'a [
         }
     }
     Ok(Some(&package[start..end]))
-}
-
-fn clip(path: String, slot: u16) -> SceneClip {
-    SceneClip {
-        motion: path,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: None,
-        pose_chains: Vec::new(),
-    }
 }
 
 fn enemy_blend(scene: &mut ScenePart, alpha: &[bool]) {
@@ -155,89 +145,6 @@ fn animate_body(parts: &mut [PreviewPart], metadata: &[u8]) -> Result<()> {
             .collect();
     }
     Ok(())
-}
-
-fn chain_parameter(name: &str, tag: &str) -> Result<Option<f32>> {
-    let Some((_, value)) = name.split_once(tag) else {
-        return Ok(None);
-    };
-    let encoded = value
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit() || matches!(ch, '-' | '+' | 'e' | '.'))
-        .map(|ch| if ch == 'e' { '.' } else { ch })
-        .collect::<String>();
-    let value: f32 = encoded.parse()?;
-    ensure!(
-        value.is_finite(),
-        "invalid enemy secondary motion parameter"
-    );
-    Ok((value != 0.).then_some(value))
-}
-
-fn chain_name(source: &str, used: &mut BTreeSet<String>) -> String {
-    let stem = source
-        .split('_')
-        .take_while(|word| !["Pow", "Bb", "Dt"].iter().any(|tag| word.starts_with(tag)))
-        .filter(|word| !matches!(*word, "" | "AB" | "ROOT" | "ROOT01" | "FP" | "NR" | "01"))
-        .collect::<Vec<_>>()
-        .join("-")
-        .to_lowercase()
-        .replace("rkami", "kami-right")
-        .replace("lkami", "kami-left");
-    let mut words = Vec::new();
-    for part in stem.split('-') {
-        let digits = part
-            .find(|ch: char| ch.is_ascii_digit())
-            .unwrap_or(part.len());
-        let (word, number) = part.split_at(digits);
-        let label = match word {
-            "kami" | "hair" => "hair",
-            "manto" | "mant" => "cape",
-            "nuno" => "cloth",
-            "kata" => "shoulder-cloth",
-            "koshi" | "kosi" => "waist-cloth",
-            "osage" => "braid",
-            "momi" => "sideburns",
-            "hige" => "beard",
-            "mayuge" => "eyebrows",
-            "mimi" => "ear",
-            "sippo" => "tail",
-            "hachimaki" => "headband",
-            "fbelt" => "front-belt",
-            "fusa" => "tassel",
-            "non" => "unidentified",
-            "l" => "left",
-            "r" => "right",
-            "b" => "back",
-            "f" => "front",
-            other => other,
-        };
-        if matches!(word, "hane" | "nemoto" | "kzl" | "kzr") {
-            words.push("unidentified".to_owned());
-        }
-        if !label.is_empty() {
-            words.push(label.to_owned());
-        }
-        if !number.is_empty() {
-            words.push(
-                number
-                    .parse::<u32>()
-                    .map_or_else(|_| number.to_owned(), |n| n.to_string()),
-            );
-        }
-    }
-    let stem = if words.is_empty() {
-        "unidentified".to_owned()
-    } else {
-        words.join("-")
-    };
-    let mut label = stem.clone();
-    let mut variant = 2;
-    while !used.insert(label.clone()) {
-        label = format!("{stem}-{variant}");
-        variant += 1;
-    }
-    label
 }
 
 #[derive(Deserialize)]
@@ -365,30 +272,14 @@ fn secondary_chains(
         if !source.starts_with("AB_ROOT") {
             continue;
         }
-        let mut joints = Vec::new();
-        let mut gravity = Vec::new();
-        let mut damping = Vec::new();
-        let mut node = root;
-        let root_gravity = chain_parameter(source, "_Dt")?.unwrap_or(1.2);
-        let root_damping = chain_parameter(source, "_Bb")?.unwrap_or(0.1);
-        let mut attraction = 0.019;
-        let mut follows_pose = false;
-        let mut preserve_rotation = false;
-        loop {
-            ensure!(joints.len() < 128, "enemy secondary chain is oversized");
-            let raw = &bindings[node].2;
-            joints.push(skeleton.bones[node].name.clone());
-            gravity.push(chain_parameter(raw, "_Dt")?.unwrap_or(root_gravity));
-            damping.push(chain_parameter(raw, "_Bb")?.unwrap_or(root_damping));
-            attraction = chain_parameter(raw, "_Pow")?.unwrap_or(attraction);
-            follows_pose |= raw.contains("_FP_");
-            preserve_rotation |= raw.contains("_NR_");
-            match children[node].as_slice() {
-                [] => break,
-                [next] => node = *next,
+        let chain = character_dynamics::read_chain(root, source, |node| {
+            let next = match children[node].as_slice() {
+                [] => None,
+                [next] => Some(*next),
                 _ => anyhow::bail!("enemy secondary chain branches"),
-            }
-        }
+            };
+            Ok((&bindings[node].2, next))
+        })?;
         let parameter = |values: Vec<f32>| {
             if values.iter().all(|value| *value == values[0]) {
                 Parameter::Uniform(values[0])
@@ -397,13 +288,17 @@ fn secondary_chains(
             }
         };
         chains.push(ChainDefinition {
-            name: chain_name(source, &mut used),
-            joints,
-            gravity: parameter(gravity),
-            damping: parameter(damping),
-            attraction: if follows_pose { attraction } else { 0. },
+            name: character_dynamics::chain_name(source, &mut used),
+            joints: chain
+                .joints
+                .iter()
+                .map(|joint| skeleton.bones[usize::from(joint.node)].name.clone())
+                .collect(),
+            gravity: parameter(chain.joints.iter().map(|joint| joint.gravity).collect()),
+            damping: parameter(chain.joints.iter().map(|joint| joint.damping).collect()),
+            attraction: chain.attraction,
             pose_attraction: 0.2,
-            preserve_rotation,
+            preserve_rotation: chain.preserve_rotation,
             lock_rotation_x: false,
             lock_rotation_y: false,
             collision_plane: None,
@@ -426,28 +321,23 @@ fn secondary_chains(
 fn nested_section(package: &[u8], index: usize) -> Result<Option<&[u8]>> {
     let count = dol::u32(package, 0)? as usize;
     ensure!(
-        (5..=6).contains(&count) && index < count,
+        (5..=6).contains(&count),
         "unsupported carried model package"
     );
-    let start = dol::u32(package, 4 + index * 4)? as usize;
-    if start == 0 {
-        return Ok(None);
-    }
-    let end = (0..count)
-        .filter_map(|other| dol::u32(package, 4 + other * 4).ok())
-        .map(|offset| offset as usize)
-        .filter(|&offset| offset > start)
-        .min()
-        .unwrap_or(package.len());
+    let section = crate::native_archive::member(package, index, count)?;
     ensure!(
-        start >= 4 + count * 4 && start < end,
+        section.is_none_or(|bytes| !bytes.is_empty()),
         "invalid carried model section"
     );
-    Ok(Some(
-        package
-            .get(start..end)
-            .context("carried model section exceeds package")?,
-    ))
+    Ok(section)
+}
+
+pub(crate) fn attachment_metadata(package: &[u8], slot: u8) -> Result<&[u8]> {
+    let carried = member(package, 0x160 + usize::from(slot) * 4)?
+        .context("enemy attachment package is missing")?;
+    nested_section(carried, 0)?
+        .filter(|data| data.len() >= 0x1c)
+        .context("enemy attachment metadata is missing")
 }
 
 fn carried_pose_clips(
@@ -482,15 +372,54 @@ fn carried_pose_clips(
     Ok(clips)
 }
 
-fn carried_attachment(
-    package: &[u8],
-    metadata: &[u8],
-    body: &[u8],
-    name: &str,
+/// Carried parts and outlines share textures already emitted by this monster.
+fn shared_model_textures(
+    model: &[u8],
     base: &str,
+    layer: &str,
+    files: &mut BTreeMap<String, Vec<u8>>,
+) -> Result<(Vec<String>, Vec<bool>)> {
+    let tpl = world_texture::model_palette(model)?;
+    let directory = format!("{base}/textures/");
+    (0..dol::u32(tpl, 4)? as usize)
+        .map(|index| {
+            let (texture, alpha) = world_texture::tpl_texture(tpl, index)?;
+            let path = if let Some((path, _)) = files
+                .iter()
+                .find(|(path, old)| path.starts_with(&directory) && **old == texture)
+            {
+                path.clone()
+            } else {
+                let path = format!("{directory}{layer}-texture-{index}.ktx2");
+                files.insert(path.clone(), texture);
+                path
+            };
+            Ok((path, alpha))
+        })
+        .collect()
+}
+
+#[derive(Clone, Copy)]
+struct AttachmentSource<'a> {
+    package: &'a [u8],
+    metadata: &'a [u8],
+    body: &'a [u8],
+    name: &'a str,
+    base: &'a str,
+    bones: &'a [String],
+}
+
+fn carried_attachment(
+    AttachmentSource {
+        package,
+        metadata,
+        body,
+        name,
+        base,
+        bones,
+    }: AttachmentSource<'_>,
     files: &mut BTreeMap<String, Vec<u8>>,
     motions: &mut BTreeMap<Vec<u8>, String>,
-    bones: &[String],
     slot: usize,
     resource: u16,
     additional: bool,
@@ -505,30 +434,8 @@ fn carried_attachment(
     );
     let model = nested_section(carried, if additional { 5 } else { 1 })?
         .context("enemy carried geometry is missing")?;
-    let owned_palette = dol::u32(model, 0)? != 0;
-    let source = if owned_palette {
-        model.to_vec()
-    } else {
-        world_gpl::with_primary_palette(body, model)?
-    };
-    let mut paths = Vec::new();
-    let mut alpha = Vec::new();
-    let tpl = world_texture::model_palette(&source)?;
-    for index in 0..dol::u32(tpl, 4)? as usize {
-        let (texture, transparent) = world_texture::tpl_texture(tpl, index)?;
-        let path = if let Some((path, _)) = files
-            .iter()
-            .find(|(path, old)| path.starts_with(&format!("{base}/textures/")) && **old == texture)
-        {
-            path.clone()
-        } else {
-            let path = format!("{base}/textures/part-{resource}-texture-{index}.ktx2");
-            files.insert(path.clone(), texture);
-            path
-        };
-        paths.push(path);
-        alpha.push(transparent);
-    }
+    let (source, _) = world_gpl::layered_model(body, model)?;
+    let (paths, alpha) = shared_model_textures(&source, base, &format!("part-{resource}"), files)?;
     let (glb, mut scene) = world_gpl::static_model(&source, paths, alpha.clone())?;
     enemy_blend(&mut scene, &alpha);
     if scene.materials.is_empty() {
@@ -545,35 +452,25 @@ fn carried_attachment(
         path
     };
     if !additional && let Some(motion) = nested_section(carried, 3)? {
-        let bindings = world_gpl::named_animation_bindings(&source)?;
-        let native = bindings
-            .into_iter()
-            .map(|(id, _, raw)| (id, raw))
-            .collect::<Vec<_>>();
+        let native = world_gpl::animation_bindings(&source)?;
         let encoded = world_motion::encode_bound(motion, &glb, &native)
             .with_context(|| format!("enemy {name} carried motion {slot}"))?;
         ensure!(
             !Motion::decode(&encoded)?.tracks.is_empty(),
             "enemy carried motion has no bound tracks"
         );
-        let path = if let Some(path) = motions.get(&encoded) {
-            path.clone()
-        } else {
+        let path = output::shared_path(motions, encoded, |encoded| {
             let path = format!("battle/enemies/{name}/attachment-{slot}-layer-0-animation-0.glb");
-            motions.insert(encoded.clone(), path.clone());
             ensure!(
-                files.insert(path.clone(), encoded).is_none(),
+                files.insert(path.clone(), encoded.clone()).is_none(),
                 "duplicate carried motion"
             );
-            path
-        };
-        scene.clips.push(clip(path, 0));
+            Ok(path)
+        })?;
+        scene.clips.push(clip(path, 0, None));
     }
     if !additional && let Some(pose_clips) = pose_clips {
-        let bindings = world_gpl::named_animation_bindings(&source)?
-            .into_iter()
-            .map(|(id, _, raw)| (id, raw))
-            .collect::<Vec<_>>();
+        let bindings = world_gpl::animation_bindings(&source)?;
         for &slot_id in pose_clips {
             let motion = member(package, 0x20 + usize::from(slot_id) * 4)?
                 .context("enemy carried pose has no native motion")?;
@@ -593,7 +490,7 @@ fn carried_attachment(
                 files.insert(path.clone(), encoded).is_none(),
                 "duplicate carried pose"
             );
-            scene.clips.push(clip(path, slot_id));
+            scene.clips.push(clip(path, slot_id, None));
         }
     }
     scene.resource = resource;
@@ -619,58 +516,9 @@ fn carried_attachment(
     })
 }
 
-fn matching_equipment_file(library: &Path, file: &str, bytes: &[u8]) -> Result<Option<String>> {
-    let directory = library.join("meshes/equipment");
-    if !directory.exists() {
-        return Ok(None);
-    }
-    let mut names = fs::read_dir(directory)?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    names.sort();
-    for name in names {
-        let path = Path::new("meshes/equipment").join(name).join(file);
-        let full = library.join(&path);
-        if full.is_file() && fs::read(full)? == bytes {
-            return Ok(Some(crate::output::asset_path(&path)?));
-        }
-    }
-    Ok(None)
-}
+type VariantModels = (BTreeMap<u8, Variant>, BTreeMap<String, Vec<u8>>);
 
-fn matching_equipment_texture(library: &Path, mesh: &str, bytes: &[u8]) -> Result<Option<String>> {
-    let Some(owner) = mesh.strip_prefix("meshes/equipment/") else {
-        return Ok(None);
-    };
-    let owner = owner
-        .split('/')
-        .next()
-        .context("equipment mesh has no owner")?;
-    let directory = Path::new("meshes/equipment").join(owner);
-    let mut names = fs::read_dir(library.join(&directory))?
-        .map(|entry| entry.map(|entry| entry.file_name()))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    names.sort();
-    for name in names {
-        if !name
-            .to_string_lossy()
-            .starts_with("part-0-layer-0-texture-")
-        {
-            continue;
-        }
-        let path = directory.join(name);
-        if fs::read(library.join(&path))? == bytes {
-            return Ok(Some(crate::output::asset_path(&path)?));
-        }
-    }
-    Ok(None)
-}
-
-fn variant_models(
-    package: &[u8],
-    name: &str,
-    library: &Path,
-) -> Result<(BTreeMap<u8, Variant>, BTreeMap<String, Vec<u8>>)> {
+fn variant_models(package: &[u8], id: u8, name: &str) -> Result<VariantModels> {
     let profile = package
         .get(usize::from(dol::u16(package, 4)?)..)
         .context("enemy profile exceeds package")?;
@@ -699,11 +547,7 @@ fn variant_models(
         let settings =
             nested_section(carried, 0)?.context("weapon variant settings are missing")?;
         let model = nested_section(carried, 1)?.context("weapon variant geometry is missing")?;
-        let source = if dol::u32(model, 0)? != 0 {
-            model.to_vec()
-        } else {
-            world_gpl::with_primary_palette(body, model)?
-        };
+        let (source, _) = world_gpl::layered_model(body, model)?;
         let stem = format!("battle/enemies/{name}/weapon-variant-{slot}-layer-0");
         let tpl = world_texture::model_palette(&source)?;
         let mut images = Vec::new();
@@ -718,64 +562,49 @@ fn variant_models(
             .collect();
         let (glb, mut scene) = world_gpl::static_model(&source, provisional, alpha.clone())?;
         enemy_blend(&mut scene, &alpha);
-        scene.mesh =
-            if let Some(path) = matching_equipment_file(library, "part-0-layer-0.glb", &glb)? {
-                path
+        scene.mesh = format!("{stem}.glb");
+        ensure!(
+            files.insert(scene.mesh.clone(), glb.clone()).is_none(),
+            "duplicate variant mesh"
+        );
+        scene.textures = Vec::new();
+        for (index, texture) in images.into_iter().enumerate() {
+            let path = if let Some((path, _)) = files
+                .iter()
+                .find(|(path, bytes)| path.ends_with(".ktx2") && **bytes == texture)
+            {
+                path.clone()
             } else {
-                let path = format!("{stem}.glb");
+                let path = format!("{stem}-texture-{index}.ktx2");
                 ensure!(
-                    files.insert(path.clone(), glb.clone()).is_none(),
-                    "duplicate variant mesh"
+                    files.insert(path.clone(), texture).is_none(),
+                    "duplicate variant texture"
                 );
                 path
             };
-        scene.textures = Vec::new();
-        for (index, texture) in images.into_iter().enumerate() {
-            let path =
-                if let Some(path) = matching_equipment_texture(library, &scene.mesh, &texture)? {
-                    path
-                } else if let Some((path, _)) = files
-                    .iter()
-                    .find(|(path, bytes)| path.ends_with(".ktx2") && **bytes == texture)
-                {
-                    path.clone()
-                } else {
-                    let path = format!("{stem}-texture-{index}.ktx2");
-                    ensure!(
-                        files.insert(path.clone(), texture).is_none(),
-                        "duplicate variant texture"
-                    );
-                    path
-                };
             scene.textures.push(path);
         }
-        let trail = battle_equipment::trail(&glb, settings)?;
+        let trail = crate::battle_trails::assign(
+            (crate::battle_trails::Family::Enemy, id.into()),
+            slot as u8,
+            battle_equipment::trail(&glb, settings)?,
+        )?;
         ensure!(trail.is_some(), "weapon variant has no trail endpoints");
         let animation = battle_equipment::texture_animation(settings)?;
         let mut selected = None;
         if let Some(motion) = nested_section(carried, 3)? {
-            let native = world_gpl::named_animation_bindings(&source)?
-                .into_iter()
-                .map(|(id, _, raw)| (id, raw))
-                .collect::<Vec<_>>();
+            let native = world_gpl::animation_bindings(&source)?;
             let encoded = world_motion::encode_bound(motion, &glb, &native)?;
             ensure!(
                 !Motion::decode(&encoded)?.tracks.is_empty(),
                 "weapon variant motion has no bound tracks"
             );
-            let path = if let Some(path) =
-                matching_equipment_file(library, "part-0-layer-0-animation-0.glb", &encoded)?
-            {
-                path
-            } else {
-                let path = format!("{stem}-animation-0.glb");
-                ensure!(
-                    files.insert(path.clone(), encoded).is_none(),
-                    "duplicate variant motion"
-                );
-                path
-            };
-            scene.clips.push(clip(path, 0));
+            let path = format!("{stem}-animation-0.glb");
+            ensure!(
+                files.insert(path.clone(), encoded).is_none(),
+                "duplicate variant motion"
+            );
+            scene.clips.push(clip(path, 0, None));
             scene.autoplay = true;
             selected = Some(0);
         }
@@ -811,10 +640,11 @@ fn variant_models(
 /// Final alternate weapon artwork, sharing its native decoder with the media cook.
 pub(crate) fn variant_artwork(
     package: &[u8],
+    id: u8,
     library: &Path,
     name: &str,
 ) -> Result<BTreeMap<u8, Variant>> {
-    let (variants, files) = variant_models(package, name, library)?;
+    let (variants, files) = variant_models(package, id, name)?;
     ensure!(
         files.keys().all(|path| library.join(path).exists()),
         "weapon variant media is missing"
@@ -826,15 +656,14 @@ fn convert(
     package: &[u8],
     id: u8,
     motions: &mut BTreeMap<Vec<u8>, String>,
-    library: &Path,
 ) -> Result<BTreeMap<String, Vec<u8>>> {
     let monster = MonsterId::try_from(id)?;
     let name = monster.resource_name().context("enemy has no name")?;
     ensure!(package.starts_with(b"em8\0"), "invalid enemy package");
-    let body = member(&package, 0x18)?.context("enemy body is missing")?;
-    let outline = member(&package, 0x1c)?;
+    let body = member(package, 0x18)?.context("enemy body is missing")?;
+    let outline = member(package, 0x1c)?;
     let metadata = package
-        .get(usize::from(dol::u16(&package, 4)?)..)
+        .get(usize::from(dol::u16(package, 4)?)..)
         .context("enemy metadata exceeds package")?;
     ensure!(metadata.len() >= 0x1e8, "truncated enemy metadata");
     let attachments = usize::from(metadata[0x1e4]);
@@ -868,31 +697,9 @@ fn convert(
         uv_offsets: Vec::new(),
     }];
     if let Some(outline) = outline {
-        let owned_palette = dol::u32(outline, 0)? != 0;
-        let outline = if owned_palette {
-            outline.to_vec()
-        } else {
-            world_gpl::with_primary_palette(body, outline)?
-        };
+        let (outline, owned_palette) = world_gpl::layered_model(body, outline)?;
         let (outline_paths, outline_alpha) = if owned_palette {
-            let tpl = world_texture::model_palette(&outline)?;
-            let mut paths = Vec::new();
-            let mut alpha = Vec::new();
-            for index in 0..dol::u32(tpl, 4)? as usize {
-                let (texture, transparent) = world_texture::tpl_texture(tpl, index)?;
-                let path = if let Some((path, _)) = files.iter().find(|(path, old)| {
-                    path.starts_with(&format!("{base}/textures/")) && **old == texture
-                }) {
-                    path.clone()
-                } else {
-                    let path = format!("{base}/textures/outline-texture-{index}.ktx2");
-                    files.insert(path.clone(), texture);
-                    path
-                };
-                paths.push(path);
-                alpha.push(transparent);
-            }
-            (paths, alpha)
+            shared_model_textures(&outline, &base, "outline", &mut files)?
         } else {
             (paths, alpha)
         };
@@ -903,12 +710,7 @@ fn convert(
         enemy_blend(&mut outline_part, &outline_alpha);
         outline_part.mesh = format!("{base}/meshes/outline.glb");
         outline_part.resource = 1;
-        outline_part.outline_color = Some([0, 0, 0, 127]);
-        for material in &mut outline_part.materials {
-            material.cull = CullFace::Front;
-            material.blend = true;
-            material.draw_order += 65536;
-        }
+        world_gpl::outline(&mut outline_part, 65536);
         files.insert(outline_part.mesh.clone(), glb.clone());
         meshes.push(glb);
         motion_bindings.push(bindings);
@@ -921,12 +723,8 @@ fn convert(
         });
     }
     if secondary_flags != 0 {
-        let secondary = member(&package, 0x180)?.context("enemy secondary body is missing")?;
-        let source = if dol::u32(secondary, 0)? != 0 {
-            secondary.to_vec()
-        } else {
-            world_gpl::with_primary_palette(body, secondary)?
-        };
+        let secondary = member(package, 0x180)?.context("enemy secondary body is missing")?;
+        let (source, _) = world_gpl::layered_model(body, secondary)?;
         let tpl = world_texture::model_palette(&source)?;
         let mut textures = Vec::new();
         let mut alpha = Vec::new();
@@ -954,14 +752,14 @@ fn convert(
             None
         };
         for (index, model) in [
-            (false, Some(source.as_slice())),
-            (true, member(&package, 0x198)?),
+            (false, Some(source.as_ref())),
+            (true, member(package, 0x198)?),
         ] {
             let Some(model) = model else { continue };
             let model = if index {
-                world_gpl::with_primary_palette(&source, model)?
+                std::borrow::Cow::Owned(world_gpl::with_primary_palette(&source, model)?)
             } else {
-                source.clone()
+                std::borrow::Cow::Borrowed(source.as_ref())
             };
             let (glb, mut scene) =
                 world_gpl::static_model(&model, textures.clone(), alpha.clone())?;
@@ -974,11 +772,7 @@ fn convert(
                     u32::from(resource) * resonance_content::field::MODEL_DRAW_SPAN;
             }
             if index {
-                scene.outline_color = Some([0, 0, 0, 127]);
-                for material in &mut scene.materials {
-                    material.cull = CullFace::Front;
-                    material.blend = true;
-                }
+                world_gpl::outline(&mut scene, 0);
             }
             files.insert(scene.mesh.clone(), glb.clone());
             motion_bindings.push(world_gpl::named_animation_bindings(&model)?);
@@ -993,17 +787,17 @@ fn convert(
         }
     }
     animate_body(&mut parts, metadata)?;
-    let count = (dol::u32(&package, 0x14)? as usize).max(31);
+    let count = (dol::u32(package, 0x14)? as usize).max(31);
     ensure!(
         count <= (0x160 - 0x20) / 4,
         "enemy motion count exceeds table"
     );
     for slot in 0..count {
         let field = 0x20 + slot * 4;
-        if dol::u32(&package, field)? == 0 {
+        if dol::u32(package, field)? == 0 {
             continue;
         }
-        let motion = member(&package, field)?.context("missing enemy motion")?;
+        let motion = member(package, field)?.context("missing enemy motion")?;
         ensure!(dol::u32(motion, 0)? == 0x007b_7960, "invalid enemy motion");
         for (index, part) in parts.iter_mut().enumerate() {
             if index >= 2 && slot < usize::from(metadata[0xbd]) {
@@ -1020,20 +814,17 @@ fn convert(
             if index >= 2 && Motion::decode(&encoded)?.tracks.is_empty() {
                 continue;
             }
-            let path = if let Some(path) = motions.get(&encoded) {
-                path.clone()
-            } else {
+            let path = output::shared_path(motions, encoded, |encoded| {
                 let prefix = if index == 0 {
                     "".to_owned()
                 } else {
                     format!("part-{index}-")
                 };
                 let path = format!("{base}/animations/{prefix}motion-{slot}.glb");
-                motions.insert(encoded.clone(), path.clone());
-                files.insert(path.clone(), encoded);
-                path
-            };
-            let mut bound = clip(path.clone(), slot as u16);
+                files.insert(path.clone(), encoded.clone());
+                Ok(path)
+            })?;
+            let mut bound = clip(path.clone(), slot as u16, None);
             if !part.scene.secondary_motion.is_empty() {
                 bound.pose_chains = posed_chains(
                     motion,
@@ -1060,34 +851,36 @@ fn convert(
     }
     if attachments != 0 {
         let bones = parts[0].scene.bone_names.clone();
-        let pose_clips = carried_pose_clips(&package, attachments)?;
+        let pose_clips = carried_pose_clips(package, attachments)?;
+        let source = AttachmentSource {
+            package,
+            metadata,
+            body,
+            name,
+            base: &base,
+            bones: &bones,
+        };
         for slot in 0..attachments {
             let resource = u16::try_from(parts.len())?;
             parts.push(carried_attachment(
-                &package,
-                metadata,
-                body,
-                name,
-                &base,
+                source,
                 &mut files,
                 motions,
-                &bones,
                 slot,
                 resource,
                 false,
                 pose_clips.get(&slot),
             )?);
         }
-        let first = member(&package, 0x160)?.context("first enemy carried model is missing")?;
+        let first = member(package, 0x160)?.context("first enemy carried model is missing")?;
         if dol::u32(first, 0)? == 6 && nested_section(first, 5)?.is_some() {
             let resource = u16::try_from(parts.len())?;
             parts.push(carried_attachment(
-                &package, metadata, body, name, &base, &mut files, motions, &bones, 0, resource,
-                true, None,
+                source, &mut files, motions, 0, resource, true, None,
             )?);
         }
     }
-    let (_, variant_files) = variant_models(&package, name, library)?;
+    let (_, variant_files) = variant_models(package, id, name)?;
     for (path, bytes) in variant_files {
         ensure!(
             files.insert(path, bytes).is_none(),
@@ -1107,7 +900,6 @@ fn convert(
         .cloned()
         .collect();
     let preview = ModelPreview {
-        document: None,
         scale: number(0x11c)?,
         elevation: number(0x120)?,
         parts,
@@ -1116,17 +908,16 @@ fn convert(
     };
     preview.validate_definition()?;
     files.insert(
-        format!("{base}/model.json"),
+        format!("models/previews/monsters/{name}/model.jsonc"),
         resonance_asset_writer::json::encode(&preview)?,
     );
     Ok(files)
 }
 
-/// Convert selected enemies together so identical performances have one owner.
-pub fn cook_battle_enemy_media_group(root: &Path, library: &Path, ids: &[u8]) -> Result<()> {
+/// Convert each selected enemy into its own media, independently of selection.
+pub fn cook(root: &Path, library: &Path, ids: &[u8]) -> Result<()> {
     ensure!(!ids.is_empty(), "no battle enemies selected");
-    let mut packages = EnemyPackages::open(&root.join("disc1"))?;
-    let mut motions = BTreeMap::<Vec<u8>, String>::new();
+    let packages = EnemyPackages::open(&root.join("disc1"))?;
     let mut ids = ids.to_vec();
     ids.sort_unstable();
     ensure!(
@@ -1150,63 +941,13 @@ pub fn cook_battle_enemy_media_group(root: &Path, library: &Path, ids: &[u8]) ->
                     .unwrap_or("unnamed")
             );
             let mut local_motions = BTreeMap::new();
-            let files = convert(package, id, &mut local_motions, library)
+            let files = convert(package, id, &mut local_motions)
                 .with_context(|| format!("enemy {id} media"))?;
-            Ok((id, files, local_motions))
+            Ok(files)
         })?;
-        // Select canonical clip owners in the same enemy order as the serial cook.
-        for (_, mut files, local_motions) in prepared {
-            let mut redirects = BTreeMap::new();
-            for (bytes, path) in local_motions {
-                if let Some(owner) = motions.get(&bytes) {
-                    redirects.insert(path.clone(), owner.clone());
-                    files.remove(&path);
-                } else {
-                    motions.insert(bytes, path);
-                }
-            }
-            if !redirects.is_empty() {
-                for (path, bytes) in &mut files {
-                    if path.ends_with(".json") {
-                        let mut document = serde_json::from_slice(bytes)?;
-                        crate::output::redirect_paths(&mut document, &redirects);
-                        *bytes = resonance_asset_writer::json::to_vec(&document)?;
-                    }
-                }
-            }
-            for (path, bytes) in files {
-                crate::output::write(&library.join(path), &bytes)?;
-            }
+        for files in prepared {
+            output::write_files(library, files)?;
         }
     }
     Ok(())
-}
-
-/// Convert one enemy in isolation, for a focused cook or inspection.
-pub fn cook_battle_enemy_media(root: &Path, library: &Path, id: u8) -> Result<()> {
-    cook_battle_enemy_media_group(root, library, &[id])
-}
-
-#[cfg(test)]
-mod reuse_tests {
-    use super::*;
-
-    #[test]
-    fn reused_equipment_meshes_and_textures_keep_portable_references() -> Result<()> {
-        let work = tempfile::tempdir()?;
-        let owner = work.path().join("meshes/equipment/sword");
-        fs::create_dir_all(&owner)?;
-        fs::write(owner.join("part-0-layer-0.glb"), b"mesh")?;
-        fs::write(owner.join("part-0-layer-0-texture-0.ktx2"), b"image")?;
-        let mesh = matching_equipment_file(work.path(), "part-0-layer-0.glb", b"mesh")?.unwrap();
-        assert_eq!(mesh, "meshes/equipment/sword/part-0-layer-0.glb");
-        let texture = matching_equipment_texture(work.path(), &mesh, b"image")?.unwrap();
-        assert_eq!(
-            texture,
-            "meshes/equipment/sword/part-0-layer-0-texture-0.ktx2"
-        );
-        resonance_content::library::validate_path(&mesh)?;
-        resonance_content::library::validate_path(&texture)?;
-        Ok(())
-    }
 }

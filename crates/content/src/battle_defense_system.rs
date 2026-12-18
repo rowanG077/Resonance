@@ -3,14 +3,15 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-pub const PATH: &str = "battle/defense-system.json";
+pub const PATH: &str = "battle/defense-system.jsonc";
 
 #[cfg(test)]
 mod tests;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Definition<Enemy = u8> {
+#[derive(symphonia_script::TryMap)]
+pub struct Definition<Enemy = u8, Audio = u16> {
     pub core: FixedMember<Enemy>,
     pub repair: FixedMember<Enemy>,
     pub orbit: Enemy,
@@ -20,22 +21,23 @@ pub struct Definition<Enemy = u8> {
     pub arm_joints: [String; 4],
     pub deployment: Deployment,
     pub repair_cycle: RepairCycle,
-    pub repair_sound: u16,
+    pub repair_sound: Audio,
     pub repair_sound_priority: u8,
     pub messages: Messages,
     /// Maintained camera restriction in degrees; not an extracted original table.
     pub camera_yaw_limits: [f32; 2],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
+#[derive(symphonia_script::TryMap)]
 pub struct FixedMember<Enemy = u8> {
     pub enemy: Enemy,
     pub position: [f32; 3],
     pub heading: f32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Deployment {
     #[serde(with = "crate::battle_motion")]
@@ -46,7 +48,9 @@ pub struct Deployment {
     pub blend: u8,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct RepairCycle {
     pub self_ticks: u16,
@@ -74,7 +78,7 @@ impl RepairCycle {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Messages {
     pub automatic: String,
@@ -96,56 +100,41 @@ impl Messages {
     }
 }
 
-impl<Enemy> Definition<Enemy> {
-    /// Cooking names the four members; preparation resolves them back to IDs.
-    /// Both use the same controller parameters and serialized structure.
-    pub(crate) fn map_enemies<Resolved>(
-        self,
-        mut resolve: impl FnMut(Enemy) -> Result<Resolved>,
-    ) -> Result<Definition<Resolved>> {
-        let mut fixed = |member: FixedMember<Enemy>| -> Result<FixedMember<Resolved>> {
-            Ok(FixedMember {
-                enemy: resolve(member.enemy)?,
-                position: member.position,
-                heading: member.heading,
-            })
-        };
-        Ok(Definition {
-            core: fixed(self.core)?,
-            repair: fixed(self.repair)?,
-            orbit: resolve(self.orbit)?,
-            orbit_count: self.orbit_count,
-            arm: resolve(self.arm)?,
-            arm_joints: self.arm_joints,
-            deployment: self.deployment,
-            repair_cycle: self.repair_cycle,
-            repair_sound: self.repair_sound,
-            repair_sound_priority: self.repair_sound_priority,
-            messages: self.messages,
-            camera_yaw_limits: self.camera_yaw_limits,
-        })
+impl<Enemy: PartialEq + Clone, Audio> Definition<Enemy, Audio> {
+    pub fn contains(&self, enemy: impl std::borrow::Borrow<Enemy>) -> bool {
+        [&self.core.enemy, &self.repair.enemy, &self.orbit, &self.arm].contains(&enemy.borrow())
+    }
+    pub fn fixed_member(
+        &self,
+        enemy: impl std::borrow::Borrow<Enemy>,
+    ) -> Option<FixedMember<Enemy>> {
+        [&self.core, &self.repair]
+            .into_iter()
+            .find(|member| &member.enemy == enemy.borrow())
+            .cloned()
     }
 }
-
 impl Definition {
-    pub fn contains(&self, enemy: u8) -> bool {
-        [self.core.enemy, self.repair.enemy, self.orbit, self.arm].contains(&enemy)
-    }
-
-    pub fn fixed_member(&self, enemy: u8) -> Option<FixedMember> {
-        [self.core, self.repair]
-            .into_iter()
-            .find(|member| member.enemy == enemy)
-    }
-
     pub fn validate(&self) -> Result<()> {
-        let ids = [self.core.enemy, self.repair.enemy, self.orbit, self.arm];
         ensure!(
-            ids.into_iter().collect::<BTreeSet<_>>().len() == ids.len()
-                && ids
-                    .into_iter()
-                    .all(|id| usize::from(id) < crate::monster::MONSTER_COUNT),
-            "invalid Defense System member identities"
+            [self.core.enemy, self.repair.enemy, self.orbit, self.arm]
+                .into_iter()
+                .all(|id| usize::from(id) < crate::monster::MONSTER_COUNT),
+            "invalid native Defense System member identity"
+        );
+        ensure!(
+            self.repair_sound != 0,
+            "missing native Defense System repair sound"
+        );
+        self.validate_rules()
+    }
+}
+impl<Enemy: Ord, Audio> Definition<Enemy, Audio> {
+    pub fn validate_rules(&self) -> Result<()> {
+        let ids = [&self.core.enemy, &self.repair.enemy, &self.orbit, &self.arm];
+        ensure!(
+            ids.into_iter().collect::<BTreeSet<_>>().len() == ids.len(),
+            "Defense System members must be distinct"
         );
         ensure!(
             (1..=2).contains(&self.orbit_count),
@@ -159,7 +148,7 @@ impl Definition {
                     .all(|joint| !joint.is_empty() && !joint.chars().any(char::is_control)),
             "invalid Defense System attachment slots"
         );
-        for member in [self.core, self.repair] {
+        for member in [&self.core, &self.repair] {
             ensure!(
                 member.position.into_iter().all(f32::is_finite) && member.heading.is_finite(),
                 "invalid Defense System fixed placement"
@@ -168,10 +157,6 @@ impl Definition {
         let deployment = self.deployment;
         self.repair_cycle.validate()?;
         self.messages.validate()?;
-        ensure!(
-            self.repair_sound != 0,
-            "missing Defense System repair sound"
-        );
         ensure!(
             deployment.ticks > 0
                 && (1..=100).contains(&deployment.hp_percent)

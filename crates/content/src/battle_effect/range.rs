@@ -3,7 +3,7 @@ use serde::{Deserialize, Serialize};
 
 /// A bounded continuous range, or evenly spaced choices when `step` is positive.
 /// Fixed settings have equal endpoints and consume no randomness.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(from = "StoredRange", into = "StoredRange")]
 pub struct ValueRange {
     pub min: f32,
@@ -71,7 +71,7 @@ impl ValueRange {
 }
 
 /// Compact authoring syntax: a fixed number or an explicit varying range.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged, deny_unknown_fields)]
 enum StoredRange {
     Fixed(f32),

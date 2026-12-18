@@ -16,7 +16,11 @@ impl Party {
             .get(group)
             .and_then(|g| g.get(usize::from(option)))
             .ok_or("unknown strategy option")?;
-        if member >= self.members.len() || definition.characters & (1 << member) == 0 {
+        if self
+            .members
+            .get(member)
+            .is_none_or(|member| !definition.characters.contains(&member.character))
+        {
             return Err("strategy is unavailable for this character".into());
         }
         let target = if let Some(index) = preset {
@@ -27,7 +31,9 @@ impl Party {
                 .strategy_presets
                 .as_mut()
                 .ok_or("strategy presets have not been prepared")?[index]
-                .members[member][group]
+                .members
+                .get_mut(&self.members[member].character)
+                .ok_or("strategy preset has no character")?[group]
         } else {
             &mut self.members[member].strategy[group]
         };

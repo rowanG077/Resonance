@@ -10,27 +10,35 @@ pub(crate) struct Preferences {
     /// At the title, battle_rank is the default difficulty for New Game.
     pub settings: CustomizeSettings,
     file: Option<PathBuf>,
+    /// No user choices yet. A restored party can supply the learning options.
+    implicit: bool,
 }
 impl Preferences {
     pub fn load(file: PathBuf) -> Result<Self> {
-        let mut settings: CustomizeSettings = match fs::read_to_string(&file) {
-            Ok(text) => toml::from_str(&text).context("read config.toml")?,
-            Err(error) if error.kind() == ErrorKind::NotFound => Default::default(),
-            Err(error) => return Err(error).context("read config.toml"),
+        let load_error = || {
+            format!(
+                "Cannot load {}. Run resonance-import migrate-saves to upgrade older button_map settings. See Upgrade your preferences in the installation guide.",
+                file.display()
+            )
         };
-        settings.validate().context("invalid config.toml")?;
-        settings.migrate_button_map();
+        let (settings, implicit): (CustomizeSettings, bool) = match fs::read_to_string(&file) {
+            Ok(text) => (toml::from_str(&text).with_context(load_error)?, false),
+            Err(error) if error.kind() == ErrorKind::NotFound => (Default::default(), true),
+            Err(error) => return Err(error).with_context(load_error),
+        };
+        settings.validate().with_context(load_error)?;
         Ok(Self {
             settings,
             file: Some(file),
+            implicit,
         })
     }
 
-    pub fn commit(&mut self, mut settings: CustomizeSettings) -> Result<()> {
+    pub fn commit(&mut self, settings: CustomizeSettings) -> Result<()> {
         settings.validate()?;
-        settings.migrate_button_map();
         // Keep the applied settings for this session even if the disk is unavailable.
         self.settings = settings;
+        self.implicit = false;
         if let Some(file) = &self.file {
             fs::create_dir_all(file.parent().unwrap())?;
             fs::write(file, toml::to_string_pretty(&self.settings)?)
@@ -46,11 +54,29 @@ impl Preferences {
         }
     }
 
-    pub fn apply(&self, session: &mut Session, new_game: bool) {
+    pub fn apply(&mut self, session: &mut Session, new_game: bool) {
         // Offline replays do not load a user configuration. Their default title
         // preferences must not replace the checkpoint's settings or forget artes.
         if !new_game && self.file.is_none() {
             return;
+        }
+        if self.implicit {
+            // Mirror the save in memory so update() sees no edit on load. The save
+            // stores the T/S choice, but only the learned variants reveal elemental
+            // learning. Recompute for each slot and use the defaults for New Game.
+            let restored = session.events().world.party.as_ref().filter(|_| !new_game);
+            self.settings.learn_both_arte_paths =
+                restored.is_some_and(|party| party.settings.preferences.learn_both_arte_paths);
+            self.settings.learn_elemental_artes = restored.is_some_and(|party| {
+                party.settings.preferences.learn_elemental_artes
+                    || session.data().rules.as_ref().is_some_and(|rules| {
+                        party
+                            .members
+                            .iter()
+                            .flat_map(|m| &m.techniques)
+                            .any(|id| rules.techniques[id].elemental)
+                    })
+            });
         }
         let apply = |party: &mut resonance_events::party::Party| {
             let settings = &mut party.settings.preferences;
@@ -63,6 +89,9 @@ impl Preferences {
             };
             *settings = self.settings.clone();
             settings.battle_rank = rank;
+            if self.implicit && !new_game {
+                return;
+            }
             if !settings.learn_elemental_artes {
                 party.forget_elemental_artes();
             }
@@ -108,7 +137,7 @@ pub(crate) fn update(world: &mut World) {
 
 pub(crate) fn restore(world: &mut World) {
     if world.contains_resource::<Preferences>() && world.contains_resource::<Session>() {
-        world.resource_scope(|world, preferences: Mut<Preferences>| {
+        world.resource_scope(|world, mut preferences: Mut<Preferences>| {
             preferences.apply(&mut world.resource_mut::<Session>(), false);
         });
     }
@@ -153,25 +182,15 @@ mod input_tests {
             preferences.commit(settings.clone())?;
             assert_eq!(Preferences::load(path.clone())?.settings, settings);
         }
-        // Existing config.toml files retain every setting when VSync is omitted.
-        let mut legacy: toml::Table = toml::from_str(&fs::read_to_string(&path)?)?;
-        assert!(legacy.remove("vsync").is_some());
-        assert!(legacy.remove("experimental_high_fps").is_some());
-        fs::write(&path, toml::to_string_pretty(&legacy)?)?;
-        let mut expected = preferences.settings;
-        expected.vsync = false;
-        expected.experimental_high_fps = false;
-        assert_eq!(Preferences::load(path.clone())?.settings, expected);
-        // OpenGL is no longer offered; a saved choice of it selects automatically.
-        legacy.insert("graphics_backend".into(), "opengl".into());
-        fs::write(&path, toml::to_string_pretty(&legacy)?)?;
-        expected.graphics_backend = GraphicsBackend::Automatic;
-        assert_eq!(Preferences::load(path)?.settings, expected);
+        let old = root.path().join("old.toml");
+        fs::write(&old, "button_map = [0, 1, 2, 3, 4, 5, 6]")?;
+        let error = Preferences::load(old.clone()).err().unwrap().to_string();
+        assert!(error.contains(&old.display().to_string()) && error.contains("button_map"));
         Ok(())
     }
 
     #[test]
-    fn physical_keymap_survives_config_toml_and_migrates_legacy_permutations() -> Result<()> {
+    fn physical_keymap_survives_config_toml() -> Result<()> {
         let root = tempfile::tempdir()?;
         let path = root.path().join("config.toml");
         let mut config = Preferences::load(path.clone())?;
@@ -184,17 +203,7 @@ mod input_tests {
             PhysicalInput::Axis(AxisDirection::RightRight),
         );
         config.commit(settings.clone())?;
-        assert_eq!(Preferences::load(path.clone())?.settings, settings);
-        std::fs::write(&path, "button_map = [2, 1, 0, 3, 4, 5, 6]\n")?;
-        let loaded = Preferences::load(path)?;
-        assert_eq!(loaded.settings.button_map, [0, 1, 2, 3, 4, 5, 6]);
-        assert!(
-            loaded
-                .settings
-                .keymap
-                .get(StandardAction::Confirm)
-                .contains(&PhysicalInput::Key("KeyX".into()))
-        );
+        assert_eq!(Preferences::load(path)?.settings, settings);
         Ok(())
     }
 }

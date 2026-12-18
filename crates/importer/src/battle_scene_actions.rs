@@ -7,7 +7,6 @@ use resonance_content::{
     battle_normal::Event,
     battle_projectile::{DamageKind, HitShape},
     battle_scene::SceneAction,
-    battle_voice::Sound,
 };
 use std::collections::BTreeMap;
 
@@ -76,14 +75,6 @@ fn contact(row: &[u8], rules: &[u8]) -> Result<MeleeContact> {
         height: number(row, 12)?,
         hit,
     })
-}
-
-fn voice(encoded: u16) -> Option<Sound> {
-    match encoded {
-        0 => None,
-        value if value & 0x8000 != 0 => Some(Sound::Stream(value & 0x7fff)),
-        value => Some(Sound::Cue(value + 501)),
-    }
 }
 
 fn variant(
@@ -190,7 +181,10 @@ fn variant(
                     dol::u16(commands, cursor + 6)? == 2,
                     "unsupported combination voice priority"
                 );
-                (Event::Voice(voice(dol::u16(commands, cursor + 4)?)), 8)
+                (
+                    Event::Voice(crate::battle_audio::voice(dol::u16(commands, cursor + 4)?)),
+                    8,
+                )
             }
             28 => {
                 ensure!(
@@ -267,7 +261,12 @@ pub(super) fn read(bytes: &[u8]) -> Result<BTreeMap<u8, SceneAction>> {
         .get(offsets[3]..)
         .context("combination commands exceed package")?;
     let mut actions = BTreeMap::new();
-    for (index, row) in section(bytes, 16, offsets[0])?.chunks_exact(28).enumerate() {
+    for (index, row) in section(bytes, 16, offsets[0])?
+        .as_chunks::<28>()
+        .0
+        .iter()
+        .enumerate()
+    {
         if dol::u16(row, 0)? != 0 {
             actions.insert(
                 index.try_into()?,

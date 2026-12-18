@@ -11,6 +11,29 @@ pub use resonance_content::battle_action::{HitCondition, HitElement, Power};
 pub(crate) const MIN_ATTACK_POWER: u16 = 10;
 pub(crate) const CHAIN_POWER_REDUCTION: u16 = 15;
 
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BattleDamageScale {
+    pub divide: bool,
+    pub multiply: bool,
+}
+impl From<bool> for BattleDamageScale {
+    fn from(divide: bool) -> Self {
+        Self {
+            divide,
+            multiply: false,
+        }
+    }
+}
+impl BattleDamageScale {
+    fn apply(self, amount: i64) -> i64 {
+        match (self.divide, self.multiply) {
+            (true, false) => amount / 2,
+            (false, true) => amount * 2,
+            _ => amount,
+        }
+    }
+}
+
 /// Independent decisions made while resolving a hit. Ineligible decisions do not draw.
 #[derive(Clone, Copy)]
 pub(crate) enum Draw {
@@ -521,11 +544,12 @@ pub(crate) fn resolve_contact(
     attack_power: u16,
     incoming: [f32; 3],
     roll: &mut dyn FnMut(Draw) -> u16,
-    all_divide: bool,
+    scale: impl Into<BattleDamageScale>,
     available_counts: [u8; 2],
     mode: ContactMode,
 ) -> (HitResult, Option<crate::conditions::ConditionLabel>) {
     use crate::{HitProtection, conditions::ConditionLabel};
+    let scale = scale.into();
     let unison = matches!(mode, ContactMode::Unison { .. });
     let held = matches!(
         mode,
@@ -559,13 +583,23 @@ pub(crate) fn resolve_contact(
         available_counts,
         roll,
     );
+    if !unison {
+        let bonus_basis_points = owner
+            .equipment
+            .combo_damage
+            .iter()
+            .map(|curve| curve.bonus_basis_points(target.reaction.combo_hits.max(0) as u32))
+            .max()
+            .unwrap_or(0);
+        amount += amount * i64::from(bonus_basis_points) / 10_000;
+    }
     amount = match affinity {
         Affinity::Weak => amount * 3 / 2,
         Affinity::Resistant => amount / 2,
         _ => amount,
     };
-    if all_divide && !unison {
-        amount /= 2;
+    if !unison {
+        amount = scale.apply(amount);
     }
     let mut hit = HitResult {
         amount: 0,
@@ -687,8 +721,8 @@ pub(crate) fn resolve_contact(
     if matches!(mode, ContactMode::Unison { bonus: true, .. }) {
         amount += amount / 10;
     }
-    if all_divide && unison {
-        amount /= 2;
+    if unison {
+        amount = scale.apply(amount);
     }
     hit.amount = contact_amount(amount);
     let survives = rule.prevents_defeat

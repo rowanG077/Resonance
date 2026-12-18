@@ -66,12 +66,31 @@ fn residency_probe() -> Result<()> {
     if let Some(rounds) = benchmark_rounds {
         return benchmark(&mut scenario, resolution, rounds);
     }
-    for map in [332, 340, 341, 376, 520, 374, 332, 3000, 332, 3000] {
+    for map in [
+        Some(332),
+        Some(340),
+        Some(341),
+        Some(376),
+        Some(520),
+        Some(374),
+        Some(332),
+        None,
+        Some(332),
+        None,
+    ] {
         // Build the initial save fixture before timing production admission.
-        scenario.request_scene(map)?;
-        scenario.wait_for_scene(map)?;
+        match map {
+            Some(map) => {
+                scenario.request_scene(map)?;
+                scenario.wait_for_scene(map)?;
+            }
+            None => {
+                scenario.request_world()?;
+                scenario.wait_for_world()?;
+            }
+        }
         eprintln!(
-            "Scene {map}: {:.1} ms",
+            "Scene {map:?}: {:.1} ms",
             scenario
                 .app
                 .world()
@@ -164,7 +183,7 @@ fn benchmark(scenario: &mut Scenario, resolution: crate::Resolution, rounds: u32
         record(scenario, &mut output, "field_battle", round)?;
         scenario.return_from_battle(request)?;
         record(scenario, &mut output, "battle_return", round)?;
-        scenario.enter(3000)?;
+        scenario.enter_world()?;
         record(scenario, &mut output, "field_to_world", round)?;
         let request = scenario.battle_realtime()?;
         record(scenario, &mut output, "world_battle", round)?;
@@ -212,8 +231,8 @@ fn record(scenario: &Scenario, output: &mut std::fs::File, kind: &str, round: u3
     Ok(())
 }
 
-fn capture_scene(scenario: &mut Scenario, output: &Path, map: u32) -> Result<()> {
-    if map < 3000 {
+fn capture_scene(scenario: &mut Scenario, output: &Path, map: Option<u32>) -> Result<()> {
+    if map.is_some() {
         scenario
             .app
             .insert_resource(TimeUpdateStrategy::ManualDuration(
@@ -230,10 +249,9 @@ fn capture_scene(scenario: &mut Scenario, output: &Path, map: u32) -> Result<()>
     }
     capture(
         &mut scenario.app,
-        &output.join(if map >= 3000 {
-            "world.png".into()
-        } else {
-            format!("field.{map}.png")
+        &output.join(match map {
+            None => "world.png".into(),
+            Some(map) => format!("field.{map}.png"),
         }),
     )
 }

@@ -1,27 +1,30 @@
 //! Bind fixed spatial patterns to the existing native released-spell lifecycle.
 use super::{
-    ActionResources, EffectResource, recoil,
-    stored_spells::{self, ACTIVE_START_TICKS, CONTACT_INITIALIZATION_TICKS, TRANSITION_TICKS},
+    ActionResources, EffectResource,
+    encounter::EncounterScene,
+    recoil,
+    stored_spells::{self, CONTACT_INITIALIZATION_TICKS, TRANSITION_TICKS},
 };
 use anyhow::Result;
 use resonance_battle::{
-    PreparedSpell, SpellEffect, SpellEffectPlacement, SpellLaunch, SpellOrigin, SpellProjectile,
+    PreparedSpell, SpellEffect, SpellEffectPlacement, SpellLaunch, SpellOrigin,
 };
 use resonance_content::{
-    battle_scene::{PatternOrigin, Scene, SpellRecipe},
+    battle_scene::{PatternOrigin, SpellRecipe},
     prepared::Files,
 };
 
 pub(super) fn prepare(
     files: &Files,
-    scene: &Scene,
+    recoil: &recoil::Parameters,
+    selected: &EncounterScene<EffectResource>,
     recipe: &SpellRecipe,
-    bank: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
+    let scene = &selected.choreography;
+    let bank = &selected.bank;
     recipe.validate(scene)?;
     let SpellRecipe::FixedPattern(pattern) = recipe;
-    let recoil = recoil::Parameters::load(files)?;
     let mut spell = stored_spells::scene_spell(
         scene,
         match pattern.origin {
@@ -39,29 +42,27 @@ pub(super) fn prepare(
         deferred: pattern.startup_deferred,
         captured_heading_offset: Some(pattern.heading_offset),
     });
+    spell.projectiles = selected.scheduled_projectiles(
+        files,
+        recoil,
+        resources,
+        pattern.contacts.iter().map(|contact| {
+            (
+                contact.tick,
+                usize::from(contact.projectile),
+                Some(usize::from(contact.hit_variant)),
+            )
+        }),
+        &[(0, bank), (2, bank), (6, bank)],
+    )?;
     let (sin, cos) = pattern.heading_offset.to_radians().sin_cos();
-    for contact in &pattern.contacts {
-        let source = &scene.projectiles[usize::from(contact.projectile)];
-        let rule = source.hit_variant(usize::from(contact.hit_variant))?;
-        let definition = resources.scene_projectile(
-            files,
-            &source.projectile,
-            rule,
-            &recoil,
-            bank,
-            &[(0, bank), (2, bank), (6, bank)],
-        )?;
+    for (shot, contact) in spell.projectiles.iter_mut().zip(&pattern.contacts) {
         let [x, y, z] = contact.offset;
         let offset = [x * cos + z * sin, y, z * cos - x * sin];
-        let creation_tick = TRANSITION_TICKS + ACTIVE_START_TICKS + contact.tick;
-        spell.projectiles.push(SpellProjectile {
-            at: creation_tick + CONTACT_INITIALIZATION_TICKS,
-            definition,
-            origin_offset: offset,
-            launch: SpellLaunch::Captured(pattern.heading_offset),
-        });
+        shot.origin_offset = offset;
+        shot.launch = SpellLaunch::Captured(pattern.heading_offset);
         spell.effects.push(SpellEffect {
-            at: creation_tick,
+            at: shot.at - CONTACT_INITIALIZATION_TICKS,
             appearance: resources.effect_member(bank, contact.effect_member)?,
             placement: SpellEffectPlacement::Scene(offset),
             deferred: true,
@@ -86,16 +87,12 @@ mod tests {
         );
         let library = resonance_content::library::Library::open(&root, &[])?;
         let mut snapshot = library.snapshot();
-        // Ordinary encounter preparation captures these shared contact rules
-        // before selecting any stored scenes.
-        for path in [
+        snapshot.read(
             resonance_content::battle_recoil::PATH,
-            resonance_content::battle_model::document::PARTY,
-        ] {
-            snapshot.read(path, resonance_content::preparation::JSON_LIMIT)?;
-        }
+            resonance_content::preparation::JSON_LIMIT,
+        )?;
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
-        let (mut scene, source_bank) = resonance_content::battle_scene::document::capture(
+        let (scene, source_bank) = resonance_content::battle_scene::document::capture(
             &mut snapshot,
             resonance_content::battle_scene::document::Kind::Technique,
             252,
@@ -103,6 +100,10 @@ mod tests {
             &|| false,
         )?;
         let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
+        let mut rules = resonance_content::battle_rules::recoil(&files)?;
+        let guard_speed = rules.guard_speed + 1.;
+        rules.guard_speed = guard_speed;
+        let recoil = recoil::Parameters::from_table(rules);
         let bank = EffectResource {
             resource: ResourceId(1),
             members: Vec::new(),
@@ -124,18 +125,24 @@ mod tests {
                 .collect::<Result<_>>()?,
             bank: Some(Arc::new(source_bank)),
         };
+        let mut selected = EncounterScene {
+            choreography: Arc::new(scene),
+            bank,
+        };
         let mut resources = ActionResources::default();
         let baseline = prepare(
             &files,
-            &scene,
-            scene.spell_recipe.as_ref().unwrap(),
-            &bank,
+            &recoil,
+            &selected,
+            selected.choreography.spell_recipe.as_ref().unwrap(),
             &mut resources,
         )?;
+        let contact = baseline.projectiles[0].definition.contact.as_ref().unwrap();
+        assert_eq!(contact.hit.reaction.recoil.guard_speed, guard_speed);
         let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
         resources.prepare_effects(&Default::default(), &mut |_| Ok(None), &diagnostics)?;
         assert!(!diagnostics.has_errors());
-        let mut recipe = scene.spell_recipe.clone().unwrap();
+        let mut recipe = selected.choreography.spell_recipe.clone().unwrap();
         let SpellRecipe::FixedPattern(pattern) = &mut recipe;
         pattern.lifetime += 10;
         pattern.heading_offset = 90.;
@@ -144,9 +151,9 @@ mod tests {
         pattern.contacts[0].effect_member = pattern.startup_member;
         let altered = prepare(
             &files,
-            &scene,
+            &recoil,
+            &selected,
             &recipe,
-            &bank,
             &mut ActionResources::default(),
         )?;
         assert_eq!(altered.duration, baseline.duration + 10);
@@ -169,19 +176,21 @@ mod tests {
         let SpellRecipe::FixedPattern(pattern) = &mut recipe;
         pattern.contacts[0].effect_member = u16::MAX;
         let mut invalid = ActionResources::default();
-        prepare(&files, &scene, &recipe, &bank, &mut invalid)?;
+        prepare(&files, &recoil, &selected, &recipe, &mut invalid)?;
         assert!(
             invalid
                 .prepare_effects(&Default::default(), &mut |_| Ok(None), &diagnostics)
                 .is_err()
         );
-        scene.projectiles.clear();
+        Arc::make_mut(&mut selected.choreography)
+            .projectiles
+            .clear();
         assert!(
             prepare(
                 &files,
-                &scene,
+                &recoil,
+                &selected,
                 &recipe,
-                &bank,
                 &mut ActionResources::default()
             )
             .is_err()

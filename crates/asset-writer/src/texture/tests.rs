@@ -32,6 +32,9 @@ fn converter_levels_survive_png_publication_without_filtering() -> Result<()> {
 
 #[test]
 fn malformed_dimensions_and_precision_are_rejected() -> Result<()> {
+    validate_mip_layout(8192, 8192, 1)?;
+    assert!(validate_mip_layout(8192, 8192, 2).is_err());
+    assert!(validate_mip_layout(1, MAX_DIMENSION + 1, 1).is_err());
     assert!(
         Pixels {
             width: 0,

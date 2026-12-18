@@ -1,13 +1,14 @@
 //! Named menu options and reset defaults; saved preferences keep their own values.
+use crate::input::{Keymap, StandardAction};
 use crate::menu_data::{
-    AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeData, CustomizeOption, CustomizeSettings,
-    DisplayMode, GraphicsBackend, Volumes, WindowColors,
+    AntiAliasing, CUSTOMIZE_OPTIONS, CustomizeOption, CustomizeSettings, DisplayMode,
+    GraphicsBackend, Volumes, WindowColors,
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
-pub const PATH: &str = "game/options.json";
+pub const PATH: &str = "game/options.jsonc";
 /// Fixed engine meanings and menu order.
 pub const OPTIONS: [&str; CUSTOMIZE_OPTIONS] = [
     "message_speed",
@@ -45,7 +46,7 @@ pub const BACKGROUNDS: [&str; 6] = [
     "window-fill",
 ];
 pub const BUTTONS: [&str; 7] = ["a", "b", "x", "y", "l", "r", "z"];
-pub const ACTIONS: [&str; 7] = [
+pub const ACTIONS: [&str; StandardAction::BATTLE.len()] = [
     "attack",
     "techniques",
     "defend",
@@ -77,7 +78,7 @@ pub const CONFIRMATIONS: [&str; 3] = [
     "forget_artes",
 ];
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
     pub options: BTreeMap<String, CustomizeOption>,
@@ -91,7 +92,7 @@ pub struct Document {
     pub confirmations: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Defaults {
     /// Updates per character, zero means immediate.
@@ -116,36 +117,24 @@ pub struct Defaults {
     pub combined_battles: bool,
     pub learn_elemental_artes: bool,
     pub learn_both_arte_paths: bool,
-    #[serde(default)]
     pub graphics_backend: GraphicsBackend,
     pub anti_aliasing: AntiAliasing,
-    #[serde(default)]
     pub vsync: bool,
-    #[serde(default)]
     pub experimental_high_fps: bool,
     pub display_mode: DisplayMode,
     pub resolution: [u32; 2],
 }
 
-fn ordered<T: Clone, const N: usize>(
-    rows: &BTreeMap<String, T>,
-    names: [&str; N],
-) -> Result<[T; N]> {
+fn require_names<T, const N: usize>(rows: &BTreeMap<String, T>, names: [&str; N]) -> Result<()> {
+    for name in names {
+        ensure!(rows.contains_key(name), "missing option entry {name}");
+    }
     ensure!(
         rows.len() == N,
         "expected {N} named option entries, got {}",
         rows.len()
     );
-    names
-        .into_iter()
-        .map(|name| {
-            rows.get(name)
-                .cloned()
-                .with_context(|| format!("missing option entry {name}"))
-        })
-        .collect::<Result<Vec<_>>>()?
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid option entries"))
+    Ok(())
 }
 fn index(name: &str, names: &[&str]) -> Result<u8> {
     names
@@ -154,22 +143,19 @@ fn index(name: &str, names: &[&str]) -> Result<u8> {
         .map(|index| index as u8)
         .with_context(|| format!("unknown option choice {name}"))
 }
-fn named<T>(names: &[&str], rows: impl IntoIterator<Item = T>) -> BTreeMap<String, T> {
-    names.iter().map(|s| (*s).to_owned()).zip(rows).collect()
-}
-/// Button glyphs belong to UI artwork. Options only assign actions to those buttons.
-pub fn control_buttons() -> [u8; 7] {
-    BUTTONS.map(|name| {
-        crate::menu_data::button_sprite(&format!("{name}_pressed")).expect("known controller glyph")
-    })
-}
 impl Defaults {
     pub fn prepare(&self, themes: &BTreeMap<String, WindowColors>) -> Result<CustomizeSettings> {
-        let controls = ordered(&self.controls, BUTTONS)?;
-        let buttons: Vec<_> = controls
-            .iter()
-            .map(|action| index(action, &ACTIONS))
-            .collect::<Result<_>>()?;
+        require_names(&self.controls, BUTTONS)?;
+        let mut keymap = Keymap::default();
+        let defaults = StandardAction::BATTLE
+            .map(|action| std::mem::take(&mut keymap.bindings[action as usize]));
+        for (name, bindings) in BUTTONS.into_iter().zip(defaults) {
+            let action = &self.controls[name];
+            let target = StandardAction::BATTLE[usize::from(index(action, &ACTIONS)?)];
+            let slot = &mut keymap.bindings[target as usize];
+            ensure!(slot.is_empty(), "duplicate control action {action}");
+            *slot = bindings;
+        }
         let settings = CustomizeSettings {
             message_speed: self.message_speed,
             battle_rank: index(&self.difficulty, &DIFFICULTIES)?,
@@ -183,8 +169,7 @@ impl Defaults {
             ),
             volumes: self.volumes,
             stereo: self.stereo,
-            button_map: buttons.try_into().unwrap(),
-            keymap: Default::default(),
+            keymap,
             battle_voiceover: self.battle_voiceover,
             event_voiceover: self.event_voiceover,
             skit_notifications: self.skit_notifications,
@@ -205,7 +190,11 @@ impl Defaults {
         settings.validate()?;
         Ok(settings)
     }
-    fn from_settings(settings: &CustomizeSettings, themes: &[WindowColors; 3]) -> Result<Self> {
+    pub fn from_settings(
+        settings: &CustomizeSettings,
+        themes: &[WindowColors; 3],
+        controls: BTreeMap<String, String>,
+    ) -> Result<Self> {
         settings.validate()?;
         Ok(Self {
             message_speed: settings.message_speed,
@@ -216,12 +205,7 @@ impl Defaults {
                 .then(|| settings.colors.clone()),
             volumes: settings.volumes,
             stereo: settings.stereo,
-            controls: named(
-                &BUTTONS,
-                settings
-                    .button_map
-                    .map(|id| ACTIONS[usize::from(id)].to_owned()),
-            ),
+            controls,
             battle_voiceover: settings.battle_voiceover,
             event_voiceover: settings.event_voiceover,
             skit_notifications: settings.skit_notifications,
@@ -241,68 +225,83 @@ impl Defaults {
         })
     }
 }
-impl Document {
-    pub fn prepare(&self) -> Result<CustomizeData> {
-        ordered(&self.confirmations, CONFIRMATIONS)?;
-        // Existing cooked libraries predate these host graphics options.
-        let mut options = self.options.clone();
-        options
-            .entry("graphics_backend".into())
-            .or_insert_with(|| CustomizeOption {
-                name: "Graphics Backend".into(),
-                description:
-                    "Choose a supported graphics backend.\nRestart the game to apply changes."
-                        .into(),
-            });
-        options
-            .entry("vsync".into())
-            .or_insert_with(|| CustomizeOption {
-                name: "VSync".into(),
-                description: "Synchronize frames with the display.\nHelps prevent screen tearing."
-                    .into(),
-            });
-        options
-            .entry("experimental_high_fps".into())
-            .or_insert_with(|| CustomizeOption {
-                name: "Enable experimental high FPS".into(),
-                description: "Smooths movement above 60 FPS.\nMay cause small visual glitches."
-                    .into(),
-            });
-        let data = CustomizeData {
-            options: ordered(&options, OPTIONS)?.into(),
-            difficulties: ordered(&self.difficulties, DIFFICULTIES)?,
-            actions: ordered(&self.actions, ACTIONS)?,
-            color_groups: ordered(&self.color_groups, COLOR_GROUPS)?,
-            volume_channels: ordered(&self.volume_channels, VOLUME_CHANNELS)?,
-            themes: ordered(&self.themes, WINDOWS)?,
-            defaults: self.defaults.prepare(&self.themes)?,
-            control_buttons: control_buttons(),
-            labels: self.labels.clone(),
-            confirmations: self.confirmations.clone(),
-        };
-        data.validate()?;
-        Ok(data)
-    }
-    pub fn from_data(data: &CustomizeData) -> Result<Self> {
-        data.validate()?;
-        ensure!(
-            data.control_buttons == control_buttons(),
-            "unsupported control button glyph roles"
-        );
-        Ok(Self {
-            options: named(&OPTIONS, data.options.clone()),
-            difficulties: named(&DIFFICULTIES, data.difficulties.clone()),
-            actions: named(&ACTIONS, data.actions.clone()),
-            color_groups: named(&COLOR_GROUPS, data.color_groups.clone()),
-            volume_channels: named(&VOLUME_CHANNELS, data.volume_channels.clone()),
-            themes: named(&WINDOWS, data.themes.clone()),
-            defaults: Defaults::from_settings(&data.defaults, &data.themes)?,
-            labels: data.labels.clone(),
-            confirmations: data.confirmations.clone(),
-        })
+
+#[derive(Debug, Clone)]
+pub struct Prepared {
+    pub document: Arc<Document>,
+    pub defaults: CustomizeSettings,
+}
+
+impl Prepared {
+    pub fn new(document: impl Into<Arc<Document>>) -> Result<Self> {
+        let document = document.into();
+        let defaults = document.validated_defaults()?;
+        Ok(Self { document, defaults })
     }
 }
 
-pub fn load(files: &crate::prepared::Files) -> Result<CustomizeData> {
-    files.json::<Document>(PATH)?.prepare()
+impl Document {
+    pub fn validated_defaults(&self) -> Result<CustomizeSettings> {
+        require_names(&self.confirmations, CONFIRMATIONS)?;
+        require_names(&self.options, OPTIONS)?;
+        require_names(&self.difficulties, DIFFICULTIES)?;
+        require_names(&self.actions, ACTIONS)?;
+        require_names(&self.color_groups, COLOR_GROUPS)?;
+        require_names(&self.volume_channels, VOLUME_CHANNELS)?;
+        require_names(&self.themes, WINDOWS)?;
+        let defaults = self.defaults.prepare(&self.themes)?;
+        for key in CONFIRMATIONS {
+            ensure!(
+                self.confirmations.get(key).is_some_and(|s| !s.is_empty()),
+                "missing option confirmation {key}"
+            );
+        }
+        for key in [
+            "cancel",
+            "default",
+            "cancel_help",
+            "default_help",
+            "on",
+            "off",
+            "stereo",
+            "mono",
+            "color",
+            "volume",
+        ] {
+            ensure!(
+                self.labels.get(key).is_some_and(|s| !s.is_empty()),
+                "missing customization label {key}"
+            );
+        }
+        Ok(defaults)
+    }
+    pub fn option_name(&self, row: usize) -> &str {
+        if row == 6 {
+            "Keymap"
+        } else {
+            &self.options[OPTIONS[row]].name
+        }
+    }
+    pub fn option_description(&self, row: usize) -> &str {
+        if row == 6 {
+            "Map keyboard keys, controller buttons, D-pad and sticks to standard actions."
+        } else {
+            &self.options[OPTIONS[row]].description
+        }
+    }
+    pub fn confirmation(&self, key: &str) -> Result<&str> {
+        self.confirmations
+            .get(key)
+            .map(String::as_str)
+            .with_context(|| format!("missing option confirmation {key}"))
+    }
+}
+
+pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
+    let document = if files.library().is_some() {
+        files.document_arc::<Document>(PATH)?
+    } else {
+        Arc::new(files.json(PATH)?)
+    };
+    Prepared::new(document)
 }

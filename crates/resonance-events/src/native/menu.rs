@@ -1,13 +1,47 @@
 use super::*;
+use symphonia_constants::{
+    CRAFTING_VENDOR_BASE, MenuCommand, NATIVE_CRAFTING_VENDOR_COUNT, NATIVE_SHOP_COUNT,
+};
 
 impl NativeHost<'_> {
     pub(super) fn request_menu(
         &mut self,
         _: NativeCall,
-        args: &[i32],
+        args: &[NativeValue],
         _: &mut Memory,
     ) -> Result<NativeResult, String> {
-        let target = crate::menu::Target::try_from(args[0])?;
+        use crate::menu::Target;
+        use resonance_content::{
+            menu_data::{crafting::Vendor, world_map::Shop},
+            resources::Resource,
+        };
+        let target = match &args[0] {
+            NativeValue::Asset(asset) if asset.family == Shop::FAMILY => {
+                Target::Shop(self.resources.key::<Shop>(&args[0])?)
+            }
+            NativeValue::Asset(asset) if asset.family == Vendor::FAMILY => {
+                Target::Crafting(self.resources.key::<Vendor>(&args[0])?)
+            }
+            NativeValue::Scalar(selector) if (0..NATIVE_SHOP_COUNT as i32).contains(selector) => {
+                Target::Shop(self.resources.key::<Shop>(&args[0])?)
+            }
+            NativeValue::Scalar(selector)
+                if (CRAFTING_VENDOR_BASE
+                    ..CRAFTING_VENDOR_BASE + NATIVE_CRAFTING_VENDOR_COUNT as i32)
+                    .contains(selector) =>
+            {
+                let id = NativeValue::Scalar(*selector - CRAFTING_VENDOR_BASE);
+                Target::Crafting(self.resources.key::<Vendor>(&id)?)
+            }
+            NativeValue::Scalar(selector) => match MenuCommand::try_from(*selector)
+                .map_err(|_| format!("script menu selector {selector} is not implemented"))?
+            {
+                MenuCommand::Main => Target::Main,
+                MenuCommand::GradeShop => Target::GradeShop,
+                MenuCommand::ClearSave => Target::ClearSave,
+            },
+            _ => return Err("resource is not a shop or crafting vendor".into()),
+        };
         require(self.world.menu_request.is_none(), "nested menu request")?;
         require(self.world.party.is_some(), "script menu requires a party")?;
         let data = self
@@ -15,15 +49,12 @@ impl NativeHost<'_> {
             .menu_data
             .as_ref()
             .ok_or("menu data is not cooked")?;
-        if let crate::menu::Target::Shop(id) = target {
-            require(
-                data.world_map.shops.get(usize::from(id)).is_some(),
-                "shop is not cooked",
-            )?;
+        if let crate::menu::Target::Shop(id) = &target {
+            require(data.world_map.shops.contains_key(id), "shop is not cooked")?;
         }
-        if let crate::menu::Target::Crafting(id) = target {
+        if let crate::menu::Target::Crafting(id) = &target {
             require(
-                data.crafting.vendors.get(usize::from(id)).is_some(),
+                data.crafting.vendors.contains_key(id),
                 "crafting vendor is not cooked",
             )?;
         }

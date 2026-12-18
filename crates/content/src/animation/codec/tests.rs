@@ -157,3 +157,101 @@ fn unselected_nodes_still_require_valid_hierarchies_and_transforms() -> Result<(
     assert!(NamedMotion::decode(&bytes).is_err());
     Ok(())
 }
+
+#[test]
+fn relative_motion_resolves_a_local_pose_without_changing_interpolation() -> Result<()> {
+    let mut skeleton = Skeleton::single("root");
+    skeleton.bones[0].bind.translation = [2., 3., 4.];
+    skeleton.bones[0].bind.scale = [2., 0., 4.];
+    let mut child = Skeleton::single("unkeyed").bones.remove(0);
+    child.parent = Some(0);
+    child.bind.translation = [0., 5., 0.];
+    skeleton.bones.push(child);
+    let reference = Motion {
+        duration_frames: 30.,
+        tracks: vec![Track {
+            bone: 0,
+            nodes: vec![std::sync::Arc::new(NodeTrack {
+                rotation: Some(Channel {
+                    interpolation: Interpolation::Linear,
+                    times: vec![0., 1.],
+                    values: vec![
+                        glam::Quat::IDENTITY.to_array(),
+                        glam::Quat::from_rotation_y(1.2).to_array(),
+                    ],
+                }),
+                ..NodeTrack::new(skeleton.bones[0].bind)
+            })],
+        }],
+    };
+    let relative = Motion {
+        duration_frames: 30.,
+        tracks: vec![Track {
+            bone: 0,
+            nodes: vec![std::sync::Arc::new(NodeTrack {
+                bind: Transform::default(),
+                translation: Some(Channel {
+                    interpolation: Interpolation::CubicSpline,
+                    times: vec![0., 1.],
+                    values: vec![[1.; 3], [0.; 3], [1.; 3], [1.; 3], [1.; 3], [1.; 3]],
+                }),
+                rotation: Some(Channel {
+                    interpolation: Interpolation::Linear,
+                    times: vec![0., 1.],
+                    values: vec![
+                        glam::Quat::IDENTITY.to_array(),
+                        glam::Quat::from_rotation_x(0.9).to_array(),
+                    ],
+                }),
+                scale: Some(Channel {
+                    interpolation: Interpolation::Linear,
+                    times: vec![0., 1.],
+                    values: vec![[0.; 3], [1.; 3]],
+                }),
+            })],
+        }],
+    };
+    let mut flat = skeleton.clone();
+    for bone in &mut flat.bones {
+        bone.parent = None;
+        bone.bind = Transform::default();
+    }
+    let relative = Motion::decode_for_skeleton(&relative.encode_nodes(&flat)?, &skeleton)?;
+    let restored = relative.resolve_reference(&skeleton, &reference, 15.)?;
+    assert_eq!(
+        restored.tracks[0].nodes[0]
+            .translation
+            .as_ref()
+            .unwrap()
+            .interpolation,
+        Interpolation::CubicSpline
+    );
+    let output = Motion::decode_for_skeleton(&restored.encode(&skeleton)?, &skeleton)?;
+    assert_eq!(output.duration_frames, 30.);
+    for frame in [0., 7.5, 15., 30.] {
+        let fraction = frame / 30.;
+        let actual = skeleton.sample(&output, frame)?.local;
+        let expected = Transform {
+            translation: [2. + fraction, 3. + fraction, 4. + fraction],
+            rotation: (glam::Quat::from_rotation_y(0.6)
+                * glam::Quat::from_rotation_x(0.9 * fraction))
+            .to_array(),
+            scale: [2. + fraction, fraction, 4. + fraction],
+        };
+        assert!(
+            actual[0]
+                .matrix()
+                .iter()
+                .flatten()
+                .zip(expected.matrix().iter().flatten())
+                .all(|(actual, expected)| (actual - expected).abs() < 0.00001)
+        );
+        assert_eq!(actual[1], skeleton.bones[1].bind);
+    }
+    assert!(
+        relative
+            .resolve_reference(&skeleton, &reference, 31.)
+            .is_err()
+    );
+    Ok(())
+}

@@ -99,10 +99,7 @@ impl Artwork {
                         image
                     }
                 };
-                let source: Handle<Image> = server
-                    .load_builder()
-                    .with_settings(|settings: &mut ImageLoaderSettings| settings.is_srgb = false)
-                    .load(texture.images[0].clone());
+                let source: Handle<Image> = server.load(texture.images[0].clone());
                 loaded.push(source.clone());
                 surfaces.push(Some(materials.add(Surface {
                     source: source.clone(),
@@ -180,10 +177,11 @@ impl Artwork {
         let mut handled = Vec::new();
         for (&id, overlay) in &world.overlays {
             let actor = world.actors.get(&id).context("overlay actor is missing")?;
+            let resource = overlay.resource;
             let bank = self
                 .banks
-                .get(&actor.resource)
-                .with_context(|| format!("uncooked overlay resource {:#x}", actor.resource))?;
+                .get(&resource)
+                .with_context(|| format!("uncooked overlay resource {resource:#x}"))?;
             let alpha = overlay.alpha(world.tick);
             let mut emit = |piece, texture: usize, rect, uv, color, scale, depth: f32| {
                 if bank.surfaces.get(texture).is_some_and(Option::is_some)
@@ -192,7 +190,7 @@ impl Artwork {
                     && (0. ..=200.).contains(&depth)
                 {
                     draws.push(Draw {
-                        resource: actor.resource,
+                        resource,
                         texture,
                         piece,
                         instance: actor.instance,

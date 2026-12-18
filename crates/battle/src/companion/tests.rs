@@ -17,7 +17,7 @@ fn selector<'a, 'r>(
     policy: Option<ResolvedPolicy>,
 ) -> selection::Selection<'a, 'r> {
     selection::Selection {
-        battle: &battle,
+        battle,
         owner,
         policy: policy.unwrap_or_else(|| battle.companion_policy(owner).unwrap()),
         random,
@@ -77,17 +77,20 @@ pub(crate) fn prepared() -> Result<PreparedBattle> {
                     normals,
                 })),
                 companion: Some(CompanionDefinition {
-                    character: crate::Character::Lloyd,
+                    character: Some(crate::Character::Lloyd),
                     target_strategies: crate::TargetPolicy::PARTY,
                     positioning: crate::tests::companion_positioning(),
                     normal_selection: crate::tests::companion_normal_selection(),
                     initial_policy: [0; 3],
                     defaults: [1, 5, 2],
-                    limits: std::array::from_fn(|i| PolicyLimits {
-                        tp_reserve_percent: i as u8 * 10,
-                        healing_threshold_percent: 90 - i as u8 * 10,
-                        buff_max_level_advantage: 8,
-                        idle_tp_reserve_percent: i as u8 * 10,
+                    limits: std::array::from_fn(|index| {
+                        let i = index + 1;
+                        PolicyLimits {
+                            tp_reserve_percent: i as u8 * 10,
+                            healing_threshold_percent: 90 - i as u8 * 10,
+                            buff_max_level_advantage: 8,
+                            idle_tp_reserve_percent: i as u8 * 10,
+                        }
                     }),
                 }),
                 decision: Some(DecisionDefinition {
@@ -379,21 +382,28 @@ fn idle_charge_accumulates_once_per_visit_including_action_admission() -> Result
 
 #[test]
 fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result<()> {
-    use crate::Character::{Colette, Sheena};
+    use crate::Character::{Colette, Raine, Sheena};
     use crate::Element::{Fire, Water};
+    use crate::SpellBenefit::{Buff, Haste};
     use crate::conditions::Buff::{HolySong, Quartz};
     use resonance_content::arte::AiTargetScope::{Group, Single};
 
-    for (buff, party_level, known_water, should_cast) in [
-        (Quartz(Water), 20, false, false),
-        (Quartz(Water), 20, true, true),
-        (HolySong, 20, false, true),
-        (HolySong, 21, false, false),
+    let haste = Haste {
+        percent: 20,
+        updates: 1800,
+    };
+    for (benefit, party_level, known_water, hasted, should_cast) in [
+        (Buff(Quartz(Water)), 20, false, false, false),
+        (Buff(Quartz(Water)), 20, true, false, true),
+        (Buff(HolySong), 20, false, false, true),
+        (Buff(HolySong), 21, false, false, false),
+        (haste, 20, false, false, true),
+        (haste, 20, false, true, false),
     ] {
-        let (caster, scope, targets, cost) = if buff == HolySong {
-            (Colette, Group, crate::RecoveryTargets::LivingAllies, 35)
-        } else {
-            (Sheena, Single, crate::RecoveryTargets::Target, 14)
+        let (caster, scope, targets, cost) = match benefit {
+            Buff(HolySong) => (Colette, Group, crate::RecoveryTargets::LivingAllies, 35),
+            Haste { .. } => (Raine, Single, crate::RecoveryTargets::Target, 14),
+            _ => (Sheena, Single, crate::RecoveryTargets::Target, 14),
         };
         let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
             spell: true,
@@ -404,18 +414,18 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
         let owner = ActorId(2);
         let setup = &mut prepared.resources.actor_setup[owner.index()];
         let policy = setup.companion.as_mut().unwrap();
-        policy.character = caster;
+        policy.character = Some(caster);
         policy.initial_policy = [1, 4, 1]; // Nearest, Save, Frontlines.
-        policy.limits[4].tp_reserve_percent = 75;
-        policy.limits[4].buff_max_level_advantage = 0;
+        policy.limits[3].tp_reserve_percent = 75;
+        policy.limits[3].buff_max_level_advantage = 0;
         let spell = setup.techniques[0].action;
-        prepared.resources.actions.entries[spell.0] = Arc::new(recovery_cast(
-            crate::SpellBenefit::Buff(buff),
-            targets,
-            cost,
-        ));
+        prepared.resources.actions.entries[spell.0] =
+            Arc::new(recovery_cast(benefit, targets, cost));
         for actor in &mut prepared.actors {
             actor.equipment.stats.level = if actor.side == Side::Party {
+                if hasted {
+                    actor.haste = crate::ActionRate::new(20, 1800);
+                }
                 party_level
             } else {
                 20
@@ -441,10 +451,10 @@ fn save_frontlines_selects_support_buffs_by_level_and_known_weakness() -> Result
             .context("companion never started its opening action")?;
         assert_eq!(battle.target(owner), Some(ActorId(3)));
         if should_cast {
-            assert_eq!(action.action, spell, "{caster:?} {buff:?}");
+            assert_eq!(action.action, spell, "{caster:?} {benefit:?}");
             assert_eq!(battle.actors[action.target.index()].side, Side::Party);
         } else {
-            assert!(action.normal.is_some(), "{caster:?} {buff:?}");
+            assert!(action.normal.is_some(), "{caster:?} {benefit:?}");
             assert_eq!(action.target, ActorId(3));
         }
     }
@@ -617,7 +627,7 @@ fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -
     let mut prepared = prepared_combo_arte(true)?;
     let setup = &mut prepared.resources.actor_setup[owner.index()];
     let companion = setup.companion.as_mut().unwrap();
-    companion.character = crate::Character::Regal;
+    companion.character = Some(crate::Character::Regal);
     companion.initial_policy = [1, 1, 6];
     setup.techniques[0].capabilities.regal_family = Some(crate::RegalArteFamily::Aerial);
     let battle = prepared.finish()?;
@@ -658,7 +668,7 @@ fn grounded_normal_opening_preserves_rising_until_an_approach_reselects_it() -> 
         battle.request_approach(
             crate::ActionRequest {
                 actor: owner,
-                target: target,
+                target,
                 action: selected.action,
             },
             target,
@@ -690,7 +700,7 @@ fn sheenas_summon_filter_applies_to_autonomous_choices_but_not_explicit_orders()
         .companion
         .as_mut()
         .unwrap();
-    companion.character = crate::Character::Sheena;
+    companion.character = Some(crate::Character::Sheena);
     companion.initial_policy = [1, 1, 6];
     let mut battle = prepared.finish()?;
     let mut random = battle.random;
@@ -822,7 +832,11 @@ fn automatic_normal_requests_use_the_authored_fallback_after_sampling() -> Resul
 #[test]
 fn unchanged_approach_does_not_query_geometry_or_consume_randomness() -> Result<()> {
     let prepared = prepared()?;
-    for character in [crate::Character::Lloyd, crate::Character::Colette] {
+    for character in [
+        None,
+        Some(crate::Character::Lloyd),
+        Some(crate::Character::Colette),
+    ] {
         let mut policy = prepared.resources.actor_setup[2]
             .companion
             .as_ref()

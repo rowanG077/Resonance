@@ -2,20 +2,22 @@
 //! whose meaning belongs to one field are stored in that field's actor document.
 use super::*;
 use crate::SceneClip;
+use symphonia_constants::FIRST_SHARED_FIELD_RESOURCE;
 
 /// Script joint identifiers map to editable GLB node names once for the library.
-pub const JOINT_MAPPINGS: &str = "meshes/joint-mappings.json";
+pub const JOINT_MAPPINGS: &str = "bindings/field-model-joints.jsonc";
 
 mod models;
-pub use models::{MODEL_GROUPS, ModelAlias, ModelMappings, ModelTarget};
+pub use models::{MODEL_GROUPS, ModelGroup, ModelMappings};
 mod animations;
 pub use animations::{AnimationJoint, AnimationMappings, AnimationTarget};
 
-pub const MODELS: &str = "meshes/mappings.json";
-pub const ANIMATIONS: &str = "animations/mappings.json";
-pub const ANIMATION_BINDINGS: &str = "animations/bindings.json";
+pub const MODELS: &str = "bindings/field-models.jsonc";
+pub const STANDALONE_MODELS: &str = "bindings/standalone-models.jsonc";
+pub const ANIMATIONS: &str = "bindings/animations.jsonc";
+pub const ANIMATION_BINDINGS: &str = "bindings/animation-targets.jsonc";
 
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Actors {
     /// Resolve script-computed IDs at an explicit preparation boundary.
@@ -26,6 +28,12 @@ pub struct Actors {
     pub local_resources: BTreeSet<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<ModelBinding>,
+    /// Native field selectors deliberately override shared roster routes.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::resources::NativeBindings::is_empty"
+    )]
+    pub native_models: ModelMappings,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub animations: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -34,19 +42,18 @@ pub struct Actors {
 
 /// A named shared model, a reusable roster, or a field-specific actor. One list
 /// preserves actor order while letting fields override any shared model.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum ModelBinding {
-    Shared(String),
+    Shared(ModelKey),
     Group { group: String },
     Local(Actor),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Actor {
-    pub resource: u32,
-    pub model: String,
+    pub model: ModelKey,
     /// Omit to use the model's default visibility. An empty override shows all nodes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hidden_geometry: Option<Vec<String>>,
@@ -54,10 +61,10 @@ pub struct Actor {
 
 /// One GLB and gameplay slot can serve several actors and model parts. Keep
 /// genuinely different rigs as separate bindings; never infer sharing from names.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnimationBinding {
-    pub actors: Vec<String>,
+    pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
     pub motion: String,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -70,7 +77,7 @@ pub struct AnimationBinding {
 
 /// Shared bank targets refer to one reusable joint map. Local field motions
 /// keep their joint overrides directly in `AnimationBinding`.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SharedBankBindings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -81,10 +88,10 @@ pub struct SharedBankBindings {
     pub banks: BTreeMap<u32, Vec<SharedAnimationBinding>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SharedAnimationBinding {
-    pub actors: Vec<String>,
+    pub actors: Vec<ModelKey>,
     pub parts: Vec<u16>,
     pub motion: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -102,73 +109,133 @@ fn is_default_slot(slot: &u16) -> bool {
     *slot == default_slot()
 }
 
+/// A selected resource already has a declared kind before preparation begins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ResourceSelection {
+    Model {
+        model: ModelKey,
+        binding: Option<u32>,
+    },
+    NativeAnimation(u32),
+    NativeCamera {
+        resource: u32,
+        path: String,
+    },
+}
+
 impl Actors {
-    /// Prepare only the model or motion bank chosen by a suspended script.
+    /// Resolve original script selectors using only declared native adapters.
+    pub fn select_native(
+        namespace: &crate::library::Library,
+        field: &Key,
+        resource: u32,
+    ) -> Result<ResourceSelection> {
+        let definition = namespace.catalogue::<Definition>()?.get(field)?;
+        let selected = namespace.document::<Self>(&definition.actors)?;
+        let (_, routes) = Self::expand_models(
+            selected.models.clone(),
+            selected.native_models.clone(),
+            namespace,
+        )?;
+        let local =
+            resource < FIRST_SHARED_FIELD_RESOURCE && selected.local_resources.contains(&resource);
+        if local {
+            return Ok(ResourceSelection::Model {
+                model: routes
+                    .get(&resource)
+                    .context("missing field-local model route")?
+                    .clone(),
+                binding: Some(resource),
+            });
+        }
+        if namespace.contains_key(ANIMATIONS)
+            && namespace
+                .document::<AnimationMappings>(ANIMATIONS)?
+                .0
+                .contains_key(&resource)
+        {
+            return Ok(ResourceSelection::NativeAnimation(resource));
+        }
+        let standalone = resource < FIRST_SHARED_FIELD_RESOURCE;
+        let path = if standalone {
+            STANDALONE_MODELS
+        } else {
+            MODELS
+        };
+        let model =
+            routes
+                .get(&resource)
+                .filter(|_| !standalone)
+                .or(if namespace.contains_key(path) {
+                    namespace.document::<ModelMappings>(path)?.find(resource)
+                } else {
+                    None
+                });
+        if let Some(model) = model {
+            return Ok(ResourceSelection::Model {
+                model: model.clone(),
+                binding: Some(if standalone {
+                    super::super::STANDALONE_MODEL_RESOURCE_BASE | resource
+                } else {
+                    resource
+                }),
+            });
+        }
+        let cameras = namespace.document::<crate::library::Mappings>("bindings/cameras.jsonc")?;
+        let path = cameras.target(resource)?.to_owned();
+        validate_path(&path)?;
+        Ok(ResourceSelection::NativeCamera { resource, path })
+    }
+
+    /// Prepare the declared model, camera, or animation selected by a suspended script.
     pub fn capture_resource(
         snapshot: &mut crate::library::Snapshot,
         assets: &mut FieldAssets,
-        resource: u32,
+        selection: &ResourceSelection,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Vec<ActorAssets>> {
-        let mappings: ModelMappings = snapshot.json(MODELS, crate::preparation::JSON_LIMIT)?;
-        let animations: AnimationMappings =
-            snapshot.json(ANIMATIONS, crate::preparation::JSON_LIMIT)?;
-        let standalone = resource < 53 && !assets.local_resources.contains(&resource);
-        let local_model = resource < 53 && assets.local_resources.contains(&resource);
-        let animation = !local_model && animations.iter().any(|(id, _)| id == resource);
-        let standalone_models: ModelMappings = if standalone && !animation {
-            snapshot.json(
-                "meshes/standalone/mappings.json",
-                crate::preparation::JSON_LIMIT,
-            )?
-        } else {
-            ModelMappings(BTreeMap::new())
-        };
-        let model = if standalone {
-            standalone_models.0.contains_key(&resource)
-        } else {
-            mappings.0.contains_key(&resource)
-        };
-        if !animation && !model {
-            let cameras: crate::library::Mappings =
-                snapshot.json("cameras/mappings.json", crate::preparation::JSON_LIMIT)?;
-            let path = cameras.resolve("cameras/mappings.json", resource, None)
-                .with_context(|| format!("script resource {resource:#x} is absent from model, animation and camera mappings"))?;
+        let namespace = snapshot.library().clone();
+        if let ResourceSelection::NativeCamera { resource, path } = selection {
             ensure!(!cancelled(), "resource preparation cancelled");
             let camera = crate::camera_motion::CameraMotion::decode(
-                &snapshot.read(&path, crate::preparation::ASSET_LIMIT)?,
+                &snapshot.read(path, crate::preparation::ASSET_LIMIT)?,
             )?;
-            assets.camera_tracks.insert(resource, camera);
+            assets.camera_tracks.insert(*resource, camera);
             return Ok(Vec::new());
         }
+        let animations = if namespace.contains_key(ANIMATIONS) {
+            Some(namespace.document::<AnimationMappings>(ANIMATIONS)?)
+        } else {
+            None
+        };
+        let animation = match selection {
+            ResourceSelection::NativeAnimation(id) => Some(*id),
+            _ => None,
+        };
         let mut banks = assets
             .actors
             .iter()
             .flat_map(|actor| &actor.parts)
             .flat_map(|part| &part.clips)
             .filter_map(|clip| clip.animation_resource)
-            .filter(|id| animations.target(*id).is_ok())
+            .filter(|id| animations.is_some_and(|mappings| mappings.0.contains_key(id)))
             .collect::<BTreeSet<_>>();
-        if animation {
-            banks = [resource].into();
-        } else if standalone {
-            banks.clear();
+        if let Some(id) = animation {
+            banks = [id].into();
         }
         let selected = Self {
-            models: if animation {
-                Vec::new()
-            } else if standalone {
-                vec![ModelBinding::Local(Actor {
-                    resource: super::super::STANDALONE_MODEL_RESOURCE_BASE | resource,
-                    model: standalone_models.model_path(resource)?,
-                    hidden_geometry: None,
-                })]
-            } else {
-                vec![ModelBinding::Shared(mappings.0[&resource].name().into())]
+            models: match selection {
+                ResourceSelection::Model { model, .. } => vec![ModelBinding::Shared(model.clone())],
+                _ => Vec::new(),
             },
             animations: banks
                 .into_iter()
-                .map(|id| animations.target(id).map(str::to_owned))
+                .map(|id| {
+                    animations
+                        .context("missing native animation declarations")?
+                        .target(id)
+                        .map(str::to_owned)
+                })
                 .collect::<Result<_>>()?,
             ..Default::default()
         };
@@ -176,24 +243,37 @@ impl Actors {
             ensure!(!cancelled(), "script resource preparation cancelled");
             snapshot.read(path, crate::preparation::ASSET_LIMIT)
         };
-        let mut actors = if animation {
+        let mut actors = if animation.is_some() {
             let mut actors = assets.actors.clone();
             Self::bind_animations(
                 selected.animations,
                 selected.local_animations,
                 &mut actors,
-                &mappings,
+                &namespace,
                 &mut read,
-                None,
             )?;
             actors
         } else {
-            selected.assemble(&mut read, None)?
+            let (actors, routes) = selected.assemble(&namespace, &mut read, None)?;
+            for (id, handle) in routes {
+                assets.model_bindings.entry(id).or_insert(handle);
+            }
+            if let ResourceSelection::Model {
+                model,
+                binding: Some(id),
+            } = selection
+            {
+                assets.model_bindings.insert(
+                    *id,
+                    u32::try_from(namespace.catalogue::<Model>()?.resolve(model)?)?,
+                );
+            }
+            actors
         };
         super::prepare_clips(
             actors.iter_mut().flat_map(|actor| &mut actor.parts),
             &mut read,
-            animation.then_some(resource),
+            animation,
             None,
             &mut super::Motions::new(),
         )?;
@@ -210,47 +290,33 @@ impl Actors {
 
     pub(super) fn assemble(
         self,
+        namespace: &crate::library::Library,
         read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
         common: Option<&Common>,
-    ) -> Result<Vec<ActorAssets>> {
-        let models = Self::expand_models(self.models, read)?;
-        let mappings: ModelMappings = if models.iter().any(|b| matches!(b, ModelBinding::Shared(_)))
-            || !self.animations.is_empty()
-            || !self.local_animations.is_empty()
+    ) -> Result<(Vec<ActorAssets>, BTreeMap<u32, u32>)> {
+        if self
+            .models
+            .iter()
+            .any(|row| matches!(row, ModelBinding::Group { .. }))
         {
-            json(read, MODELS)?
-        } else {
-            ModelMappings(BTreeMap::new())
-        };
-        let names = mappings.by_name()?;
+            read(MODEL_GROUPS)?;
+        }
+        let (models, routes) = Self::expand_models(self.models, self.native_models, namespace)?;
+        let catalogue = namespace.catalogue::<Model>()?;
         let mut actors = Vec::with_capacity(models.len());
-        let mut indices = BTreeMap::new();
-        for model in models {
-            let binding = match model {
-                ModelBinding::Shared(name) => {
-                    let &(resource, owner) = names
-                        .get(name.as_str())
-                        .with_context(|| format!("unknown model {name}"))?;
-                    Actor {
-                        resource,
-                        model: format!("meshes/{owner}/model.json"),
-                        hidden_geometry: None,
-                    }
-                }
-                ModelBinding::Local(actor) => actor,
-                ModelBinding::Group { .. } => unreachable!("expanded above"),
-            };
-            ensure!(
-                indices.insert(binding.resource, actors.len()).is_none(),
-                "duplicate actor resource {}",
-                binding.resource
-            );
-            let mut model: Model = json(read, &binding.model)?;
+        let mut selected = BTreeMap::new();
+        for binding in models {
+            read(&binding.model.entry_path())?;
+            let mut model = catalogue.get(&binding.model)?.clone();
+            let resource = u32::try_from(catalogue.resolve(&binding.model)?)?;
+            selected.insert(binding.model.clone(), resource);
             for part in &mut model.parts {
                 Common::prepare_geometry(part, read(&part.mesh)?, common)
                     .with_context(|| part.mesh.clone())?;
             }
-            model.validate().with_context(|| binding.model.clone())?;
+            model
+                .validate()
+                .with_context(|| binding.model.to_string())?;
             let hidden_nodes = model
                 .hidden_nodes(
                     binding
@@ -258,9 +324,11 @@ impl Actors {
                         .as_deref()
                         .unwrap_or(&model.hidden_geometry),
                 )
-                .with_context(|| binding.model.clone())?;
+                .with_context(|| binding.model.to_string())?;
             actors.push(ActorAssets {
-                resource: binding.resource,
+                resource,
+                character: model.character,
+                native_resource: model.native_resource,
                 parts: model.parts,
                 collision: match &model.collision {
                     Some(path) => collision_mesh::decode_model(&read(path)?)
@@ -270,26 +338,49 @@ impl Actors {
                 hidden_nodes,
             });
         }
+        let mut bindings = BTreeMap::new();
+        for (path, encoded) in [
+            (MODELS, 0),
+            (
+                STANDALONE_MODELS,
+                super::super::STANDALONE_MODEL_RESOURCE_BASE,
+            ),
+        ] {
+            if namespace.contains_key(path) {
+                read(path)?;
+                for (original, key) in namespace.document::<ModelMappings>(path)?.iter() {
+                    if let Some(&handle) = selected.get(key) {
+                        bindings.insert(encoded | original, handle);
+                    }
+                }
+            }
+        }
+        for (original, key) in routes {
+            bindings.insert(
+                original,
+                *selected.get(&key).with_context(|| {
+                    format!("native model route {original} targets unselected model {key}")
+                })?,
+            );
+        }
         Self::bind_animations(
             self.animations,
             self.local_animations,
             &mut actors,
-            &mappings,
+            namespace,
             read,
-            common,
         )?;
-        Ok(actors)
+        Ok((actors, bindings))
     }
 
-    fn bind_animations(
+    pub(super) fn bind_animations(
         animations: BTreeSet<String>,
         local_animations: BTreeMap<u32, Vec<AnimationBinding>>,
         actors: &mut [ActorAssets],
-        mappings: &ModelMappings,
+        namespace: &crate::library::Library,
         read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
-        common: Option<&Common>,
     ) -> Result<()> {
-        let names = mappings.by_name()?;
+        let models = namespace.catalogue::<Model>()?;
         let indices = actors
             .iter()
             .enumerate()
@@ -297,8 +388,10 @@ impl Actors {
             .collect::<BTreeMap<_, _>>();
         let mut banks = local_animations;
         if !animations.is_empty() {
-            let motions: AnimationMappings = json(read, ANIMATIONS)?;
-            let definitions = Common::bindings(&read(ANIMATION_BINDINGS)?, common)?;
+            read(ANIMATIONS)?;
+            read(ANIMATION_BINDINGS)?;
+            let motions = namespace.document::<AnimationMappings>(ANIMATIONS)?;
+            let definitions = namespace.document::<SharedBankBindings>(ANIMATION_BINDINGS)?;
             let mut bank_names = BTreeMap::new();
             for (id, name) in motions.iter() {
                 ensure!(
@@ -342,11 +435,7 @@ impl Actors {
                         })
                     })
                     .collect::<Result<Vec<_>>>()?;
-                let fallback = definitions.fallback(resource, &motions, mappings, actors)?;
-                ensure!(
-                    fallback || !bindings.is_empty(),
-                    "animation bank {resource} has no bindings for the loaded actors"
-                );
+                definitions.fallback(resource, motions, models, actors)?;
                 banks.insert(resource, bindings);
             }
         }
@@ -354,14 +443,8 @@ impl Actors {
             let mut targets = BTreeSet::new();
             for binding in bank {
                 validate_path(&binding.motion)?;
-                ensure!(
-                    !binding.actors.is_empty() && !binding.parts.is_empty(),
-                    "animation bank {resource} has an empty target list"
-                );
                 for name in &binding.actors {
-                    let &(actor, _) = names
-                        .get(name.as_str())
-                        .with_context(|| format!("unknown animation actor {name}"))?;
+                    let actor = u32::try_from(models.resolve(name)?)?;
                     for part in &binding.parts {
                         ensure!(
                             targets.insert((actor, *part, binding.resource_slot)),
@@ -428,10 +511,14 @@ mod installed_tests {
         for id in [332, 340, 359, 475] {
             let started = std::time::Instant::now();
             let mut snapshot = library.snapshot();
-            let path = snapshot.field(id)?;
-            let definition: super::super::Definition = snapshot.json(&path, 1024 * 1024)?;
+            let key = library
+                .document::<crate::resources::NativeBindings<Definition>>("bindings/fields.jsonc")?
+                .target(id)?
+                .clone();
+            let path = key.entry_path();
+            let definition = snapshot.capture_resource(&key)?;
             let mut reads = std::collections::BTreeMap::<String, usize>::new();
-            let field = definition.assemble(id, |path| {
+            let field = definition.assemble(&key, &library, |path| {
                 *reads.entry(path.into()).or_default() += 1;
                 snapshot.read(path, 64 * 1024 * 1024)
             })?;
@@ -469,13 +556,15 @@ mod installed_tests {
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
         let library = crate::library::Library::open(Path::new(&root), &[])?;
         let mut snapshot = library.snapshot();
-        let mappings = snapshot.mappings(crate::library::FIELDS)?.clone();
+        let mappings = library
+            .document::<crate::resources::NativeBindings<Definition>>("bindings/fields.jsonc")?;
         let mut count = 0;
-        for (id, name) in mappings.iter() {
-            let path = format!("fields/{name}/field.json");
+        for (_, key) in mappings.iter() {
+            let path = key.entry_path();
             let definition: super::super::Definition = snapshot.json(&path, 1024 * 1024)?;
             let field = definition.assemble_documents(
-                id,
+                key,
+                &library,
                 |path| snapshot.read(path, 64 * 1024 * 1024),
                 None,
             )?;

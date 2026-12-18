@@ -1,4 +1,4 @@
-use std::{env, fs, io, path::Path};
+use std::{env, error::Error, fs, io, path::Path};
 
 fn collect(directory: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Result<()> {
     println!("cargo:rerun-if-changed={}", directory.display());
@@ -25,7 +25,7 @@ fn collect(directory: &Path, files: &mut Vec<std::path::PathBuf>) -> io::Result<
     Ok(())
 }
 
-fn main() -> io::Result<()> {
+fn main() -> Result<(), Box<dyn Error>> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts");
     let mut files = Vec::new();
     for directory in ["std", "preview", "world", "field", "battle"] {
@@ -48,5 +48,6 @@ fn main() -> io::Result<()> {
     }
     published.push_str("];\n");
     let output = env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("missing OUT_DIR"))?;
-    fs::write(Path::new(&output).join("sources.rs"), published)
+    fs::write(Path::new(&output).join("sources.rs"), published)?;
+    Ok(())
 }

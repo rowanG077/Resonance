@@ -6,7 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const UNITS_PER_GRADE: u32 = 100;
 pub const MAX_GRADE: u32 = 99_999_999;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Benefit {
     ExSkills,
@@ -67,12 +78,12 @@ impl Benefit {
     ];
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Shop {
     pub options: Vec<Purchase>,
     pub labels: BTreeMap<String, String>,
 }
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Purchase {
     pub benefit: Benefit,
     pub price: u32,
@@ -81,6 +92,34 @@ pub struct Purchase {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excludes: Vec<Benefit>,
 }
+#[cfg(any(test, feature = "test-support"))]
+pub fn fixture() -> Shop {
+    Shop {
+        options: Benefit::ALL
+            .into_iter()
+            .map(|benefit| Purchase {
+                benefit,
+                price: 1,
+                name: format!("{benefit:?}"),
+                description: "Description".into(),
+                excludes: vec![],
+            })
+            .collect(),
+        labels: [
+            "heading",
+            "grade",
+            "finish",
+            "confirmation",
+            "yes",
+            "no",
+            "total_cost",
+        ]
+        .into_iter()
+        .map(|label| (label.into(), label.into()))
+        .collect(),
+    }
+}
+
 impl Shop {
     pub fn validate(&self) -> Result<()> {
         let benefits: BTreeSet<_> = self.options.iter().map(|p| p.benefit).collect();

@@ -4,16 +4,12 @@ use resonance_events::EventRuntime;
 use std::sync::Arc;
 
 pub fn start(
-    bytes: &[u8],
+    program: Arc<symphonia_script::Program>,
     assets: &FieldAssets,
-    read: impl FnMut(&str) -> anyhow::Result<Arc<[u8]>>,
+    files: &resonance_content::prepared::Files,
 ) -> anyhow::Result<EventRuntime> {
     assets.validate()?;
-    let mut resources = crate::field::resources(assets)?;
-    crate::field::bind_attachments(
-        &mut resources,
-        crate::field::attachments::prepare(assets, read)?,
-    )?;
+    let mut resources = crate::field::prepare_resource(assets, files)?;
     for model in resources.models.values_mut() {
         // The title draws actors before scripts read their bone matrices.
         model.attachment_pose_delay = 1;
@@ -21,8 +17,5 @@ pub fn start(
     resources
         .particles
         .insert(10, resonance_events::ParticleKind::Glow);
-    EventRuntime::new(
-        Arc::new(symphonia_script::Program::decode(bytes)?),
-        Arc::new(resources),
-    )
+    EventRuntime::new(program, Arc::new(resources))
 }

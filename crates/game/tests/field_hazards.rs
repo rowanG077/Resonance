@@ -1,15 +1,26 @@
 //! Room scripts own hazard recovery; exercise them through ordinary field updates.
 mod common;
 
-use common::{asset_root, cooked};
 use resonance_content::{field::FieldAssets, session::SessionData};
 use resonance_events::{PersistentState, input::Button, party::Party};
 use resonance_game::field::{FieldEntry, FieldInput, FieldSession};
-use std::{fs, sync::Arc};
+use std::sync::Arc;
 
 fn room(map: u32, position: [f32; 3]) -> FieldSession {
-    let root = asset_root();
-    let assets: FieldAssets = common::field(map);
+    let library = common::library();
+    let mut snapshot = library.snapshot();
+    let (_, assets): (_, FieldAssets) = resonance_content::field::document::capture_scene(
+        &mut snapshot,
+        &common::original(map),
+        || false,
+    )
+    .unwrap();
+    let script =
+        resonance_content::scenario::capture(&mut snapshot, &assets.script, &|| false).unwrap();
+    let files = Arc::new(
+        resonance_content::prepared::Files::from_snapshot(snapshot, || false, Default::default())
+            .unwrap(),
+    );
     assert!(
         resonance_game::field::navigation::WalkMesh::new(&assets.ground)
             .unwrap()
@@ -27,11 +38,14 @@ fn room(map: u32, position: [f32; 3]) -> FieldSession {
             ..Default::default()
         },
         position,
-        available_fields: (251..=266).collect(),
-        attachments: resonance_game::field::attachments::prepare(&assets, |path| {
-            Ok(fs::read(root.join(path))?.into())
-        })
-        .unwrap(),
+        available_fields: library
+            .catalogue()
+            .unwrap()
+            .select((251..=266).map(common::original))
+            .unwrap(),
+        attachments: resonance_game::field::attachments::prepare(&assets, |path| files.read(path))
+            .unwrap(),
+        menu_files: files,
         ..Default::default()
     };
     entry
@@ -39,13 +53,7 @@ fn room(map: u32, position: [f32; 3]) -> FieldSession {
         .memory
         .write(0x40, symphonia_script::Width::S32, 12_203_000)
         .unwrap();
-    let mut session = FieldSession::enter(
-        &fs::read(root.join(&assets.script)).unwrap(),
-        assets.messages.as_deref().map(cooked).unwrap_or_default(),
-        &assets,
-        entry,
-    )
-    .unwrap();
+    let mut session = FieldSession::enter(&script, &assets, entry).unwrap();
     for _ in 0..60 {
         step(&mut session, FieldInput::default());
     }
@@ -165,7 +173,7 @@ fn renegade_laser_hit_resets_the_grabbed_block_and_returns_control() {
             "hit recovery must clear the beam: {player:?}"
         );
         let checkpoint = session.checkpoint().expect("recovered room can be saved");
-        assert_eq!(checkpoint.map_id, 257);
+        assert_eq!(checkpoint.field, common::original(257));
 
         // Walk back to the replacement and move it using the same controls.
         for _ in 0..100 {

@@ -1,12 +1,16 @@
-//! GameCube voice archives directly into named FLAC files and silence clocks.
+//! GameCube voice archives directly into named FLACs and silence clocks.
 //! Skit voices are authored as silence, so their headers suffice for timing.
-use crate::{dol, text};
+mod skit;
+
+use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::field_audio::{
     document::SPEECH,
-    speech::{Clock, Mappings, Source},
+    speech::{Clock, Source},
 };
+use resonance_content::{resources::NativeBindings, sound};
 use serde::Deserialize;
+type Mappings = BTreeMap<u32, sound::Key>;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -25,15 +29,16 @@ const WORLD_SPEAKERS: [&str; 9] = [
 ];
 
 #[derive(Deserialize)]
-struct Binding {
-    skit: u32,
-    speakers: BTreeMap<u32, String>,
-}
-
-#[derive(Deserialize)]
 struct Scene {
     name: String,
-    lines: BTreeMap<String, String>,
+    #[serde(default)]
+    fields: Vec<u32>,
+    #[serde(default)]
+    speakers: BTreeMap<String, String>,
+    #[serde(default)]
+    silent: BTreeMap<String, String>,
+    #[serde(default)]
+    aliases: BTreeMap<String, String>,
 }
 
 struct Member {
@@ -100,55 +105,9 @@ fn read_member(file: &mut fs::File, member: &Member) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn names() -> Result<(BTreeMap<u32, Binding>, BTreeMap<u32, String>)> {
-    Ok((
-        serde_json::from_str(include_str!("skit-speech.json"))?,
-        serde_json::from_str(include_str!("skit-titles.json"))?,
-    ))
-}
-
-fn line_name(
-    source: &str,
-    bindings: &BTreeMap<u32, Binding>,
-    titles: &BTreeMap<u32, String>,
-) -> Result<String> {
-    let stem = source
-        .strip_suffix(".ahx")
-        .context("skit member is not an AHX stream")?;
-    let parts = stem.split('_').collect::<Vec<_>>();
-    ensure!(
-        parts.len() == 4 && parts[0] == "cht" && parts[3] == "a",
-        "unrecognized skit member {source}"
-    );
-    let group = parts[1].parse::<u32>()?;
-    let line = parts[2].parse::<u32>()?;
-    let Some(binding) = bindings.get(&group) else {
-        let kind = if [
-            68, 91, 101, 114, 167, 168, 169, 172, 324, 350, 428, 429, 430,
-        ]
-        .contains(&group)
-        {
-            "silence"
-        } else {
-            "line"
-        };
-        return Ok(format!("skits/unassigned/{kind}-{group:04}-{line:03}"));
-    };
-    let title = titles
-        .get(&binding.skit)
-        .cloned()
-        .unwrap_or_else(|| format!("skit-{:04}", binding.skit));
-    let speaker = binding
-        .speakers
-        .get(&line)
-        .map(String::as_str)
-        .unwrap_or("line");
-    Ok(format!("skits/{title}/{speaker}-{line:03}"))
-}
-
 fn archive_bases(exe: &[u8]) -> Result<BTreeMap<String, u32>> {
     let mut found = BTreeMap::new();
-    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;
@@ -169,10 +128,13 @@ fn archive_bases(exe: &[u8]) -> Result<BTreeMap<String, u32>> {
 
 /// Return only the skit entries for the single shared speech mapping. The
 /// caller merges these with event, battle and world speech before publication.
-pub fn skit_mappings(root: &Path, selected: Option<u32>) -> Result<Mappings> {
+pub fn skit_mappings(root: &Path, library: &Path, selected: Option<u32>) -> Result<Mappings> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let bases = archive_bases(&exe)?;
-    let (bindings, titles) = names()?;
+    // AFS group numbers and DOL skit IDs are independent. This index lets a
+    // focused import read just the package that supplies its subtitle speakers.
+    let groups = serde_json::from_str(include_str!("skit-voice-groups.json"))?;
+    let packages = crate::skit_assets::package_paths(root, &exe)?;
     let mut mappings = BTreeMap::new();
     for (source, filename) in ARCHIVES {
         let base = bases[source];
@@ -183,18 +145,14 @@ pub fn skit_mappings(root: &Path, selected: Option<u32>) -> Result<Mappings> {
         let mut file = fs::File::open(&path)
             .with_context(|| format!("missing GameCube skit archive {filename}"))?;
         let members = afs_index(&mut file)?;
-        for (member, entry) in members.iter().enumerate() {
-            let id = base | u32::try_from(member)?;
-            if selected.is_some_and(|wanted| wanted != id) {
-                continue;
-            }
-            let name = line_name(&entry.name, &bindings, &titles)?;
+        for (id, entry, name) in skit::archive_lines(&members, base, selected, &groups, &packages)?
+        {
             file.seek(SeekFrom::Start(entry.offset))?;
             let mut stream = [0; 20];
             file.read_exact(&mut stream)?;
             ensure!(
                 stream[..2] == [0x80, 0] && matches!(stream[4], 0x10 | 0x11),
-                "unsupported skit AHX member {member}"
+                "unsupported skit AHX voice {id}"
             );
             let silence = Clock {
                 channels: u16::from(stream[7]),
@@ -202,10 +160,17 @@ pub fn skit_mappings(root: &Path, selected: Option<u32>) -> Result<Mappings> {
                 frames: u32::from_be_bytes(stream[12..16].try_into()?),
             };
             silence.validate()?;
-            let source = Source::Silence { name, silence };
-            source.resolve()?;
+            let key = sound::Key::new(format!("audio/sounds/speech/{name}"))?;
+            output::resource(
+                library,
+                &key,
+                &sound::Definition::Voice {
+                    source: Source::Silence { silence },
+                    sample_rate: None,
+                },
+            )?;
             ensure!(
-                mappings.insert(id, source).is_none(),
+                mappings.insert(id, key).is_none(),
                 "duplicate skit voice {id}"
             );
         }
@@ -216,29 +181,183 @@ pub fn skit_mappings(root: &Path, selected: Option<u32>) -> Result<Mappings> {
     Ok(mappings)
 }
 
-fn event_name(source: &str, scenes: &BTreeMap<u32, Scene>) -> Result<String> {
+fn event_member(source: &str) -> Result<(u32, String)> {
     let stem = source
         .strip_suffix(".ahx")
         .context("event member is not an AHX stream")?;
-    let parts = stem.split('_').collect::<Vec<_>>();
+    let mut parts = stem.split('_');
+    let (Some("sce"), Some(scene), Some(line), Some(take), None) = (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) else {
+        anyhow::bail!("unrecognized event member {source}");
+    };
     ensure!(
-        parts.len() == 4 && parts[0] == "sce",
-        "unrecognized event member {source}"
+        line.len() == 3 && line.bytes().all(|b| b.is_ascii_digit()),
+        "invalid event line {source}"
     );
-    let scene_id = parts[1].parse::<u32>()?;
-    let line = parts[2].parse::<usize>()?;
-    if scene_id == 48 && (1..=9).contains(&line) {
-        return Ok(format!("world/{line:02}-{}", WORLD_SPEAKERS[line - 1]));
+    Ok((scene.parse()?, format!("{line}-{take}")))
+}
+
+type FieldSpeakers = BTreeMap<u32, BTreeSet<String>>;
+
+fn field_speakers(root: &Path, exe: &[u8], field: u32) -> Result<FieldSpeakers> {
+    use crate::field_core;
+    use symphonia_script::{
+        NativeCall,
+        message::Token,
+        scenario::{Analysis, calls},
+    };
+    ensure!(
+        (field as usize) < field_core::FIELD_COUNT,
+        "invalid event speech field {field}"
+    );
+    let row = dol::slice(exe, field_core::PHASES + 24 * field, 24)?;
+    let archive = field_core::native_archive(root, exe, row, field as usize)?
+        .with_context(|| format!("missing native event speech field {field}"))?;
+    let code = field_core::optional_section(&archive, 6)?.context("missing field scenario")?;
+    let scenario = Analysis::decode(code)?;
+    let messages = scenario.messages()?;
+    let mut speakers = FieldSpeakers::new();
+    for args in calls::decoded_arguments(&scenario, NativeCall::ConfigureDialogue)?.into_values() {
+        let (Some(title), Some(body)) = (args[6], args[7]) else {
+            continue;
+        };
+        let (Some(title), Some(body)) = (messages.get(title as usize), messages.get(body as usize))
+        else {
+            continue;
+        };
+        let speaker = match &title.tokens[..] {
+            [
+                Token::Control {
+                    opcode: 1,
+                    expression,
+                },
+            ] => expression
+                .constant()
+                .and_then(|id| u8::try_from(id).ok())
+                .and_then(|id| symphonia_constants::CharacterId::try_from(id).ok())
+                .and_then(|id| id.resource_name())
+                .map(str::to_owned),
+            [Token::Text { text }] => Some(
+                text.split(|c: char| !c.is_ascii_alphanumeric())
+                    .filter(|part| !part.is_empty())
+                    .map(str::to_ascii_lowercase)
+                    .collect::<Vec<_>>()
+                    .join("-"),
+            ),
+            _ => None,
+        };
+        let Some(speaker) = speaker.filter(|name| !name.is_empty()) else {
+            continue;
+        };
+        for token in &body.tokens {
+            if let Token::Control {
+                opcode: 9,
+                expression,
+            } = token
+                && let Some(id) = expression.constant().and_then(|id| u32::try_from(id).ok())
+            {
+                speakers.entry(id).or_default().insert(speaker.clone());
+            }
+        }
     }
-    let scene = scenes
-        .get(&scene_id)
-        .with_context(|| format!("event {scene_id} has no maintained name"))?;
-    let key = format!("{}-{}", parts[2], parts[3]);
-    let speaker = scene
-        .lines
-        .get(&key)
-        .with_context(|| format!("event {scene_id} line {key} has no maintained speaker"))?;
-    Ok(format!("events/{}/{speaker}", scene.name))
+    Ok(speakers)
+}
+
+struct EventSpeakers<'a> {
+    root: &'a Path,
+    exe: &'a [u8],
+    fields: BTreeMap<u32, FieldSpeakers>,
+}
+
+impl EventSpeakers<'_> {
+    fn lookup(&mut self, scene: &Scene, ids: &[u32]) -> Result<String> {
+        use std::collections::btree_map::Entry;
+        let mut names = BTreeSet::new();
+        for &field in &scene.fields {
+            let speakers = match self.fields.entry(field) {
+                Entry::Occupied(slot) => slot.into_mut(),
+                Entry::Vacant(slot) => slot.insert(field_speakers(self.root, self.exe, field)?),
+            };
+            for id in ids {
+                if let Some(candidates) = speakers.get(id) {
+                    names.extend(candidates.iter().cloned());
+                }
+            }
+        }
+        ensure!(names.len() == 1, "no unique dialogue speaker: {names:?}");
+        Ok(names.pop_first().unwrap())
+    }
+}
+
+fn event_names(
+    speakers: &mut EventSpeakers<'_>,
+    scenes: &BTreeMap<u32, Scene>,
+    members: &[Member],
+    base: u32,
+    selected: Option<u32>,
+) -> Result<BTreeMap<u32, String>> {
+    let mut groups = BTreeMap::<u32, BTreeMap<String, Vec<u32>>>::new();
+    for (i, member) in members.iter().enumerate() {
+        let (scene, line) = event_member(&member.name)?;
+        groups
+            .entry(scene)
+            .or_default()
+            .entry(line)
+            .or_default()
+            .push(base | u32::try_from(i)?);
+    }
+    let mut names = BTreeMap::new();
+    for (scene_id, lines) in groups {
+        if selected.is_some_and(|id| !lines.values().flatten().any(|value| *value == id)) {
+            continue;
+        }
+        let scene = scenes
+            .get(&scene_id)
+            .with_context(|| format!("event {scene_id} has no maintained name"))?;
+        // Additional takes sort after their line even when physically stored at the end
+        // of the AFS. Silent lines have their own numbering within the same scene.
+        let mut spoken = 0;
+        let mut silent = 0;
+        for (line, ids) in lines {
+            let original = line[..3].parse::<usize>()?;
+            let world = scene_id == 48 && (1..=WORLD_SPEAKERS.len()).contains(&original);
+            let quiet = scene.silent.get(&line);
+            let ordinal = if quiet.is_some() {
+                &mut silent
+            } else {
+                &mut spoken
+            };
+            if !world {
+                *ordinal += 1;
+            }
+            if selected.is_some_and(|id| !ids.contains(&id)) {
+                continue;
+            }
+            let name = if world {
+                format!("world/{original:02}-{}", WORLD_SPEAKERS[original - 1])
+            } else if let Some(alias) = scene.aliases.get(&line) {
+                format!("events/{}/{alias}", scene.name)
+            } else {
+                let speaker = if let Some(name) = quiet.or_else(|| scene.speakers.get(&line)) {
+                    name.clone()
+                } else {
+                    speakers
+                        .lookup(scene, &ids)
+                        .with_context(|| format!("event {scene_id} line {line}"))?
+                };
+                format!("events/{}/{speaker}-{ordinal:03}", scene.name)
+            };
+            for id in ids {
+                names.insert(id, name.clone());
+            }
+        }
+    }
+    Ok(names)
 }
 
 fn decode_ahx(bytes: &[u8]) -> Result<(Clock, Vec<i16>)> {
@@ -358,22 +477,21 @@ fn publish_voice(
     name: String,
     library: &Path,
     owners: &mut BTreeMap<String, Source>,
-) -> Result<Source> {
-    let target = library.join("audio/speech").join(format!("{name}.flac"));
+) -> Result<sound::Key> {
+    let key = sound::Key::new(format!("audio/sounds/speech/{name}"))?;
+    let relative = format!("{}/voice.flac", key.as_str());
+    let target = library.join(&relative);
     let (clock, samples) = match bytes.get(4) {
         Some(0x10 | 0x11) => decode_ahx(bytes)?,
         Some(2..=4) => decode_adx(bytes)?,
         _ => anyhow::bail!("unsupported native speech encoding"),
     };
     let source = if samples.iter().all(|&sample| sample == 0) {
-        Source::Silence {
-            name: name.clone(),
-            silence: clock,
-        }
+        Source::Silence { silence: clock }
     } else {
-        Source::Wave(format!("{name}.flac"))
+        Source::Wave(relative)
     };
-    source.resolve()?;
+    source.validate()?;
     if let Some(previous) = owners.get(&name) {
         ensure!(
             *previous == source,
@@ -391,24 +509,37 @@ fn publish_voice(
         }
     } else {
         if matches!(&source, Source::Wave(_)) {
-            crate::output::flac(&target, clock.channels, clock.sample_rate, &[&samples])
+            output::flac(&target, clock.channels, clock.sample_rate, &[&samples])
                 .with_context(|| format!("write speech recording {}", target.display()))?;
         }
         owners.insert(name, source.clone());
     }
-    Ok(source)
+    output::resource(
+        library,
+        &key,
+        &sound::Definition::Voice {
+            source,
+            sample_rate: None,
+        },
+    )?;
+    Ok(key)
 }
 
 /// Convert event dialogue and the nine named overworld lines. Returns the
-/// entries for the shared speech mapping; FLAC files are written to their final
+/// entries for the shared speech mapping; FLACs are written to their final
 /// human-readable owners. A selected ID cooks only one line for quick review.
 pub fn cook_event_speech(root: &Path, library: &Path, selected: Option<u32>) -> Result<Mappings> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let scenes: BTreeMap<u32, Scene> = serde_json::from_str(include_str!("event-speech.json"))?;
     let mut mappings = BTreeMap::new();
     let mut owners = BTreeMap::<String, Source>::new();
+    let mut speakers = EventSpeakers {
+        root,
+        exe: &exe,
+        fields: BTreeMap::new(),
+    };
     let mut archives = Vec::new();
-    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;
@@ -441,6 +572,7 @@ pub fn cook_event_speech(root: &Path, library: &Path, selected: Option<u32>) -> 
         let mut file = fs::File::open(&path)
             .with_context(|| format!("missing GameCube event archive {filename}"))?;
         let members = afs_index(&mut file)?;
+        let mut names = event_names(&mut speakers, &scenes, &members, base, selected)?;
         eprintln!(
             "  [{}/{} jobs] Event speech: {filename} ({} lines)",
             job + 1,
@@ -460,7 +592,7 @@ pub fn cook_event_speech(root: &Path, library: &Path, selected: Option<u32>) -> 
             if selected.is_some_and(|wanted| wanted != id) {
                 continue;
             }
-            let name = event_name(&entry.name, &scenes)?;
+            let name = names.remove(&id).context("missing event voice name")?;
             let bytes = read_member(&mut file, entry)?;
             let source = publish_voice(&bytes, name, library, &mut owners)
                 .with_context(|| format!("decode event voice {id} ({})", entry.name))?;
@@ -476,12 +608,40 @@ pub fn cook_event_speech(root: &Path, library: &Path, selected: Option<u32>) -> 
     Ok(mappings)
 }
 
+/// Both battle audio formats identify the actor group separately from the voice slot.
+#[derive(Deserialize)]
+pub(crate) struct BattleNames {
+    enemy_groups: BTreeMap<u16, String>,
+    lines: BTreeMap<u32, String>,
+}
+
+impl BattleNames {
+    pub(crate) fn read() -> Result<Self> {
+        Ok(serde_json::from_str(include_str!("battle-speech.json"))?)
+    }
+
+    pub(crate) fn line(&self, slot: u32, group: u16) -> Result<std::borrow::Cow<'_, str>> {
+        if let Some(label) = self.lines.get(&slot) {
+            return Ok(label.as_str().into());
+        }
+        let owner = u8::try_from(group)
+            .ok()
+            .and_then(|id| symphonia_constants::PartyCharacterId::try_from(id).ok())
+            .and_then(symphonia_constants::PartyCharacterId::resource_name)
+            .or_else(|| self.enemy_groups.get(&group).map(String::as_str))
+            .with_context(|| {
+                format!("battle voice {slot} has no actor group {group} or line label")
+            })?;
+        Ok(format!("{owner}/voice-{slot:04}").into())
+    }
+}
+
 /// Battle streams have both their short playback ID and their full voice ID.
 /// Both map to one named recording (or one explicit silence clock).
 pub fn cook_battle_speech(root: &Path, library: &Path, selected: Option<u32>) -> Result<Mappings> {
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let mut declaration = None;
-    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(&exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;
@@ -505,12 +665,12 @@ pub fn cook_battle_speech(root: &Path, library: &Path, selected: Option<u32>) ->
             "voice {id} is not a battle stream"
         );
     }
-    let names: BTreeMap<u32, String> = serde_json::from_str(include_str!("battle-speech.json"))?;
+    let names = BattleNames::read()?;
     let mut file = fs::File::open(root.join("disc1/files/BTL/btlvoice.afs"))?;
     let members = afs_index(&mut file)?;
     ensure!(
-        names.len() == members.len(),
-        "battle voice names do not cover the archive"
+        members.len() == 2134,
+        "unexpected battle voice archive length"
     );
     let mut owners = BTreeMap::new();
     let mut mappings = BTreeMap::new();
@@ -529,9 +689,14 @@ pub fn cook_battle_speech(root: &Path, library: &Path, selected: Option<u32>) ->
         if selected.is_some_and(|wanted| wanted != short && wanted != full) {
             continue;
         }
-        let name = names
-            .get(&short)
-            .with_context(|| format!("battle voice {short} lacks a maintained name"))?;
+        let group = entry
+            .name
+            .strip_prefix("btl_")
+            .and_then(|stem| stem.split_once('_'))
+            .with_context(|| format!("invalid battle voice member {}", entry.name))?
+            .0
+            .parse::<u16>()?;
+        let name = names.line(short, group)?;
         let name = format!("battle/{name}");
         let bytes = read_member(&mut file, entry)?;
         let source = publish_voice(&bytes, name, library, &mut owners)
@@ -555,9 +720,14 @@ pub fn cook_battle_speech(root: &Path, library: &Path, selected: Option<u32>) ->
 }
 
 /// One publication point for the complete human-named speech library.
-pub fn cook_speech(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let target = library.join(SPEECH);
-    let mut mappings = skit_mappings(root, None)?;
+    output::clear_scopes(
+        library,
+        &[root],
+        &[output::Scope::Tree("audio/sounds/speech")],
+    )?;
+    let mut mappings = skit_mappings(root, library, None)?;
     for (id, source) in cook_event_speech(root, library, None)?
         .into_iter()
         .chain(cook_battle_speech(root, library, None)?)
@@ -567,27 +737,16 @@ pub fn cook_speech(root: &Path, library: &Path) -> Result<()> {
             "duplicate speech ID {id}"
         );
     }
-    for path in mappings
-        .values()
-        .filter_map(Source::path)
-        .collect::<BTreeSet<_>>()
-    {
-        let path = library.join("audio/speech").join(path);
-        let metadata = fs::symlink_metadata(&path)
-            .with_context(|| format!("missing speech recording {}", path.display()))?;
-        ensure!(
-            metadata.file_type().is_file() && metadata.len() > 0,
-            "incomplete speech recording: {}",
-            path.display()
-        );
-    }
-    crate::output::json(&target, &mappings)
+    output::json(
+        &target,
+        &NativeBindings::<sound::Definition>::new(mappings)?,
+    )
 }
 
 fn native_voice_archives(exe: &[u8]) -> Result<(BTreeMap<u32, String>, u32)> {
     let mut archives = BTreeMap::new();
     let mut battle_base = None;
-    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.chunks_exact(12) {
+    for row in dol::slice(exe, DIRECTORY, 18 * 12)?.as_chunks::<12>().0 {
         let pointer = dol::u32(row, 0)?;
         if pointer == 0 {
             break;

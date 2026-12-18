@@ -233,8 +233,14 @@ mod tests {
             (document::TECHNIQUES, 314),
             (document::SKILLS, 228),
         ] {
-            let path = snapshot.resolve(mapping, id, Some("scene.json"))?;
-            let scene: document::Definition = snapshot.json(&path, 16 * 1024 * 1024)?;
+            let key = snapshot
+                .document::<resonance_content::resources::NativeBindings<document::Definition>>(
+                    mapping,
+                )?
+                .target(id)?
+                .clone();
+            let path = key.entry_path();
+            let scene = snapshot.capture_resource(&key)?;
             let weapon = scene.weapon.context("missing scene weapon")?;
             assert!(weapon.parts.keys().copied().eq([0]));
             let expected = if mapping == document::SKILLS {

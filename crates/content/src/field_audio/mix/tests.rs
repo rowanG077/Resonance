@@ -11,18 +11,28 @@ fn original() -> Mix {
     let field = [0.8, 0.7, 3.6, 0.6, 0.08];
     let battle = [0.7, 0.7, 2.5, 0.6, 0.05];
     let effects = [1., 0.5, 1., 0.8, 0.01];
-    Mix {
-        music_reverbs: MusicReverbs {
-            presets: vec![field, battle],
-            selectors: vec![0, 1, 2, 0],
-        },
-        voice_gains: (0..128).map(|v| v as f32 / 127.).collect(),
-        field_reverbs: [field, effects],
-        battle_reverbs: [battle, effects],
-    }
+    Mix::from_native(
+        (0..128).map(|v| v as f32 / 127.).collect(),
+        [field, effects],
+        [battle, effects],
+    )
+    .unwrap()
 }
 fn document() -> Result<Value> {
-    Ok(serde_json::from_slice(&serde_json::to_vec(&original())?)?)
+    let mut doc: Value = serde_json::from_slice(&serde_json::to_vec(&original())?)?;
+    let effects = doc["reverbs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("field-effects")
+        .unwrap();
+    doc["reverbs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("battle-effects");
+    doc["reverbs"]["effects"] = effects;
+    doc["field_reverbs"]["auxiliary_b"] = "effects".into();
+    doc["battle_reverbs"]["auxiliary_b"] = "effects".into();
+    Ok(doc)
 }
 
 #[test]
@@ -32,18 +42,26 @@ fn named_mix_preserves_parameters_gains_and_every_music_action() -> Result<()> {
     assert_eq!(doc["reverbs"].as_object().unwrap().len(), 3);
     assert_eq!(doc["field_reverbs"]["auxiliary_b"], "effects");
     assert_eq!(doc["battle_reverbs"]["auxiliary_b"], "effects");
-    assert_eq!(doc["music_reverbs"]["keep_current"], json!([0, 3]));
+    assert!(doc.get("music_reverbs").is_none());
     let after: Mix = serde_json::from_value(doc)?;
-    assert_eq!(after.field_reverbs, before.field_reverbs);
-    assert_eq!(after.battle_reverbs, before.battle_reverbs);
-    assert_eq!(after.voice_gains, before.voice_gains);
-    for id in 0..4 {
-        assert_eq!(
-            after.music_reverbs.for_song(id)?,
-            before.music_reverbs.for_song(id)?
-        );
+    assert_eq!(after.field_reverbs(), before.field_reverbs());
+    assert_eq!(after.battle_reverbs(), before.battle_reverbs());
+    assert_eq!(after.0.voice_gains, before.0.voice_gains);
+    // Each selected Music owns its override; None retains the live room.
+    for reverb in [
+        None,
+        Some(before.field_reverbs()[0]),
+        Some(before.battle_reverbs()[0]),
+        None,
+    ] {
+        let music = crate::music::Definition {
+            file: "audio/music/test/song.flac".into(),
+            reverb: reverb.map(Into::into),
+        };
+        let restored: crate::music::Definition =
+            serde_json::from_slice(&serde_json::to_vec(&music)?)?;
+        assert_eq!(restored.reverb.map(<[f32; 5]>::from), reverb);
     }
-    assert!(after.music_reverbs.for_song(4).is_err());
     Ok(())
 }
 
@@ -52,7 +70,7 @@ fn named_mix_mods_share_presets_and_keep_local_overrides() -> Result<()> {
     let base = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
     fs::write(
-        base.path().join("content.json"),
+        base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(
             &json!({"version":crate::library::VERSION,"game":crate::library::GAME}),
         )?,
@@ -73,9 +91,9 @@ fn named_mix_mods_share_presets_and_keep_local_overrides() -> Result<()> {
         }],
     )?;
     let after = Mix::read(&mut library.snapshot())?;
-    assert_eq!(after.field_reverbs[1][2], 0.25);
-    assert_eq!(after.battle_reverbs[1][2], 0.25);
-    assert_eq!(after.music_reverbs.for_song(1)?.unwrap()[4], 0.02);
+    assert_eq!(after.field_reverbs()[1][2], 0.25);
+    assert_eq!(after.battle_reverbs()[1][2], 0.25);
+    assert_eq!(after.field_reverbs()[0][4], 0.02);
     let mut local: Definition = serde_json::from_value(json!({"reverbs":{
         "auxiliary_a":{"coloration":0.1,"mix":0.2,"decay_seconds":0.3,"damping":0.4,"predelay_seconds":0.01},
         "auxiliary_b":{"coloration":0.5,"mix":0.6,"decay_seconds":0.7,"damping":0.8,"predelay_seconds":0.02}
@@ -85,15 +103,11 @@ fn named_mix_mods_share_presets_and_keep_local_overrides() -> Result<()> {
         environment.reverbs,
         [[0.1, 0.2, 0.3, 0.4, 0.01], [0.5, 0.6, 0.7, 0.8, 0.02]]
     );
-    assert_eq!(environment.program_reverbs(Some(0))?, environment.reverbs);
-    assert_eq!(
-        environment.program_reverbs(Some(1))?[0],
-        after.field_reverbs[0]
-    );
+    assert_eq!(environment.voice_gains.as_slice(), after.0.voice_gains);
     local.reverbs = None;
     assert_eq!(
         local.environment(&mut library.snapshot())?.reverbs,
-        after.field_reverbs
+        after.field_reverbs()
     );
     Ok(())
 }
@@ -102,21 +116,16 @@ fn named_mix_mods_share_presets_and_keep_local_overrides() -> Result<()> {
 fn named_mix_accepts_an_additional_authored_preset_without_platform_slots() -> Result<()> {
     let mut doc = document()?;
     doc["reverbs"]["small-room"] = json!({"coloration":0.2,"mix":0.3,"decay_seconds":0.4,"damping":0.5,"predelay_seconds":0.01});
-    doc["music_reverbs"]["keep_current"] = json!([0]);
-    doc["music_reverbs"]["small-room"] = json!([3]);
-    let mix: Mix = serde_json::from_value(doc)?;
-    assert_eq!(mix.music_reverbs.presets.len(), 3);
+    doc["field_reverbs"]["auxiliary_a"] = "small-room".into();
+    let mix: Mix = serde_json::from_value(doc.clone())?;
+    // The original field preset is now unused; both effects buses still share one named preset.
     assert_eq!(
-        mix.music_reverbs.for_song(3)?,
-        Some([0.2, 0.3, 0.4, 0.5, 0.01])
+        serde_json::from_slice::<Value>(&serde_json::to_vec(&mix)?)?,
+        doc
     );
+    assert_eq!(mix.field_reverbs()[0], [0.2, 0.3, 0.4, 0.5, 0.01]);
     let again: Mix = serde_json::from_slice(&serde_json::to_vec(&mix)?)?;
-    for id in 0..4 {
-        assert_eq!(
-            again.music_reverbs.for_song(id)?,
-            mix.music_reverbs.for_song(id)?
-        );
-    }
+    assert_eq!(again, mix);
     Ok(())
 }
 
@@ -124,8 +133,8 @@ fn named_mix_accepts_an_additional_authored_preset_without_platform_slots() -> R
 fn named_mix_rejects_missing_choices_unknown_names_and_invalid_units() -> Result<()> {
     for (pointer, value) in [
         ("/field_reverbs/auxiliary_a", json!("absent")),
-        ("/music_reverbs/field", json!([1, 2])),
-        ("/music_reverbs/battle", json!([])),
+        ("/field_reverbs/auxiliary_b", json!([1, 2])),
+        ("/battle_reverbs/auxiliary_b", json!([])),
         ("/reverbs/field/decay_seconds", json!(-1)),
         ("/reverbs/field/predelay_seconds", json!(100)),
         ("/voice_gains", json!([])),
@@ -137,7 +146,11 @@ fn named_mix_rejects_missing_choices_unknown_names_and_invalid_units() -> Result
             "accepted invalid mix {pointer}"
         );
     }
-    let old = json!({"music_reverbs":{"presets":[[0.5,0.5,1.,0.5,0.]],"selectors":[0]},"voice_gains":original().voice_gains,"field_reverbs":vec![[0.5,0.5,1.,0.5,0.];2],"battle_reverbs":vec![[0.5,0.5,1.,0.5,0.];2]});
+    let mut unused = document()?;
+    unused["reverbs"]["unused"] = unused["reverbs"]["field"].clone();
+    unused["reverbs"]["unused"]["decay_seconds"] = json!(-1.0);
+    assert!(serde_json::from_value::<Mix>(unused).is_err());
+    let old = json!({"music_reverbs":{"presets":[[0.5,0.5,1.,0.5,0.]],"selectors":[0]},"voice_gains":original().0.voice_gains,"field_reverbs":vec![[0.5,0.5,1.,0.5,0.];2],"battle_reverbs":vec![[0.5,0.5,1.,0.5,0.];2]});
     assert!(serde_json::from_value::<Mix>(old).is_err());
     Ok(())
 }

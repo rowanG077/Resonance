@@ -34,7 +34,8 @@ fn load(app: &mut App, path: &str) -> Result<Handle<Gltf>> {
     let since = Instant::now();
     while !server.is_loaded_with_dependencies(original.id()) {
         app.update();
-        for id in [original.id().untyped()] {
+        {
+            let id = original.id().untyped();
             if let Some(bevy::asset::LoadState::Failed(error)) = server.get_load_state(id) {
                 anyhow::bail!("{path}: {error}");
             }
@@ -263,8 +264,9 @@ fn installed_models_match_gltf_assets() -> Result<()> {
     let mut snapshot = library.snapshot();
     let mut paths = BTreeSet::new();
     for id in [332, 340, 341, 376, 520, 374, 464] {
+        let key = library.native_key::<resonance_content::field::document::Definition>(id)?;
         let (_, field) =
-            resonance_content::field::document::capture_scene(&mut snapshot, id, || false)?;
+            resonance_content::field::document::capture_scene(&mut snapshot, &key, || false)?;
         paths.extend(
             field
                 .parts
@@ -274,10 +276,23 @@ fn installed_models_match_gltf_assets() -> Result<()> {
         );
     }
     for id in 1..=9 {
+        let owner = library.native_key::<resonance_content::characters::Entry>(id)?;
+        let costume = &library
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&owner)?
+            .initial
+            .as_ref()
+            .context("native character initial appearance")?
+            .costume;
+        let model = library
+            .catalogue::<resonance_content::costumes::Entry>()?
+            .get(costume)?
+            .battle
+            .as_ref()
+            .context("native default battle model")?;
         let (_, party) = resonance_content::battle_model::document::capture_party(
             &mut snapshot,
-            id,
-            0,
+            model,
             &Diagnostics::new(true),
             &|| false,
         )?;

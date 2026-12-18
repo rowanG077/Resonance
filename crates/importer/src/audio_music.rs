@@ -1,9 +1,9 @@
 //! GameCube arrangements directly into shared, named PCM music.
-use crate::{dol, text};
+use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_audio::{SOURCE_RATE, music_voice, package::Loaded, sequence::recording};
 use resonance_audio_cook::{bank::Bank, compile, song::Song};
-use resonance_content::library::Mappings;
+use resonance_content::music;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -16,7 +16,12 @@ use symphonia_constants::MusicId;
 const SONGS: u32 = 0x801f_982c;
 const REVERB_SELECTORS: u32 = 0x8021_08b0;
 
-pub fn cook_music(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
+/// Explicit native naming policy, usable before the media conversion pass.
+pub(crate) fn source_key(original: u32) -> Result<music::Key> {
+    crate::authoring::source_key(MusicId::try_from(u16::try_from(original)?)?)
+}
+
+pub fn cook(root: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
     let disc = root.join("disc1");
     let exe = fs::read(disc.join("sys/main.dol"))?;
     let songs = catalogue(&disc, &exe, selected)?;
@@ -25,19 +30,23 @@ pub fn cook_music(root: &Path, library: &Path, selected: Option<u16>) -> Result<
     let sustains = sustains(&exe)?;
     let tables = tables(&exe)?;
     let field_reverbs = reverbs(&exe, 1)?;
-    let output = library.join("audio/music");
-    fs::create_dir_all(&output)?;
+    let output = match selected {
+        Some(id) => library.join(source_key(u32::from(id))?.as_str()),
+        None => library.join("audio/music"),
+    };
+    crate::Destination::new(&output, &[root])?.clear()?;
     let mut rendered = BTreeSet::new();
-    let mut mappings = BTreeMap::new();
     let mut jobs = Vec::new();
     for (id, (name, source)) in songs {
         if rendered.insert(name.clone()) {
             jobs.push((id, name.clone(), source));
         }
-        mappings.insert(u32::from(id), format!("{name}.flac"));
     }
     crate::parallel::for_each(&jobs, |index, (id, name, source)| {
-        let target = output.join(format!("{name}.flac"));
+        let key = source_key(u32::from(*id))?;
+        let file = format!("{}/music.flac", key.as_str());
+        let target = library.join(&file);
+        fs::create_dir_all(target.parent().context("music has no owner directory")?)?;
         eprintln!("  [{}/{} jobs] Music: {name} ({id})", index + 1, jobs.len());
         let setup = bank.music_setup(0, *id)?;
         let preset = dol::slice(&exe, REVERB_SELECTORS + u32::from(*id), 1)?[0];
@@ -48,13 +57,22 @@ pub fn cook_music(root: &Path, library: &Path, selected: Option<u16>) -> Result<
         };
         render_song(source, &target, &bank, &setup, &sustains, &tables, effects)
             .with_context(|| format!("render music {id} ({name})"))?;
-        Ok(())
+        output::resource(
+            library,
+            &key,
+            &music::Definition {
+                file,
+                reverb: (preset != 0).then(|| effects[0].into()),
+            },
+        )
     })?;
     if selected.is_none() {
-        cook_unmapped(&disc, &output, &bank, &sustains, &tables)?;
+        cook_unmapped(&disc, library, &bank, &sustains, &tables)?;
     }
-    let mapping = output.join("mappings.json");
-    crate::output::json(&mapping, &Mappings::new(mappings)?)
+    output::json(
+        &library.join(resonance_content::field_audio::document::MUSIC),
+        &crate::authoring::native_bindings::<music::Definition, MusicId>()?,
+    )
 }
 
 /// Preserve arrangements absent from the native ID table without inventing IDs.
@@ -63,24 +81,17 @@ pub fn cook_extra_music(root: &Path, library: &Path) -> Result<()> {
     let exe = fs::read(disc.join("sys/main.dol"))?;
     let instruments = fs::read(disc.join("files/S/inst.snd"))?;
     let bank = Bank::parse(&instruments)?;
-    cook_unmapped(
-        &disc,
-        &library.join("audio/music"),
-        &bank,
-        &sustains(&exe)?,
-        &tables(&exe)?,
-    )
+    crate::Destination::new(&library.join("audio/music/unmapped"), &[root])?.clear()?;
+    cook_unmapped(&disc, library, &bank, &sustains(&exe)?, &tables(&exe)?)
 }
 
 fn cook_unmapped(
     disc: &Path,
-    output: &Path,
+    library: &Path,
     bank: &Bank<'_>,
     sustains: &resonance_audio_cook::parameters::Sustains,
     tables: &music_voice::Tables,
 ) -> Result<()> {
-    let output = output.join("unmapped");
-    fs::create_dir_all(&output)?;
     // All 112 group-0 setup records have identical channels and share these pages.
     let setup = bank.music_setup(0, 0)?;
     // No native music ID supplies a reverb selector for these arrangements.
@@ -92,7 +103,11 @@ fn cook_unmapped(
         ("temp4.song", "temp4.flac"),
     ];
     for (index, &(source, name)) in arrangements.iter().enumerate() {
-        let target = output.join(name);
+        let stem = name.strip_suffix(".flac").unwrap();
+        let key = music::Key::new(format!("audio/music/unmapped/{stem}"))?;
+        let file = format!("{}/music.flac", key.as_str());
+        let target = library.join(&file);
+        fs::create_dir_all(target.parent().context("music has no owner directory")?)?;
         eprintln!(
             "  [{}/{} jobs] Unmapped music: {name}",
             index + 1,
@@ -108,6 +123,7 @@ fn cook_unmapped(
             dry,
         )
         .with_context(|| format!("render unmapped music {source}"))?;
+        output::resource(library, &key, &music::Definition { file, reverb: None })?;
     }
     Ok(())
 }
@@ -137,7 +153,7 @@ fn catalogue(
     selected: Option<u16>,
 ) -> Result<BTreeMap<u16, (String, PathBuf)>> {
     let mut songs = BTreeMap::new();
-    for row in dol::slice(exe, SONGS, 113 * 8)?.chunks_exact(8) {
+    for row in dol::slice(exe, SONGS, 113 * 8)?.as_chunks::<8>().0 {
         let id = dol::u16(row, 0)?;
         if id == u16::MAX {
             break;

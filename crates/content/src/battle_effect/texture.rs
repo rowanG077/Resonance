@@ -5,7 +5,7 @@ use crate::{font::UiTexture, texture::Sampler};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Definition {
     images: Vec<UiTexture>,
@@ -16,7 +16,7 @@ pub(super) struct Definition {
     palette_sets: Option<Vec<Palette>>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 enum Palette {
     /// Every selector uses the same image (an unindexed texture).

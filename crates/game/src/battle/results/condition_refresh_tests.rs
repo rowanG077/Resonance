@@ -13,7 +13,11 @@ fn strategy_and_equipment_preserve_live_conditions_and_enchantment() -> Result<(
             .queued_buffs
             .insert(resonance_events::party::StatBuff::AttackUp);
         party
-            .change_item(session, WATER_ENCHANTMENT_ITEM, 1)
+            .change_item(
+                session,
+                &super::test_support::native_key(session, u32::from(WATER_ENCHANTMENT_ITEM))?,
+                1,
+            )
             .map_err(anyhow::Error::msg)?;
         Ok(())
     })?;
@@ -31,13 +35,14 @@ fn strategy_and_equipment_preserve_live_conditions_and_enchantment() -> Result<(
         }
     }
     // A live water enchantment must survive the same menu round trip as saved ailments.
+    let item = super::item_tests::native_item_id(&f.candidate.session, WATER_ENCHANTMENT_ITEM)?;
     release(
         &mut f.candidate,
         &mut f.battle,
         resonance_battle::item::Release {
             user: actor,
             target: actor,
-            item: WATER_ENCHANTMENT_ITEM,
+            item,
         },
     )?;
     let before = f.battle.actors()[actor.index()].conditions.clone();

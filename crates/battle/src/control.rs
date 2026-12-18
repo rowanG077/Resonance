@@ -46,43 +46,9 @@ const AERIAL_COMBO_LIFT: f32 = 8.;
 const NORMAL_LANDING_TICKS: u32 = 16;
 const RUN_REVERSE_ANGLE: f32 = 135.;
 
-const DIRECTION_THRESHOLD: i8 = 48;
-
-/// The stick directions bound to the four player technique shortcuts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ShortcutSlot {
-    Neutral,
-    Up,
-    Down,
-    Side,
-}
-
-impl ShortcutSlot {
-    pub const ALL: [Self; 4] = [Self::Neutral, Self::Up, Self::Down, Self::Side];
-
-    pub fn from_index(index: usize) -> Result<Self> {
-        Self::ALL
-            .get(index)
-            .copied()
-            .context("invalid technique shortcut slot")
-    }
-
-    pub const fn index(self) -> usize {
-        self as usize
-    }
-
-    pub fn from_input([x, y]: [i8; 2]) -> Self {
-        if y > DIRECTION_THRESHOLD {
-            Self::Up
-        } else if y < -DIRECTION_THRESHOLD {
-            Self::Down
-        } else if !(-DIRECTION_THRESHOLD..=DIRECTION_THRESHOLD).contains(&x) {
-            Self::Side
-        } else {
-            Self::Neutral
-        }
-    }
-}
+pub use resonance_content::{
+    battle_normal::document::Role as NormalAttack, characters::Direction as ShortcutSlot,
+};
 
 /// Mapped buttons for one simulation update, after the user's button mapping.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -138,57 +104,26 @@ impl ControlInput {
     }
 }
 
-/// Native normal attacks, ordered only for their prepared action bindings.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum NormalAttack {
-    Neutral,
-    Rising,
-    Thrust,
-    Low,
-    Finisher,
-    AerialSlash,
-    AerialThrust,
-}
-
-impl NormalAttack {
-    pub const ALL: [Self; 7] = [
-        Self::Neutral,
-        Self::Rising,
-        Self::Thrust,
-        Self::Low,
-        Self::Finisher,
-        Self::AerialSlash,
-        Self::AerialThrust,
-    ];
-
-    pub fn airborne(self) -> bool {
-        matches!(self, Self::AerialSlash | Self::AerialThrust)
-    }
-
-    pub fn from_input([x, y]: [i8; 2], airborne: bool) -> Self {
-        if airborne {
-            if y < -DIRECTION_THRESHOLD {
-                Self::AerialThrust
-            } else {
-                Self::AerialSlash
-            }
-        } else {
-            match ShortcutSlot::from_input([x, y]) {
-                ShortcutSlot::Neutral => Self::Neutral,
-                ShortcutSlot::Up => Self::Rising,
-                ShortcutSlot::Down => Self::Thrust,
-                ShortcutSlot::Side => Self::Low,
-            }
-        }
-    }
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct NormalControl {
     pub action: crate::ActionKey,
     pub continuation: NormalContinuation,
     pub reach: f32,
     pub minimum_reach: f32,
+}
+
+impl NormalControl {
+    pub fn bind(rule: &resonance_content::battle_rules::Normal, action: crate::ActionKey) -> Self {
+        Self {
+            action,
+            continuation: NormalContinuation {
+                directions: rule.continuation.mask(),
+                fallback: rule.continuation.fallback,
+            },
+            reach: f32::from(rule.reach[0]),
+            minimum_reach: f32::from(rule.reach[1]),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -1269,7 +1204,7 @@ impl Battle {
         if self.escape_ending_phase()
             || owner.control == Control::Enemy
             || owner.control_ex_state.counter_active && !owner.equipment.combo_traits.counter_combo
-            || sequence.started_at == self.update
+            || sequence.at_admission(self.update)
         {
             return None;
         }

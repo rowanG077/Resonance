@@ -1,0 +1,66 @@
+{
+  "templates": {
+    "chip": {
+      "kind": "model_particle",
+      "binding": {"slot": 0},
+      "template": {
+        "lifetime": 15, "fade_from": 7, "fade": [0, 0, 0, 32],
+        "state": {
+          "offset": [0, 60, 0],
+          "colors": [[41, 80, 89, 225], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [0.36, 0.36, 0.35]}},
+          "angles": [-90, 0, 0],
+          "angular_velocity": [5, 7, 9],
+          "acceleration": [0, -0.55, 0]
+        }
+      },
+      "visual": {"blend": "alpha", "cull_back": true}
+    },
+    "glow": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 11, "fade_from": 1, "fade": [0, 0, 0, 26],
+        "state": {
+          "offset": [0, 84, 0],
+          "colors": [[46, 219, 251, 181], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [138, 113, 0], "velocity": [-10, -9, 0]}},
+          "uv": [193, 321, 190, 190]
+        }
+      },
+      "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}}
+    },
+    "ripple": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 13, "fade_from": 1, "fade": [0, 0, 0, 22],
+        "state": {
+          "offset": [0, 6, 0],
+          "colors": [[123, 219, 255, 180], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [82, 82, 0], "velocity": [14, 14, 0]}},
+          "uv": [0, 0, 320, 320],
+          "angles": [-90, 0, 0]
+        }
+      },
+      "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}, "orientation": "fixed_world"}
+    }
+  },
+  "programs": [[
+    {"kind": "spawn", "particle": "glow"},
+    {"kind": "spawn", "particle": "ripple"},
+    {"kind": "spawn", "particle": "chip", "birth": {"velocity": [6, 4, 0], "angles": [41, 53, 73]}},
+    {"kind": "spawn", "particle": "chip", "birth": {"velocity": [0, 6, 6], "angles": [82, 106, 146]}},
+    {"kind": "spawn", "particle": "chip", "birth": {"velocity": [-6, 8, 0], "angles": [123, 159, 219]}},
+    {"kind": "spawn", "particle": "chip", "birth": {"velocity": [0, 10, -6], "angles": [164, 212, 292]}}
+  ]],
+  "artwork": {
+    "models": {
+      "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}
+    },
+    "textures": {
+      "bank-0": [{
+        "images": [{ "image": "battle/effects/martel-chamber/shatter-chime/shards.ktx2", "size": [512, 512] }],
+        "sampler": { "wrap": ["clamp", "clamp"] }
+      }]
+    }
+  }
+}

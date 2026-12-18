@@ -14,7 +14,7 @@ pub struct Manifest {
 
 impl Manifest {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        let definition: document::Definition = files.json(document::PATH)?;
+        let definition = files.document_arc::<document::Definition>(document::PATH)?;
         definition.prepare(|path| files.read(path))
     }
 
@@ -49,14 +49,14 @@ impl Manifest {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Credits {
     pub style: Style,
     pub scroll: Scroll,
     pub operations: Vec<Operation>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Style {
     pub glyph_size: [u16; 2],
     pub color: [u8; 4],
@@ -64,7 +64,7 @@ pub struct Style {
     pub tab_width: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Scroll {
     pub height_pixels: i32,
     /// Speed is height_pixels / speed_divisor_ticks pixels per update.
@@ -73,7 +73,7 @@ pub struct Scroll {
     pub stop_margin_pixels: u16,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Operation {
     Text {

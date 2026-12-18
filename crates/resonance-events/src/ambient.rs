@@ -1,5 +1,5 @@
 //! The field's two spatial ambience channels (native channels 5 and 6).
-use crate::{AudioCommand, GameWorld};
+use crate::{AudioCommand, GameWorld, NamedAudioCommand};
 
 // The MIDI volume controller keeps seven bits. Spatial sounds use the whole
 // byte for distance attenuation and channel selection before writing it here.
@@ -7,39 +7,39 @@ pub(crate) fn sound_volume(value: u8) -> u8 {
     value & 0x7f
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct AmbientSound {
-    pub id: i16,
+    pub sound: resonance_content::sound::Key,
+    pub order: i32,
     pub volume: u8,
     pub radius: f32,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Voice {
-    id: i16,
+    sound: resonance_content::sound::Key,
+    order: i32,
     volume: u8,
     pan: u8,
 }
 impl GameWorld {
     pub(crate) fn actor_sound(&mut self, actor: i32, sound: AmbientSound) {
-        // An empty sound request leaves the previous cue playing.
-        if sound.id == -1 {
-            return;
-        }
         if let Some(voice) = self
             .actors
             .get(&actor)
-            .and_then(|a| self.spatial_voice(sound, a.position))
+            .and_then(|a| self.spatial_voice(&sound, a.position))
         {
-            self.audio_commands.push(AudioCommand::Sound {
-                id: voice.id,
-                volume: sound_volume(voice.volume),
-                pan: voice.pan,
-                slot: None,
-            });
+            self.audio_commands
+                .push(AudioCommand::Named(NamedAudioCommand::Sound {
+                    sound: voice.sound,
+                    repeat: false,
+                    volume: sound_volume(voice.volume),
+                    pan: voice.pan,
+                    slot: None,
+                }));
         }
     }
 
-    fn spatial_voice(&self, sound: AmbientSound, position: [f32; 3]) -> Option<Voice> {
+    fn spatial_voice(&self, sound: &AmbientSound, position: [f32; 3]) -> Option<Voice> {
         let listener = self.actors.get(&self.controlled_actor)?;
         let distance = position
             .iter()
@@ -74,7 +74,8 @@ impl GameWorld {
             (0.2 * screen_x).clamp(0., 127.) as u8
         });
         Some(Voice {
-            id: sound.id,
+            sound: sound.sound.clone(),
+            order: sound.order,
             volume,
             pan,
         })
@@ -84,9 +85,10 @@ impl GameWorld {
         if self.tick & 1 != 0 {
             return;
         }
-        let mut candidates = std::collections::BTreeMap::<i16, Voice>::new();
+        let mut candidates =
+            std::collections::BTreeMap::<resonance_content::sound::Key, Voice>::new();
         for actor in self.actors.values() {
-            let Some(sound) = actor.ambient_sound else {
+            let Some(sound) = &actor.ambient_sound else {
                 continue;
             };
             let Some(voice) = self
@@ -96,20 +98,25 @@ impl GameWorld {
                 continue;
             };
             if candidates
-                .get(&sound.id)
+                .get(&sound.sound)
                 .is_none_or(|old| old.volume < voice.volume)
             {
-                candidates.insert(sound.id, voice);
+                candidates.insert(sound.sound.clone(), voice);
             }
         }
         let mut ranked: Vec<_> = candidates.into_values().collect();
-        ranked.sort_by_key(|voice| (std::cmp::Reverse(voice.volume), voice.id));
+        ranked.sort_by(|a, b| {
+            b.volume
+                .cmp(&a.volume)
+                .then(a.order.cmp(&b.order))
+                .then(a.sound.cmp(&b.sound))
+        });
         ranked.truncate(2);
-        let mut next = [None; 2];
+        let mut next = std::array::from_fn::<_, 2, _>(|_| None);
         // Keep channel ownership stable when the two loudest emitters trade rank.
         for (index, old) in self.ambient_voices.iter().enumerate() {
             if let Some(old) = old
-                && let Some(i) = ranked.iter().position(|v| v.id == old.id)
+                && let Some(i) = ranked.iter().position(|v| v.sound == old.sound)
             {
                 next[index] = Some(ranked.remove(i));
             }
@@ -117,10 +124,10 @@ impl GameWorld {
         for voice in ranked {
             *next.iter_mut().find(|slot| slot.is_none()).unwrap() = Some(voice);
         }
-        for (index, (old, new)) in self.ambient_voices.iter().zip(next).enumerate() {
+        for (index, (old, new)) in self.ambient_voices.iter().zip(&next).enumerate() {
             let slot = index as u16 + 5;
             match (old, new) {
-                (Some(old), Some(new)) if old.id == new.id => {
+                (Some(old), Some(new)) if old.sound == new.sound => {
                     if old.volume != new.volume {
                         self.audio_commands.push(AudioCommand::SoundVolume {
                             slot,
@@ -132,12 +139,16 @@ impl GameWorld {
                             .push(AudioCommand::SoundPan { slot, pan: new.pan });
                     }
                 }
-                (_, Some(new)) => self.audio_commands.push(AudioCommand::RepeatSound {
-                    id: new.id,
-                    volume: sound_volume(new.volume),
-                    pan: new.pan,
-                    slot: slot as u8,
-                }),
+                (_, Some(new)) => {
+                    self.audio_commands
+                        .push(AudioCommand::Named(NamedAudioCommand::Sound {
+                            sound: new.sound.clone(),
+                            repeat: true,
+                            volume: sound_volume(new.volume),
+                            pan: new.pan,
+                            slot: Some(slot as u8),
+                        }))
+                }
                 (Some(_), None) => self.audio_commands.push(AudioCommand::StopSound(slot)),
                 _ => {}
             }
@@ -158,9 +169,11 @@ mod tests {
         };
         world.actors.insert(1, Actor::new(1, [0.; 3]));
         for (actor, id, x) in [(10, 70, 0.), (11, 70, 90.), (12, 71, 50.)] {
-            let mut emitter = Actor::new(0, [x, 0., 0.]);
+            let mut emitter = Actor::empty([x, 0., 0.]);
             emitter.ambient_sound = Some(AmbientSound {
-                id,
+                sound: resonance_content::sound::Key::new(format!("audio/sounds/test-{id}"))
+                    .unwrap(),
+                order: id,
                 volume: 100,
                 radius: 100.,
             });
@@ -170,12 +183,12 @@ mod tests {
         assert_eq!(world.audio_commands.len(), 2);
         assert!(matches!(
             world.audio_commands[0],
-            AudioCommand::RepeatSound {
-                id: 70,
-                slot: 5,
+            AudioCommand::Named(NamedAudioCommand::Sound {
+                slot: Some(5),
                 volume: 100,
+                repeat: true,
                 ..
-            }
+            })
         ));
         world.audio_commands.clear();
         world.actors.get_mut(&10).unwrap().position[0] = 80.;

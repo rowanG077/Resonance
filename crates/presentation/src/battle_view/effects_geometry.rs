@@ -1061,7 +1061,7 @@ mod tests {
         }
         assert_eq!(data.uv[0], [0.75, 0.75]);
         assert_eq!(data.uv[5], [0.875, 0.875]);
-        for triangle in data.positions.chunks_exact(3) {
+        for triangle in data.positions.as_chunks::<3>().0 {
             let [a, b, c] = std::array::from_fn(|i| Vec3::from_array(triangle[i]));
             assert!((b - a).cross(c - a).z < 0.);
         }
@@ -1277,7 +1277,7 @@ mod tests {
         *value = [2., 2., 10.];
         let output = geometry(&state, &declaration, 0., [512; 2], Mat3::IDENTITY)?.unwrap();
         assert_eq!(output.positions.len(), 24);
-        for quad in output.positions.chunks_exact(6) {
+        for quad in output.positions.as_chunks::<6>().0 {
             let center = (Vec3::from_array(quad[0]) + Vec3::from_array(quad[5])) * 0.5;
             assert!((center.length() - 10.).abs() < 0.00001);
         }
@@ -1424,7 +1424,7 @@ mod tests {
             visual(&mut declaration).geometry = fine;
             let fine = geometry(&state, &declaration, 0., [1; 2], Mat3::IDENTITY)?.unwrap();
             assert_eq!(coarse.uv, fine.uv[..coarse.uv.len()]);
-            for (panel, start) in fine.uv.chunks_exact(6).zip(starts) {
+            for (panel, start) in fine.uv.as_chunks::<6>().0.iter().zip(starts) {
                 assert_eq!(panel[0], [start, 3.]);
                 assert_eq!(panel[1], [start + 4., 3.]);
             }
@@ -1438,7 +1438,9 @@ mod tests {
             assert!(
                 repeated
                     .uv
-                    .chunks_exact(6)
+                    .as_chunks::<6>()
+                    .0
+                    .iter()
                     .all(|panel| panel[0] == [2., 3.] && panel[1] == [10., 3.])
             );
         }

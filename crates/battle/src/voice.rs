@@ -24,48 +24,6 @@ pub enum VoicePriority {
     Conversation,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn core_requests_count_once_and_result_voices_do_not_count() {
-        let mut battle = crate::PreparedBattle::new(
-            [crate::Side::Party, crate::Side::Enemy]
-                .map(|side| (crate::tests::actor(side), Default::default()))
-                .into(),
-            Default::default(),
-            1,
-        )
-        .unwrap()
-        .finish()
-        .unwrap();
-        let actor = ActorId(0);
-        battle.request_voice(actor, Sound::Stream(1), VoicePriority::Action);
-        let frame = battle.publish(Vec::new());
-        assert_eq!(battle.ledger().achievements[0].voices, 1);
-        assert_eq!(
-            frame
-                .cues
-                .iter()
-                .filter(|cue| matches!(cue, Cue::Voice { .. }))
-                .count(),
-            1
-        );
-        battle.actors[1].hp = 0;
-        battle.actors[1].availability = crate::ActorAvailability::Dead;
-        assert_eq!(
-            battle.recognize_result(),
-            Some(crate::BattleResult::Victory)
-        );
-        battle.retire_combat().unwrap();
-        battle
-            .request_result_voice(actor, Sound::Stream(2))
-            .unwrap();
-        assert_eq!(battle.ledger().achievements[0].voices, 1);
-    }
-}
-
 impl crate::Battle {
     pub(crate) fn request_voice(&mut self, actor: ActorId, sound: Sound, priority: VoicePriority) {
         let cue = self.voice_cue(actor, sound, priority, None);
@@ -160,5 +118,47 @@ impl crate::Battle {
             timing: VoiceTiming::Victory,
         });
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn core_requests_count_once_and_result_voices_do_not_count() {
+        let mut battle = crate::PreparedBattle::new(
+            [crate::Side::Party, crate::Side::Enemy]
+                .map(|side| (crate::tests::actor(side), Default::default()))
+                .into(),
+            Default::default(),
+            1,
+        )
+        .unwrap()
+        .finish()
+        .unwrap();
+        let actor = ActorId(0);
+        battle.request_voice(actor, Sound::Stream(1), VoicePriority::Action);
+        let frame = battle.publish(Vec::new());
+        assert_eq!(battle.ledger().achievements[0].voices, 1);
+        assert_eq!(
+            frame
+                .cues
+                .iter()
+                .filter(|cue| matches!(cue, Cue::Voice { .. }))
+                .count(),
+            1
+        );
+        battle.actors[1].hp = 0;
+        battle.actors[1].availability = crate::ActorAvailability::Dead;
+        assert_eq!(
+            battle.recognize_result(),
+            Some(crate::BattleResult::Victory)
+        );
+        battle.retire_combat().unwrap();
+        battle
+            .request_result_voice(actor, Sound::Stream(2))
+            .unwrap();
+        assert_eq!(battle.ledger().achievements[0].voices, 1);
     }
 }

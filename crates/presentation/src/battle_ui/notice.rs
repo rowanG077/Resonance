@@ -91,30 +91,40 @@ fn draw_face(character: Character, destination: [f32; 4], alpha: u8, batches: &m
     );
 }
 
-fn draw_party_face(
-    actor: ActorId,
-    frame: &BattleFrame,
-    party: PartyHudInput<'_>,
-    [left, top]: [f32; 2],
-    alpha: u8,
-    batches: &mut [Batch],
-) -> Result<()> {
-    let slot = frame.actors[..actor.index()]
-        .iter()
-        .filter(|actor| actor.side == Side::Party)
-        .count();
-    let character = *party
-        .characters
-        .get(slot)
-        .context("notice party character missing")?;
-    let (width, _) = face_art(character);
-    draw_face(
-        character,
-        [left, top, left + width, top + 32.],
-        alpha,
-        batches,
-    );
-    Ok(())
+impl Artwork {
+    fn draw_party_face(
+        &self,
+        actor: ActorId,
+        frame: &BattleFrame,
+        party: PartyHudInput<'_>,
+        [left, top]: [f32; 2],
+        alpha: u8,
+        batches: &mut [Batch],
+    ) -> Result<()> {
+        let slot = frame.actors[..actor.index()]
+            .iter()
+            .filter(|actor| actor.side == Side::Party)
+            .count();
+        let character = party
+            .characters
+            .get(slot)
+            .context("notice party character missing")?;
+        let Some(character) = self.character_role(character)? else {
+            return Ok(());
+        };
+        let width = if character == Character::Presea {
+            40.
+        } else {
+            32.
+        };
+        draw_face(
+            character,
+            [left, top, left + width, top + 32.],
+            alpha,
+            batches,
+        );
+        Ok(())
+    }
 }
 
 fn draw_text(font: &BitmapFont, text: &str, [mut x, y]: [f32; 2], alpha: u8, batch: &mut Batch) {
@@ -368,8 +378,13 @@ impl Artwork {
         let mut batches = (0..self.ui.notice.len())
             .map(|_| Batch::default())
             .collect::<Vec<_>>();
-        if let Some(character) = self.results.as_ref().and_then(|r| r.model.cook_prompt) {
-            draw_face(character, [480., 416., 512., 448.], 255, &mut batches);
+        if let Some(chef) = self
+            .results
+            .as_ref()
+            .and_then(|r| r.model.cook_prompt.as_ref())
+            && let Some(role) = self.character_role(&chef.character)?
+        {
+            draw_face(role, [480., 416., 512., 448.], 255, &mut batches);
         }
         for (character, offset) in self
             .results
@@ -377,6 +392,9 @@ impl Artwork {
             .into_iter()
             .flat_map(|result| result.page_characters(fraction))
         {
+            let Some(character) = self.character_role(character)? else {
+                continue;
+            };
             draw_face(
                 character,
                 [104. + offset, 357., 136. + offset, 389.],
@@ -418,7 +436,7 @@ impl Artwork {
                     &mut batches[start..start + FACES],
                 );
                 if side == Side::Party as usize {
-                    draw_party_face(
+                    self.draw_party_face(
                         message.actor,
                         frame,
                         party,
@@ -466,7 +484,7 @@ impl Artwork {
                 None
             };
             if let Some(leader) = leader {
-                draw_party_face(
+                self.draw_party_face(
                     leader,
                     frame,
                     party,
@@ -568,7 +586,7 @@ mod tests {
         enemy.side = Side::Enemy;
         frame.actors.push(enemy);
         let party = PartyHudInput {
-            characters: &[Character::Colette, Character::Lloyd],
+            characters: &fixtures::party_keys(&hud, &[Character::Colette, Character::Lloyd])?,
             queued_techniques: &[false, false],
             names: &[None, None],
         };
@@ -632,8 +650,10 @@ mod tests {
         fn covered(batch: &Batch, image: &Pixels, point: Vec2) -> usize {
             batch
                 .positions
-                .chunks_exact(4)
-                .zip(batch.uv.chunks_exact(4))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(batch.uv.as_chunks::<4>().0)
                 .filter(|(positions, uv)| {
                     let a = Vec2::new(positions[0][0], positions[0][1]);
                     let b = Vec2::new(positions[2][0], positions[2][1]);
@@ -697,7 +717,7 @@ mod tests {
         enemy.side = Side::Enemy;
         frame.actors.push(enemy);
         let party = PartyHudInput {
-            characters: &[Character::Genis],
+            characters: &fixtures::party_keys(&hud, &[Character::Genis])?,
             queued_techniques: &[false],
             names: &[None],
         };

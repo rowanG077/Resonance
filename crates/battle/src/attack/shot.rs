@@ -64,7 +64,7 @@ impl ProjectileShot {
                         crate::random_inputs::Key {
                             clock: battle.ledger.elapsed_ticks,
                             owner: actor,
-                            target: target,
+                            target,
                             action: action.0,
                             contact: crate::random_inputs::Contact::Projectile(
                                 battle.next_projectile,

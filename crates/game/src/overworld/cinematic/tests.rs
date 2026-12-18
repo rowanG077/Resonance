@@ -4,6 +4,10 @@ use resonance_content::overworld::*;
 fn fixture() -> Cinematic {
     Cinematic {
         world: World::Sylvarant,
+        return_state: None,
+        sky: true,
+        camera_shake: None,
+        completion: Default::default(),
         camera: resonance_content::camera_motion::CameraMotion::from_keys(&[
             CameraKey::looking_at(0., [0.; 3], [0.; 3]),
             CameraKey::looking_at(2., [4.; 3], [2.; 3]),
@@ -13,8 +17,8 @@ fn fixture() -> Cinematic {
         dialogue: vec![CinematicDialogue {
             tick: 2,
             duration: 8,
-            speaker: 1,
-            voice: 123,
+            speaker: resonance_content::characters::Key::new("characters/lloyd").unwrap(),
+            voice: resonance_content::sound::Key::new("audio/sounds/fixture-line").unwrap(),
             text: "fixture".into(),
         }],
         presentation: CinematicPresentation {
@@ -25,7 +29,7 @@ fn fixture() -> Cinematic {
                 flashes: vec![],
             },
             initial_audio: vec![CinematicAudio::Sound {
-                id: 42,
+                sound: resonance_content::sound::Key::new("audio/sounds/fixture-loop").unwrap(),
                 pan: 20,
                 volume: 30,
                 slot: Some(7),
@@ -41,10 +45,11 @@ fn fixture() -> Cinematic {
 fn playback(definition: Cinematic) -> Result<Playback> {
     // No scene-specific code should override the recipe for scene 525.
     Playback::new(
-        525,
+        resonance_content::overworld::document::cinematics::Key::new("world/cinematics/fixture")?,
+        Some(525),
         Arc::new(definition),
-        SceneDestination {
-            map: 1,
+        SceneDestination::Field {
+            field: resonance_content::field::document::Key::new("fields/fixture")?,
             position: [0.; 3],
             heading: 0.,
         },
@@ -55,7 +60,7 @@ fn playback(definition: Cinematic) -> Result<Playback> {
 fn prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop() -> Result<()> {
     let mut definition = fixture();
     let sound = CinematicAudio::Sound {
-        id: 99,
+        sound: resonance_content::sound::Key::new("audio/sounds/fixture-beat")?,
         pan: 64,
         volume: 127,
         slot: None,
@@ -95,12 +100,9 @@ fn prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop() -> Resul
     let mut playback = playback(definition)?;
     assert!(matches!(
         playback.initial_audio().as_slice(),
-        [AudioCommand::RepeatSound {
-            id: 42,
-            pan: 20,
-            volume: 30,
-            slot: 7
-        }]
+        [AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {
+            sound, pan:20, volume:30, slot:Some(7), repeat:true,
+        })] if sound.as_str() == "audio/sounds/fixture-loop"
     ));
     let mut audio = vec![];
     assert!(!playback.step(&mut audio)?);
@@ -109,15 +111,16 @@ fn prepared_audio_preserves_phase_order_duplicates_and_owned_end_stop() -> Resul
     assert!(matches!(
         audio.as_slice(),
         [
-            AudioCommand::Sound { id: 99, .. },
+            AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:a, ..}),
             AudioCommand::SoundVolume {
                 slot: 7,
                 volume: 32
             },
-            AudioCommand::Voice { resource: 123, .. },
-            AudioCommand::Sound { id: 99, .. },
-            AudioCommand::Sound { id: 99, .. }
-        ]
+            AudioCommand::Named(resonance_events::NamedAudioCommand::Voice {sound:v,..}),
+            AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:b,..}),
+            AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {sound:c,..}),
+        ] if [a,b,c].iter().all(|key| key.as_str() == "audio/sounds/fixture-beat")
+            && v.as_str() == "audio/sounds/fixture-line"
     ));
     assert_eq!(playback.camera().position, [2.; 3]);
     audio.clear();

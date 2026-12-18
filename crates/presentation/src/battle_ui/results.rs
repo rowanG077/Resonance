@@ -1,9 +1,8 @@
 //! Final rewards and paged notices. Gameplay owns result timing and commits.
 use super::*;
-use resonance_game::battle::{
-    party::Character,
-    results::{ResultNotice, Results as Model},
-};
+use resonance_content::characters::Key as CharacterKey;
+use resonance_game::battle::results::{ResultNotice, Results as Model};
+use symphonia_constants::{BattleCue, EffectId};
 
 #[path = "results/stats.rs"]
 mod stats;
@@ -36,7 +35,14 @@ impl Heading {
 
     fn cooking_sound(self) -> Option<u16> {
         match self {
-            Self::Cook { success } => Some(if success { 6 } else { 7 }),
+            Self::Cook { success } => Some(
+                if success {
+                    BattleCue::CookingSuccess
+                } else {
+                    BattleCue::CookingFailure
+                }
+                .raw(),
+            ),
             _ => None,
         }
     }
@@ -45,7 +51,7 @@ impl Heading {
 struct Row {
     text: String,
     overflow: bool,
-    character: Option<Character>,
+    character: Option<CharacterKey>,
     heading: Heading,
 }
 
@@ -53,7 +59,6 @@ pub(super) struct Results {
     pub(super) model: Model,
     rows: Vec<Row>,
     item_count: usize,
-    chef: Option<String>,
     page: usize,
     slide_age: Option<u32>,
     slide_width: f32,
@@ -64,18 +69,11 @@ pub(super) struct Results {
     first_notice_at: u32,
 }
 impl Results {
-    fn new(
-        model: &Model,
-        rows: Vec<Row>,
-        chef: Option<String>,
-        slide_width: f32,
-        sounds: Vec<u16>,
-    ) -> Self {
+    fn new(model: &Model, rows: Vec<Row>, slide_width: f32, sounds: Vec<u16>) -> Self {
         let mut state = Self {
             model: model.clone(),
             rows,
             item_count: model.rewards.items.len(),
-            chef,
             page: 0,
             slide_age: None,
             slide_width,
@@ -177,12 +175,15 @@ impl Results {
         };
         pages.into_iter().flatten()
     }
-    pub(super) fn page_characters(&self, fraction: f32) -> impl Iterator<Item = (Character, f32)> {
+    pub(super) fn page_characters(
+        &self,
+        fraction: f32,
+    ) -> impl Iterator<Item = (&CharacterKey, f32)> {
         self.visible_pages(fraction).filter_map(|(page, offset)| {
             self.page_rows(page)
                 .0
                 .first()
-                .and_then(|row| row.character)
+                .and_then(|row| row.character.as_ref())
                 .map(|character| (character, offset))
         })
     }
@@ -242,9 +243,9 @@ impl Results {
                 .0
                 .first()
                 .and_then(|row| row.heading.cooking_sound());
-            self.sounds.push(1);
+            self.sounds.push(EffectId::Navigate.raw());
             self.sounds.extend(cooking);
-            self.sounds.push(38);
+            self.sounds.push(EffectId::Page.raw());
         }
     }
 }
@@ -263,12 +264,12 @@ impl Artwork {
             .map(|row| {
                 serde_json::json!({
                     "text": row.text, "overflow": row.overflow,
-                    "character": row.character.map(|character| character as u8),
+                    "character": row.character,
                 })
             })
             .collect();
         Some(
-            serde_json::json!({"page": state.page, "pages": state.pages(), "ready": state.ready(), "rows": rows, "chef": state.chef, "slide_age": state.slide_age, "age": state.age, "experience": state.experience(), "bonus": state.remaining_bonus, "grade": state.grade}),
+            serde_json::json!({"page": state.page, "pages": state.pages(), "ready": state.ready(), "rows": rows, "chef": state.model.cook_prompt.as_ref().map(|p| &p.name), "slide_age": state.slide_age, "age": state.age, "experience": state.experience(), "bonus": state.remaining_bonus, "grade": state.grade}),
         )
     }
     pub fn results_on_last_page(&self) -> bool {
@@ -287,26 +288,22 @@ impl Artwork {
         Ok(())
     }
     fn prepare_results(&mut self, model: &Model) -> Result<()> {
-        ensure!(
-            model.overflow.len() == model.rewards.items.len(),
-            "result item colors differ from rewards"
-        );
         let mut rows = Vec::new();
-        for (award, &overflow) in model.rewards.items.iter().zip(&model.overflow) {
-            let name = &self.menu_data.item_text(award.item)?.name;
+        for award in &model.rewards.items {
+            let name = &self.menu_data.item_text(&award.item)?.name;
             rows.push(Row {
                 text: if award.count == 1 {
                     name.clone()
                 } else {
                     format!("{name} x{}", award.count)
                 },
-                overflow,
+                overflow: award.overflow,
                 character: None,
                 heading: Heading::Items,
             });
         }
         for notice in &model.notices {
-            let (character, message) = match *notice {
+            let (character, message) = match notice {
                 // Active members get overhead level markers. A reserve's
                 // level can add a technique notice without announcing the level.
                 ResultNotice::Level { .. } | ResultNotice::TpRecovery { .. } => continue,
@@ -335,20 +332,20 @@ impl Artwork {
                 }
                 ResultNotice::Technique {
                     character,
+                    name,
                     technique,
                 } => (
                     character,
                     format!(
-                        "{} acquired \"{}\"",
-                        model.character_names[character.index()],
-                        self.menu_data.technique_text(technique.0)?.name
+                        "{name} acquired \"{}\"",
+                        self.menu_data.technique_text(technique)?.name
                     ),
                 ),
                 ResultNotice::Title { character, title } => (
                     character,
                     format!(
                         "Earned the title, \"{}\"",
-                        self.menu_data.title_text(character as u8, title)?.name
+                        self.menu_data.title_text(title)?.name
                     ),
                 ),
                 ResultNotice::CompoundEx { character } => {
@@ -362,18 +359,15 @@ impl Artwork {
                     character,
                     format!(
                         "{} {}",
-                        if success { "Cooked" } else { "Failed to cook" },
-                        self.menu_data
-                            .cooking_text()?
-                            .recipe(usize::from(recipe))?
-                            .name
+                        if *success { "Cooked" } else { "Failed to cook" },
+                        self.menu_data.cooking_text()?.recipe(recipe)?.name
                     ),
                 ),
             };
             rows.push(Row {
                 text: message,
                 overflow: false,
-                character: Some(character),
+                character: Some(character.clone()),
                 heading: match notice {
                     ResultNotice::Cooking { success, .. } => Heading::Cook { success: *success },
                     ResultNotice::MaximumVital { .. }
@@ -383,10 +377,11 @@ impl Artwork {
                 },
             });
         }
-        let chef = model
-            .cook_prompt
-            .map(|character| model.character_names[character.index()].clone());
-        for text in rows.iter().map(|row| &row.text).chain(chef.iter()) {
+        for text in rows
+            .iter()
+            .map(|row| &row.text)
+            .chain(model.cook_prompt.iter().map(|chef| &chef.name))
+        {
             self.font.validate_text(text)?;
         }
         self.font.validate_text("Cook")?;
@@ -422,15 +417,12 @@ impl Artwork {
             }
             state.model = model.clone();
             state.rows = rows;
-            state.item_count = model.rewards.items.len();
-            state.chef = chef;
             state.page = state.page.min(state.pages() - 1);
             state.sounds.extend(sounds);
         } else {
             self.results = Some(Results::new(
                 model,
                 rows,
-                chef,
                 self.resolution.ui_size().x,
                 sounds,
             ));
@@ -507,7 +499,7 @@ impl Artwork {
                 )?;
             }
         }
-        if state.chef.is_some() {
+        if state.model.cook_prompt.is_some() {
             let rect = crate::input_icons::action_rect_state(
                 self.windows.input_atlas(),
                 &self.settings.keymap,
@@ -564,7 +556,8 @@ mod tests {
     fn awards(count: u16) -> Vec<ItemAward> {
         (1..=count)
             .map(|item| ItemAward {
-                item,
+                item: resonance_content::items::Key::new(format!("items/{item}")).unwrap(),
+                overflow: false,
                 count: 1,
                 discoveries: Vec::new(),
             })
@@ -582,21 +575,24 @@ mod tests {
             grade: -25,
             maximum_combo: 0,
             combat_ticks: 0,
-            character_names: Default::default(),
             notices: vec![ResultNotice::Cooking {
-                character: Character::Lloyd,
-                recipe: 0,
+                character: CharacterKey::new("characters/lloyd").unwrap(),
+                recipe: resonance_content::cooking::Key::new("cooking/recipes/sandwich").unwrap(),
                 success: true,
             }],
             cook_prompt: None,
-            overflow: vec![false; usize::from(item_count)],
         };
         let mut rows: Vec<_> = model
             .rewards
             .items
             .iter()
             .map(|award| Row {
-                text: award.item.to_string(),
+                text: award
+                    .item
+                    .as_str()
+                    .strip_prefix("items/")
+                    .unwrap()
+                    .to_string(),
                 overflow: false,
                 character: None,
                 heading: Heading::Items,
@@ -605,10 +601,10 @@ mod tests {
         rows.push(Row {
             text: "Cooked Sandwich".into(),
             overflow: false,
-            character: Some(Character::Lloyd),
+            character: Some(CharacterKey::new("characters/lloyd").unwrap()),
             heading: Heading::Cook { success: true },
         });
-        Results::new(&model, rows, None, 640., Vec::new())
+        Results::new(&model, rows, 640., Vec::new())
     }
 
     #[test]
@@ -643,7 +639,10 @@ mod tests {
             );
             assert_eq!(
                 state.page_characters(0.5).collect::<Vec<_>>(),
-                [(Character::Lloyd, width - width * 0.525)]
+                [(
+                    &CharacterKey::new("characters/lloyd").unwrap(),
+                    width - width * 0.525
+                )]
             );
             state.next_page();
             state.advance(10);
@@ -730,7 +729,7 @@ mod tests {
         assert!(state.ready());
         assert_eq!(
             state.page_characters(0.).collect::<Vec<_>>(),
-            [(Character::Lloyd, 0.)]
+            [(&CharacterKey::new("characters/lloyd").unwrap(), 0.)]
         );
     }
 
@@ -738,61 +737,84 @@ mod tests {
     #[ignore = "requires current font and item/technique catalogues; CPU drawing only"]
     fn result_pages_fit_literal_names_and_cooking_and_failed_displays_can_finish() -> Result<()> {
         use resonance_content::diagnostics::Diagnostics;
-        use resonance_game::battle::rewards::MaximumVital;
+        use resonance_game::battle::rewards::{ItemAward, MaximumVital, Rewards};
+        let (mut hud, materials, _app) = test_artwork()?;
+        let namespace = hud
+            .session
+            .namespace
+            .as_ref()
+            .context("missing HUD namespace")?
+            .clone();
+        let character = |role: Character| {
+            namespace.native_key::<resonance_content::characters::Entry>(role as u32)
+        };
+        let [lloyd, regal, genis, raine, kratos] = [
+            Character::Lloyd,
+            Character::Regal,
+            Character::Genis,
+            Character::Raine,
+            Character::Kratos,
+        ]
+        .map(character);
+        let (lloyd, regal, genis, raine, kratos) = (lloyd?, regal?, genis?, raine?, kratos?);
+        let recipe = namespace.native_key::<resonance_content::cooking::Recipe>(0)?;
         let mut model = Model {
             rewards: Rewards {
                 experience: 100,
                 combo_experience: 30,
                 gald: 50,
                 items: vec![ItemAward {
-                    item: 1,
+                    item: namespace.native_key::<resonance_content::items::Entry>(1)?,
                     count: 2,
+                    overflow: true,
                     discoveries: Vec::new(),
                 }],
             },
             grade: -25,
             maximum_combo: 2,
             combat_ticks: 120,
-            character_names: std::array::from_fn(|_| "R%s".into()),
             notices: vec![
                 ResultNotice::Technique {
-                    character: Character::Regal,
-                    technique: resonance_battle::TechniqueId(201),
+                    character: regal.clone(),
+                    name: "R%s".into(),
+                    technique: namespace
+                        .native_key::<resonance_content::arte::document::Entry>(201)?,
                 },
                 ResultNotice::MaximumVital {
-                    character: Character::Lloyd,
+                    character: lloyd.clone(),
                     vital: MaximumVital::Hp,
                     amount: 5,
                 },
                 ResultNotice::HappinessExperience {
-                    character: Character::Genis,
+                    character: genis.clone(),
                     amount: 100,
                 },
                 ResultNotice::HappinessGald {
-                    character: Character::Raine,
+                    character: raine.clone(),
                     amount: 200,
                 },
                 ResultNotice::CompoundEx {
-                    character: Character::Kratos,
+                    character: kratos.clone(),
                 },
                 ResultNotice::Level {
-                    character: Character::Lloyd,
+                    character: lloyd.clone(),
                     level: 29,
                 },
                 ResultNotice::TpRecovery {
-                    character: Character::Lloyd,
+                    character: lloyd.clone(),
                     amount: 1,
                 },
                 ResultNotice::MaximumVital {
-                    character: Character::Lloyd,
+                    character: lloyd.clone(),
                     vital: MaximumVital::Tp,
                     amount: 5,
                 },
             ],
-            cook_prompt: Some(Character::Regal),
-            overflow: vec![true],
+            cook_prompt: Some(resonance_game::battle::results::CookPrompt {
+                character: regal.clone(),
+                name: "R%s".into(),
+            }),
         };
-        let (mut hud, materials, _app) = test_artwork()?;
         let diagnostics = Diagnostics::new(true);
         hud.synchronize_results(&model, &diagnostics)?;
         assert_eq!(
@@ -819,11 +841,11 @@ mod tests {
         );
         let mut two_items = model.clone();
         two_items.rewards.items.push(ItemAward {
-            item: 2,
+            item: namespace.native_key(2)?,
+            overflow: false,
             count: 1,
             discoveries: Vec::new(),
         });
-        two_items.overflow.push(false);
         let mut frame = fixtures::frame(fixtures::actor(Default::default()));
         frame.victory_results_active = true;
         // Count HUD updates from synchronization, including that first update.
@@ -850,8 +872,8 @@ mod tests {
         assert!(hud.results_on_last_page());
         assert_eq!(hud.take_result_sounds(), [1, 38].repeat(pages - 2));
         let meal = ResultNotice::Cooking {
-            character: Character::Regal,
-            recipe: 0,
+            character: regal.clone(),
+            recipe: recipe.clone(),
             success: false,
         };
         model.notices.push(meal.clone());
@@ -898,14 +920,16 @@ mod tests {
         }
         let mut haul = model.clone();
         haul.rewards.items = awards(37);
-        haul.overflow = vec![false; haul.rewards.items.len()];
+        for (index, award) in haul.rewards.items.iter_mut().enumerate() {
+            award.item = namespace.native_key(u32::try_from(index + 1)?)?;
+        }
         haul.notices.clear();
         hud.results = None;
         hud.synchronize_results(&haul, &diagnostics)?;
         let rows = &hud.results.as_ref().unwrap().rows;
         assert_eq!(rows.len(), haul.rewards.items.len());
         for (row, award) in rows.iter().zip(&haul.rewards.items) {
-            assert_eq!(row.text, hud.menu_data.item_text(award.item)?.name);
+            assert_eq!(row.text, hud.menu_data.item_text(&award.item)?.name);
         }
         hud.advance_results(200);
         for _ in 1..hud.results.as_ref().unwrap().pages() {
@@ -930,11 +954,10 @@ mod tests {
         queue.apply(&mut world);
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
-            model.cook_prompt = Some(Character::Regal);
-            let chef = std::mem::replace(
-                &mut model.character_names[Character::Regal.index()],
-                "\u{10ffff}".into(),
-            );
+            model.cook_prompt = Some(resonance_game::battle::results::CookPrompt {
+                character: regal.clone(),
+                name: "\u{10ffff}".into(),
+            });
             assert_eq!(
                 hud.synchronize_results(&model, &diagnostics).is_err(),
                 paranoid
@@ -943,11 +966,14 @@ mod tests {
                 diagnostics.has_errors() && hud.results.is_none() && hud.results_on_last_page()
             );
             assert_eq!(hud.party_portrait(&frame, 0, None).row, 3);
-            model.character_names[Character::Regal.index()] = chef;
+            model.cook_prompt.as_mut().unwrap().name = "R%s".into();
             hud.synchronize_results(&model, &Diagnostics::new(true))?;
             hud.render_results(0., &mut Commands::new(&mut queue, &world))?;
             queue.apply(&mut world);
-            let glyph = hud.font.glyphs.remove(&'C').unwrap();
+            let glyph = std::sync::Arc::make_mut(&mut hud.font)
+                .glyphs
+                .remove(&'C')
+                .unwrap();
             let rendered = hud.render_results(0., &mut Commands::new(&mut queue, &world));
             queue.apply(&mut world);
             assert_eq!(
@@ -959,7 +985,9 @@ mod tests {
                 world.get::<Visibility>(layer.rendered.as_ref().unwrap().entity)
                     == Some(&Visibility::Hidden)
             }));
-            hud.font.glyphs.insert('C', glyph);
+            std::sync::Arc::make_mut(&mut hud.font)
+                .glyphs
+                .insert('C', glyph);
         }
         Ok(())
     }

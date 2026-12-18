@@ -14,7 +14,7 @@ from battle_state import watch_locations
 from state import State, digest, inspect
 from strategy_buffs import DISC_SHA256
 from strategy_combos import arrange, write
-from technique_content import native_learning
+from named_content import Snapshot
 
 
 def run(args):
@@ -29,8 +29,8 @@ def run(args):
     character, technique = (5, 126) if secondary else (1, 10)
     if set(actors) != {0, 1, 4} or actors[0]["kind"] != character or any(a["action"][0] != 3 for a in actors.values()):
         raise ValueError("expected a settled manual party with the requested character")
-    catalogue = args.assets / "game/techniques.json"
-    learning = native_learning(read_json(catalogue))[character - 1]
+    content = Snapshot(args.assets)
+    learning = content.source_learning(source)[character]
     case = dict(name=args.phase, character=character, technique=technique,
                 position=1, skill=5 if secondary else 1,
                 random_state=2, level=30)

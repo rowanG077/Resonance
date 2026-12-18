@@ -1,4 +1,5 @@
 use super::*;
+use symphonia_constants::ServiceCue;
 
 #[derive(Default, serde::Serialize, Clone)]
 pub struct Transform {
@@ -8,7 +9,7 @@ pub struct Transform {
 }
 
 impl Menu {
-    pub(super) fn open_transformation(&mut self, bottle: u16) -> i16 {
+    pub(super) fn open_transformation(&mut self, bottle: u16) -> ServiceCue {
         self.inventory.focus = Focus::Transform(bottle);
         if self.inventory_items().is_empty() {
             self.inventory.focus = Focus::List;
@@ -22,7 +23,7 @@ impl Menu {
                 Ok(text) => self.inventory.notice = Some(text.to_owned()),
                 Err(error) => self.report_failure("Item description unavailable", error),
             }
-            return 4;
+            return ServiceCue::Error;
         }
         let state = &mut self.inventory;
         state.transform = Transform {
@@ -33,7 +34,7 @@ impl Menu {
         state.row = 0;
         state.first = 0;
         state.target_closing = false;
-        2
+        ServiceCue::Confirm
     }
 
     pub(super) fn close_transformation(&mut self) {
@@ -41,63 +42,72 @@ impl Menu {
         state.target_closing = true;
         state.row = state.transform.original_row;
         state.first = state.transform.original_first;
+        // Keep the preview notice until the closing slide finishes.
         self.inventory.clamp(self.inventory_items().len());
-        if self.inventory.transform.result.is_some() {
-            // The result stays visible over the restored row during the closing slide.
-            let id = self
-                .inventory_items()
-                .get(self.inventory.row)
-                .copied()
-                .unwrap_or(0);
-            self.inventory.notice = self.transformation_message(id).ok();
-        }
     }
 
-    fn transformation_message(&self, id: u16) -> anyhow::Result<String> {
+    fn transformation_message(
+        &self,
+        target: &resonance_content::items::Key,
+    ) -> anyhow::Result<String> {
         let data = &self.resources.as_ref().unwrap().data;
-        let target = data.items[usize::from(id)].transforms_to;
         Ok(data
             .label("transformed")?
             .replace("%s", &data.item_text(target)?.name))
     }
 
-    pub(super) fn preview_transformation(&mut self, id: u16) -> i16 {
+    pub(super) fn preview_transformation(&mut self, id: u16) -> ServiceCue {
         let resources = self.resources.as_ref().unwrap();
-        let target = resources.data.items[usize::from(id)].transforms_to;
+        let Some(target) = resources
+            .data
+            .item_ui(id)
+            .and_then(|item| item.transforms_to.as_ref())
+        else {
+            return ServiceCue::Error;
+        };
         let party = self.party();
-        if party.items.get(&target).copied().unwrap_or(0)
-            >= party.item_limit(&resources.session.items[usize::from(target)])
+        if party.items.get(target).copied().unwrap_or(0)
+            >= party.item_limit(&resources.session.items[target])
         {
             match resources.data.label("transform_full") {
                 Ok(text) => self.inventory.notice = Some(text.to_owned()),
                 Err(error) => self.report_failure("Item description unavailable", error),
             }
-            return 4;
+            return ServiceCue::Error;
         }
-        match self.transformation_message(id) {
+        match self.transformation_message(target) {
             Ok(message) => {
                 self.inventory.transform.result = Some(id);
                 self.inventory.notice = Some(message);
-                2
+                ServiceCue::Confirm
             }
             Err(error) => {
                 self.report_failure("Item description unavailable", error);
-                4
+                ServiceCue::Error
             }
         }
     }
 
-    pub(super) fn finish_transformation(&mut self, id: u16) -> Option<i16> {
+    pub(super) fn finish_transformation(&mut self, id: u16) -> Option<ServiceCue> {
         let Focus::Transform(bottle) = self.inventory.focus else {
             unreachable!("transformation result outside its picker")
         };
         let resources = self.resources.as_ref().unwrap();
         let party = &mut self.checkpoint.as_mut().unwrap().progress_mut().party;
         let result = party
-            .transform_item(&resources.session, &resources.data, bottle, id)
-            .map(|changed| changed.then_some(2));
+            .transform_item(
+                &resources.session,
+                &resources.data,
+                resources.data.item_ui_key(bottle)?,
+                resources.data.item_ui_key(id)?,
+            )
+            .map(|changed| changed.then_some(ServiceCue::Confirm));
         if matches!(result, Ok(Some(_))) {
-            if !party.items.contains_key(&bottle) || self.inventory_items().is_empty() {
+            if !party
+                .items
+                .contains_key(resources.data.item_ui_key(bottle)?)
+                || self.inventory_items().is_empty()
+            {
                 self.close_transformation();
             } else {
                 self.inventory.transform.result = None;

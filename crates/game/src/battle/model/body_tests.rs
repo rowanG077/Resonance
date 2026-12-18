@@ -1,15 +1,38 @@
 use super::*;
 use crate::battle;
-use resonance_battle::conditions::ConditionSet;
+use crate::menu_fixture as source;
 use resonance_battle::{
     Affinity, Battle, BattleInput, Collider, Difficulty, PreparedBattle, ResourceId,
 };
+use resonance_content::test_support::enemy_profile_body as profile;
 use resonance_content::{
     animation::{Bone, Skeleton, Transform},
-    battle_model::{Enemy, Rig},
+    battle_model::Enemy,
     battle_profile,
-    monster::{Monster, MonsterStats},
+    monster::{Monster as MonsterRecord, MonsterStats},
 };
+
+type Monster = MonsterRecord<resonance_content::model_preview::ModelPreview>;
+fn enemy_key() -> resonance_content::battle_enemy::document::Key {
+    resonance_content::resources::Key::new("battle/enemies/test-enemy").unwrap()
+}
+fn rules(files: &Files) -> Result<resonance_content::battle_enemy::document::Rules> {
+    Ok(files
+        .json::<resonance_content::battle_enemy::document::Entry>(&enemy_key().entry_path())?
+        .rules)
+}
+fn with_diagnostics(files: &Files, paranoid: bool) -> Result<Files> {
+    let mut snapshot = files.library().context("fixture namespace")?.snapshot();
+    snapshot.reuse(Arc::new(files.clone()))?;
+    for (path, _) in files.iter() {
+        snapshot.read(path, resonance_content::preparation::ASSET_LIMIT)?;
+    }
+    Files::from_snapshot(
+        snapshot,
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(paranoid),
+    )
+}
 
 fn setup(resource: u32) -> ModelSetup {
     ModelSetup {
@@ -28,11 +51,10 @@ fn prepare_body(
     files: &Files,
     monster: &Monster,
     source: &Enemy,
+    definition: &resonance_content::battle_enemy::document::Rules,
     variant: usize,
     setup: ModelSetup,
 ) -> Result<(Actor, Arc<ModelDefinition>)> {
-    let definition: resonance_content::battle_enemy::document::Rules =
-        files.json(&"battle/enemies/test-enemy/rules.json".to_owned())?;
     let statistics = monster
         .statistics
         .get(variant)
@@ -40,6 +62,7 @@ fn prepare_body(
     let actor = battle::enemy::actor(
         monster,
         &definition.profile,
+        definition.body_collider,
         definition.guard_recovery_bonus,
         battle::enemy::statistics(statistics, Difficulty::Normal),
         &battle::recoil::Parameters::load(files)?,
@@ -60,70 +83,6 @@ fn prepare_body(
     Ok((actor, model))
 }
 
-fn profile() -> battle_profile::Profile {
-    battle_profile::Profile {
-        hosted_body: None,
-        walk_speed: 5.,
-        run_speed: 10.,
-        turn_ticks: 8,
-        idle_ticks: 0,
-        idle_variation: 0,
-        initial_motion: 0,
-        initial_motion_override: 0,
-        body_alpha: 255,
-        expressions: vec![],
-        weapon_styles: Default::default(),
-        initial_conditions: ConditionSet::EMPTY,
-        immunities: ConditionSet::of(&[
-            resonance_battle::conditions::Condition::Stun,
-            resonance_battle::conditions::Condition::ShortStun,
-        ]),
-        intrinsic_conditions: ConditionSet::EMPTY,
-        recoil_weight: battle_profile::RecoilWeight::Heavy,
-        species: resonance_content::battle_profile::Species::Human,
-        stun_resistance: 35,
-        stagger_threshold: 100,
-        stagger_ticks: 45,
-        guard_reduction: 75,
-        guard_pressure_limit: 999,
-        traits: battle_profile::ProfileTraits {
-            flying: true,
-            fixed_height: true,
-            clear_pending_on_hit: true,
-            recover_in_air: true,
-            ..Default::default()
-        },
-        armor: 3,
-        center_offset: [10., 80., -5.],
-        target_anchor: battle_profile::TargetAnchor::Reference(
-            battle_profile::TargetOrigin::Center,
-        ),
-        head_anchor: battle_profile::HeadAnchor {
-            bone: "root".into(),
-            offset: [0.; 3],
-        },
-        model_scale: 1.5,
-        shadow: None,
-        effect_scale: 0.9,
-        passive_effects: vec![],
-        idle_effect: None,
-        movement_effect: None,
-        size: battle_profile::Size::Huge,
-        voices: None,
-        death_motion: 0,
-        overlimit_bone: "root".into(),
-        overlimit_scale: 1.,
-        overlimit_gain: 0,
-        initial_overlimit: 0,
-        ground_offset: 50.,
-        casting: battle_profile::Casting {
-            base_ticks: 90,
-            release_start: 0.,
-            ..Default::default()
-        },
-    }
-}
-
 fn snapshot() -> Result<(Files, Monster, Enemy)> {
     let stats = MonsterStats {
         hp: 500,
@@ -142,32 +101,34 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         gald: 0,
     };
     let mut monster = Monster {
-        unseen_count_group: 0,
-        version: resonance_content::monster::MONSTER_VERSION,
-        id: 49,
-        name: "enemy".into(),
-        category: String::new(),
-        location: String::new(),
-        statistics: vec![
-            stats.clone(),
-            MonsterStats {
-                initial_hp: 120,
-                initial_tp: 20,
-                ..stats
-            },
-        ],
-        drops: [None; 2],
-        drop_chances: [0; 2],
-        grade: 0,
-        steal: None,
-        steal_chance: 0,
-        attack_element: Some(resonance_battle::Element::Fire),
-        affinities: [0, 1, 2, 3, 4, -1, 8, 0, 0],
-        weaknesses: vec![],
-        resistances: vec![],
+        data: resonance_content::monster::Data {
+            unseen_count_group: 0,
+            number: 49,
+            name: "enemy".into(),
+            category: String::new(),
+            location: String::new(),
+            statistics: vec![
+                stats.clone(),
+                MonsterStats {
+                    initial_hp: 120,
+                    initial_tp: 20,
+                    ..stats
+                },
+            ],
+            drops: [const { None }; 2],
+            drop_chances: [0; 2],
+            bonus_drops: Default::default(),
+            grade: 0,
+            steal: None,
+            steal_chance: 0,
+            attack_element: Some(resonance_battle::Element::Fire),
+            affinities: [0, 1, 2, 3, 4, -1, 8, 0, 0],
+            weaknesses: vec![],
+            resistances: vec![],
+        },
         preview: serde_json::from_value(serde_json::json!({
             "scale":1.,"elevation":0.,"hidden_geometry":[],"behavior":null,"parts":[{
-                "resource":0,"mesh":"meshes/enemy.glb","textures":[],"materials":[],
+                "resource":0,"mesh":"models/previews/test-enemy/mesh.glb","textures":[],"materials":[],
                     "translation":[0.,0.,0.],"clips":[],"autoplay":false,"texture_animations":[],
                     "attached_to":null,"additive":false}]
         }))?,
@@ -184,8 +145,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         &[],
     )?;
     monster.preview.parts[0].scene.prepare_bones(&mesh)?;
-    files.insert("meshes/enemy.glb".into(), mesh.into());
-    files.insert(resonance_content::battle_model::document::PARTY.into(),br#"{"1":"lloyd","2":"colette","3":"genis","4":"raine","5":"sheena","6":"zelos","7":"presea","8":"regal","9":"kratos"}"#.to_vec().into());
+    files.insert("models/previews/test-enemy/mesh.glb".into(), mesh.into());
     files.insert(
         resonance_content::battle_recoil::PATH.into(),
         serde_json::to_vec(&resonance_content::battle_rules::Recoil {
@@ -204,15 +164,11 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
             guard_speed: 3.,
             light_vertical_scale: 1.15,
             heavy_vertical_scale: 0.75,
-            default_guard_recovery_bonuses: [
-                ("lloyd", 0),
-                ("colette", 5),
-                ("genis", 25),
-                ("raine", 10),
-            ]
-            .into_iter()
-            .map(|(name, bonus)| (name.into(), bonus))
-            .collect(),
+            default_guard_recovery_bonuses: [(1, 0), (2, 5), (3, 25), (4, 10)]
+                .into_iter()
+                .map(|(id, bonus)| (source::character(id), bonus))
+                .collect(),
+            default_guard_recovery_bonus: 0,
         })?
         .into(),
     );
@@ -221,7 +177,7 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
         tracks: vec![],
     };
     for slot in [0, 2, 3, 4, 7, 9, 21] {
-        let path = format!("motion/{slot}.glb");
+        let path = format!("models/previews/test-enemy/motion/{slot}.glb");
         files.insert(
             path.clone(),
             motion
@@ -254,57 +210,72 @@ fn snapshot() -> Result<(Files, Monster, Enemy)> {
     }
     let mut profile = profile();
     profile.traits = Default::default();
-    files.insert(
-        "battle/enemies/test-enemy/rules.json".to_owned(),
-        serde_json::to_vec(&resonance_content::battle_enemy::document::Rules {
+    let preview_key = resonance_content::model_preview::Key::new("models/previews/test-enemy")?;
+    let monster_key = resonance_content::monster::Key::new("monsters/test-enemy")?;
+    let entry = resonance_content::battle_enemy::document::Entry {
+        monster: monster_key.clone(),
+        rules: resonance_content::battle_enemy::document::Rules {
+            sword_dancer: false,
+            body_collider: battle_profile::StandingCollider {
+                radius: 35.,
+                height: 160.,
+            },
             null_motions: Default::default(),
-            profile,
+            profile: battle_profile::Profile {
+                body: profile,
+                voices: None,
+            },
             weapon_visibility: Default::default(),
-            projectiles: Default::default(),
-            contacts: Default::default(),
-            attacks: Default::default(),
             actions: Default::default(),
             target_strategy: Some(resonance_battle::TargetPolicy::Nearest),
             entry_row: resonance_content::battle_enemy::EntryRow::Random,
             guard_recovery_bonus: 10,
             presentation: None,
-        })?
-        .into(),
-    );
-    let source = Enemy {
-        secondary_body: None,
-        body_variant: None,
-        attached_models: Vec::new(),
-        attachments: Default::default(),
-        uv_animation: Default::default(),
-        trails: Default::default(),
-        weapon_variants: Default::default(),
-
-        body: Rig {
-            skeleton: Skeleton {
-                bones: vec![
-                    Bone {
-                        name: "root".into(),
-                        parent: None,
-                        parent_transform: None,
-                        shadow_bounds: true,
-                        bind: Transform::default(),
-                    },
-                    Bone {
-                        name: "body".into(),
-                        parent: Some(0),
-                        parent_transform: None,
-                        shadow_bounds: true,
-                        bind: Transform {
-                            translation: [0., 10., 0.],
-                            ..Default::default()
-                        },
-                    },
-                ],
-            },
-            attachments: Default::default(),
         },
+        artwork: Some(serde_json::from_value(
+            serde_json::json!({"model":preview_key}),
+        )?),
+        effects: None,
     };
+    let (_root, library) = source::library_with(|root| {
+        for (path, bytes) in files.iter() {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, bytes)?;
+        }
+        source::write(root, &preview_key.entry_path(), &monster.preview)?;
+        source::write(
+            root,
+            &monster_key.entry_path(),
+            &MonsterRecord {
+                data: monster.data,
+                preview: preview_key,
+            },
+        )?;
+        source::write(root, &enemy_key().entry_path(), &entry)
+    })?;
+    let mut snapshot = library.snapshot();
+    let captured = resonance_content::battle_enemy::document::capture(
+        &mut snapshot,
+        &enemy_key(),
+        &Default::default(),
+        &|| false,
+    )?;
+    snapshot.read(
+        resonance_content::battle_recoil::PATH,
+        resonance_content::preparation::JSON_LIMIT,
+    )?;
+    let artwork = captured.artwork.context("fixture enemy artwork")?;
+    let monster = Monster {
+        data: library
+            .catalogue::<MonsterRecord>()?
+            .get(&monster_key)?
+            .data
+            .clone(),
+        preview: artwork.preview,
+    };
+    let files = Files::from_snapshot(snapshot, || false, Default::default())?;
+    let source = artwork.source;
     Ok((files, monster, source))
 }
 
@@ -331,13 +302,11 @@ fn body_spacing_uses_scaled_body_markers_without_hurt_only_bones() -> Result<()>
 
 #[test]
 fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Result<()> {
-    let (mut files, monster, enemy) = snapshot()?;
-    let path = "battle/enemies/test-enemy/rules.json".to_owned();
-    let mut source: resonance_content::battle_enemy::document::Rules = files.json(&path)?;
+    let (files, monster, enemy) = snapshot()?;
+    let mut source = rules(&files)?;
     for disabled in [false, true] {
         source.profile.traits.body_motion_disabled = disabled;
-        files.insert(path.clone(), serde_json::to_vec(&source)?.into());
-        let (mut actor, model) = prepare_body(&files, &monster, &enemy, 0, setup(7))?;
+        let (mut actor, model) = prepare_body(&files, &monster, &enemy, &source, 0, setup(7))?;
         actor.position = [300., 0., 0.];
         let mut party = actor.clone();
         party.side = Side::Party;
@@ -387,9 +356,9 @@ fn body_motion_disabled_preserves_controller_pose_when_returning_to_idle() -> Re
 
 #[test]
 fn optional_motion_failures_are_local_until_the_initial_clip_is_used() -> Result<()> {
-    use resonance_content::diagnostics::Diagnostics;
     let (snapshot, monster, enemy) = snapshot()?;
-    let (_actor, model) = prepare_body(&snapshot, &monster, &enemy, 0, setup(7))?;
+    let (_actor, model) =
+        prepare_body(&snapshot, &monster, &enemy, &rules(&snapshot)?, 0, setup(7))?;
     let mut scene = monster.preview.parts[0].scene.clone();
     let mut clip = scene.clips[0].clone();
     clip.resource_slot = 66;
@@ -399,10 +368,7 @@ fn optional_motion_failures_are_local_until_the_initial_clip_is_used() -> Result
     later.resource_slot = 71;
     scene.clips.push(later);
     for paranoid in [false, true] {
-        let mut files = Files::new(Diagnostics::new(paranoid));
-        for (path, bytes) in snapshot.iter() {
-            files.insert(path.clone(), bytes.clone());
-        }
+        let mut files = with_diagnostics(&snapshot, paranoid)?;
         files.insert("motion/broken.glb".into(), vec![0].into());
         let result = motions(&files, &scene, &enemy.body.skeleton);
         if paranoid {
@@ -462,8 +428,14 @@ fn low_health_enemy_entry_never_selects_the_party_weak_pose() -> Result<()> {
     Ok(())
 }
 
-fn load(files: &Files, monster: &Monster, source: &Enemy, variant: usize) -> Result<Battle> {
-    let (actor, model) = prepare_body(files, monster, source, variant, setup(7))?;
+fn load(
+    files: &Files,
+    monster: &Monster,
+    source: &Enemy,
+    definition: &resonance_content::battle_enemy::document::Rules,
+    variant: usize,
+) -> Result<Battle> {
+    let (actor, model) = prepare_body(files, monster, source, definition, variant, setup(7))?;
     model.validate_bindings()?;
     PreparedBattle::new(vec![(actor, Default::default())], Default::default(), 1)?.finish()
 }
@@ -471,8 +443,7 @@ fn load(files: &Files, monster: &Monster, source: &Enemy, variant: usize) -> Res
 #[test]
 fn enemy_actor_preparation_is_independent_of_body_art() -> Result<()> {
     let (files, mut monster, _) = snapshot()?;
-    let mut source: resonance_content::battle_enemy::document::Rules =
-        files.json(&"battle/enemies/test-enemy/rules.json".to_owned())?;
+    let mut source = rules(&files)?;
     let recoil = battle::recoil::Parameters::load(&files)?;
     source.profile.initial_overlimit = 999;
     source.guard_recovery_bonus = 25;
@@ -481,6 +452,7 @@ fn enemy_actor_preparation_is_independent_of_body_art() -> Result<()> {
         let actor = battle::enemy::actor(
             &monster,
             &source.profile,
+            source.body_collider,
             source.guard_recovery_bonus,
             battle::enemy::statistics(&monster.statistics[variant], Difficulty::Normal),
             &recoil,
@@ -517,42 +489,35 @@ fn enemy_actor_preparation_is_independent_of_body_art() -> Result<()> {
 fn enemy_art_validates_its_skeleton_and_omits_bad_blink_feedback() -> Result<()> {
     let (files, monster, source) = snapshot()?;
     for paranoid in [false, true] {
-        let mut candidate = Files::new(resonance_content::diagnostics::Diagnostics::new(paranoid));
-        for (path, bytes) in files.iter() {
-            candidate.insert(path.clone(), bytes.clone());
-        }
-        let mut definition: resonance_content::battle_enemy::document::Rules =
-            candidate.json(&"battle/enemies/test-enemy/rules.json".to_owned())?;
+        let candidate = with_diagnostics(&files, paranoid)?;
+        let mut definition = rules(&candidate)?;
         definition.profile.expressions =
             serde_json::from_str(r#"[{"texture":0,"frames":2,"blink":[1,2]}]"#)?;
-        candidate.insert(
-            "battle/enemies/test-enemy/rules.json".to_owned(),
-            serde_json::to_vec(&definition)?.into(),
-        );
-        let prepared = prepare_body(&candidate, &monster, &source, 0, setup(7));
+        let prepared = prepare_body(&candidate, &monster, &source, &definition, 0, setup(7));
         if paranoid {
             assert!(prepared.is_err());
         } else {
             assert!(prepared?.1.blinks.is_empty());
-            load(&candidate, &monster, &source, 0)?.step(BattleInput::default())?;
+            load(&candidate, &monster, &source, &definition, 0)?.step(BattleInput::default())?;
         }
         assert!(!candidate.diagnostics().entries().is_empty());
     }
+    let definition = rules(&files)?;
     for change in [
         |s: &mut Enemy| s.body.skeleton.bones[1].name = "different".into(),
         |s: &mut Enemy| s.body.skeleton.bones[1].parent = Some(1),
     ] {
         let mut changed = source.clone();
         change(&mut changed);
-        assert!(load(&files, &monster, &changed, 0).is_err());
+        assert!(load(&files, &monster, &changed, &definition, 0).is_err());
     }
     let mut duplicate = monster.clone();
     duplicate.preview.parts[0]
         .scene
         .clips
         .push(monster.preview.parts[0].scene.clips[0].clone());
-    assert!(load(&files, &duplicate, &source, 0).is_err());
-    assert!(load(&files, &monster, &source, 2).is_err());
+    assert!(load(&files, &duplicate, &source, &definition, 0).is_err());
+    assert!(load(&files, &monster, &source, &definition, 2).is_err());
     Ok(())
 }
 
@@ -595,11 +560,13 @@ fn differently_named_effect_outline_uses_the_verified_indexed_pose() -> Result<(
     let root = std::env::var_os("RESONANCE_TEST_ASSETS")
         .map(std::path::PathBuf::from)
         .context("set RESONANCE_TEST_ASSETS")?;
-    let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
+    let library = resonance_content::library::Library::open(&root, &[])?;
+    let key = library.native_key::<resonance_content::battle_enemy::document::Entry>(134)?;
+    let mut snapshot = library.snapshot();
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     let captured = resonance_content::battle_enemy::document::capture(
         &mut snapshot,
-        134,
+        &key,
         &diagnostics,
         &|| false,
     )?;

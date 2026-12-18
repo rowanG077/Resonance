@@ -7,42 +7,8 @@ use resonance_game::menu::{
     customize::{DisplayState, Focus},
 };
 
-fn data() -> CustomizeData {
-    let defaults = CustomizeSettings::default();
-    let options: Vec<_> = options::OPTIONS
-        .iter()
-        .map(|name| CustomizeOption {
-            name: (*name).into(),
-            description: String::new(),
-        })
-        .collect();
-    CustomizeData {
-        options,
-        difficulties: ["Normal", "Hard", "Mania"].map(String::from),
-        actions: options::ACTIONS.map(String::from),
-        color_groups: options::COLOR_GROUPS.map(String::from),
-        volume_channels: options::VOLUME_CHANNELS.map(String::from),
-        themes: std::array::from_fn(|_| defaults.colors.clone()),
-        defaults,
-        control_buttons: options::control_buttons(),
-        labels: [
-            "cancel",
-            "default",
-            "cancel_help",
-            "default_help",
-            "on",
-            "off",
-            "stereo",
-            "mono",
-            "color",
-            "volume",
-        ]
-        .map(|key| (key.into(), key.into()))
-        .into(),
-        confirmations: options::CONFIRMATIONS
-            .map(|key| (key.into(), key.into()))
-            .into(),
-    }
+fn data() -> options::Document {
+    resonance_content::test_support::options(["Normal", "Hard", "Mania"])
 }
 fn press(menu: &mut Menu, action: Action) {
     menu.step(action.input());
@@ -265,7 +231,7 @@ fn desktop_menu_edits_restore_reset_and_exit_with_committed_choices() -> anyhow:
     keep_display(&mut menu);
     press(&mut menu, Right);
     press(&mut menu, Accept);
-    assert_eq!(menu.customize.draft, data.defaults);
+    assert_eq!(menu.customize.draft, data.validated_defaults()?);
     keep_display(&mut menu);
     press(&mut menu, Cancel);
     assert!(menu.closed);
@@ -487,10 +453,10 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> anyhow::
                 // The presentation host calls this on wall-clock expiry.
                 menu.customize.revert_display_change();
             } else {
-                if close == "revert" {
-                    if let Focus::DisplayConfirmation { keep, .. } = &mut menu.customize.focus {
-                        *keep = false;
-                    }
+                if close == "revert"
+                    && let Focus::DisplayConfirmation { keep, .. } = &mut menu.customize.focus
+                {
+                    *keep = false;
                 }
                 let mut input = if close == "cancel" { Cancel } else { Accept }.input();
                 input.direction = direction.input().direction;
@@ -527,16 +493,16 @@ fn held_directions_cannot_restart_a_display_preview_until_released() -> anyhow::
 
 #[test]
 fn display_defaults_validate_before_the_menu_can_open() -> anyhow::Result<()> {
-    let doc = options::Document::from_data(&data())?;
+    let doc = data();
     for resolution in [[0, 480], [640, 0], [8193, 480]] {
         let mut invalid = doc.clone();
         invalid.defaults.resolution = resolution;
-        assert!(invalid.prepare().is_err());
+        assert!(invalid.validated_defaults().is_err());
     }
     let mut missing = doc;
     missing.options.remove("resolution");
     assert!(
-        missing.prepare().is_err(),
+        missing.validated_defaults().is_err(),
         "every engine option must be authored"
     );
     Ok(())
@@ -668,53 +634,30 @@ fn backend_dropdown_selects_without_a_countdown_and_applies_on_restart() -> anyh
 }
 
 #[test]
-fn old_options_and_settings_gain_graphics_options_without_recooking() -> anyhow::Result<()> {
-    let mut doc = serde_json::to_value(options::Document::from_data(&data())?)?;
-    doc["options"]
-        .as_object_mut()
-        .unwrap()
-        .remove("graphics_backend");
-    doc["defaults"]
-        .as_object_mut()
-        .unwrap()
-        .remove("graphics_backend");
-    doc["options"].as_object_mut().unwrap().remove("vsync");
-    doc["defaults"].as_object_mut().unwrap().remove("vsync");
-    doc["options"]
-        .as_object_mut()
-        .unwrap()
-        .remove("experimental_high_fps");
-    doc["defaults"]
-        .as_object_mut()
-        .unwrap()
-        .remove("experimental_high_fps");
-    let doc: options::Document = serde_json::from_value(doc)?;
-    let migrated = doc.prepare()?;
-    assert_eq!(migrated.options.len(), CUSTOMIZE_OPTIONS);
-    assert_eq!(
-        migrated.option_name(GRAPHICS_BACKEND_OPTION),
-        "Graphics Backend"
-    );
-    assert_eq!(
-        migrated.defaults.graphics_backend,
-        GraphicsBackend::Automatic
-    );
-    assert_eq!(migrated.option_name(VSYNC_OPTION), "VSync");
-    assert!(!migrated.defaults.vsync);
-    assert_eq!(
-        migrated.option_name(EXPERIMENTAL_HIGH_FPS_OPTION),
-        "Enable experimental high FPS"
-    );
-    assert!(!migrated.defaults.experimental_high_fps);
-    let mut saved = serde_json::to_value(CustomizeSettings::default())?;
-    saved.as_object_mut().unwrap().remove("vsync");
-    saved
-        .as_object_mut()
-        .unwrap()
-        .remove("experimental_high_fps");
-    let saved: CustomizeSettings = serde_json::from_value(saved)?;
-    assert!(!saved.vsync);
-    assert!(!saved.experimental_high_fps);
+fn graphics_options_require_named_rows_and_keep_declared_defaults() -> anyhow::Result<()> {
+    let doc = data();
+    let defaults = doc.validated_defaults()?;
+    assert_eq!(doc.options.len(), CUSTOMIZE_OPTIONS);
+    assert_eq!(doc.option_name(GRAPHICS_BACKEND_OPTION), "graphics_backend");
+    assert_eq!(doc.option_name(VSYNC_OPTION), "vsync");
+    assert_eq!(defaults.graphics_backend, GraphicsBackend::Automatic);
+    assert!(!defaults.vsync);
+    for key in ["graphics_backend", "vsync"] {
+        let mut incomplete = doc.clone();
+        incomplete.options.remove(key);
+        assert_eq!(
+            incomplete.validated_defaults().unwrap_err().to_string(),
+            format!("missing option entry {key}")
+        );
+    }
+    for key in ["graphics_backend", "vsync", "experimental_high_fps"] {
+        let mut defaults = serde_json::to_value(&doc.defaults)?;
+        defaults.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<options::Defaults>(defaults).is_err());
+        let mut saved = serde_json::to_value(CustomizeSettings::default())?;
+        saved.as_object_mut().unwrap().remove(key);
+        assert!(serde_json::from_value::<CustomizeSettings>(saved).is_err());
+    }
     Ok(())
 }
 

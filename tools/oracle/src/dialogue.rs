@@ -13,7 +13,6 @@ struct Case {
     regions: Vec<Region>,
     tolerance: u8,
     max_changed_fraction: f64,
-    preferences: CustomizeSettings,
     variants: Vec<Variant>,
 }
 #[derive(Deserialize)]
@@ -66,7 +65,7 @@ struct Variant {
 pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Result<()> {
     let case: Case = serde_json::from_slice(&fs::read(case_path)?)?;
     ensure!(
-        case.version == 2 && !case.regions.is_empty() && (1..=18).contains(&case.variants.len()),
+        case.version == 3 && !case.regions.is_empty() && (1..=18).contains(&case.variants.len()),
         "invalid dialogue case"
     );
     ensure!(!output.exists(), "dialogue output already exists");
@@ -94,9 +93,11 @@ pub(super) fn run(case_path: &Path, output: &Path, native: Option<&Path>) -> Res
             pair::file_hash(&variant.reference)? == variant.sha256,
             "reference image hash differs"
         );
-        let mut preferences = case.preferences.clone();
-        preferences.window = variant.window;
-        preferences.background = variant.background;
+        let preferences = CustomizeSettings {
+            window: variant.window,
+            background: variant.background,
+            ..Default::default()
+        };
         preferences.validate()?;
         let name = format!(
             "window-{}-background-{}",

@@ -1,0 +1,119 @@
+script assets;
+use assets::Library;
+use assets::Enemy;
+use std;
+
+pub fn patch(original: Library) -> Library {
+    let mut library = original;
+    let mut ring = library.items["items/momentum-ring"];
+    ring.icon = library.items["items/attack-ring"].icon;
+    library.items["items/momentum-ring"] = ring;
+
+    let mut field = library.fields["fields/martel-chamber"];
+    // Keep the hall's stone door, interaction, ring and teleport sounds.
+    for cue in library.fields["fields/martel-temple-0307"].audio.effects {
+        field.audio.effects = std::list::push(field.audio.effects, cue);
+    }
+    library.fields["fields/martel-chamber"] = field;
+
+    // The temple block room already has the guardian's walking and idle rig.
+    let mut statue = library.field_models["models/field/fields/martel-temple-0308/unidentified-1"];
+    statue.parts[0].textures = ["models/previews/martel-chamber/hollow-bell/glass.ktx2"];
+    statue.parts[0].materials[0].blend = true;
+    library.field_models = std::map::insert(library.field_models, "models/field/martel-chamber/warden", statue);
+
+    let mut glass = library.preview_models["models/previews/monsters/golem-0058"];
+    glass.parts[0].textures = ["models/previews/martel-chamber/hollow-bell/glass.ktx2"];
+    glass.parts[0].materials[0].blend = true;
+    library.preview_models = std::map::insert(library.preview_models, "models/previews/martel-chamber/hollow-bell", glass);
+
+    let mut golem = library.monsters["monsters/golem-0058"];
+    let mut highest = golem.number;
+    for monster in std::map::values(library.monsters) {
+        if monster.number > highest {
+            highest = monster.number;
+        }
+    }
+    golem.number = highest + 1;
+    golem.name = "Glass Golem";
+    golem.drops[0] = Some("items/momentum-ring");
+    golem.drop_chances[0] = 100;
+    golem.preview = "models/previews/martel-chamber/hollow-bell";
+    golem.location = "Glass Choir";
+    golem.statistics[0].hp = 4200;
+    golem.statistics[0].attack = 205;
+    golem.statistics[0].thrust = 205;
+    golem.statistics[0].experience = 95;
+    golem.statistics[0].gald = 90;
+    library.monsters = std::map::insert(library.monsters, "monsters/martel-chamber/hollow-bell", golem);
+
+    let mut warden = library.enemies["battle/enemies/golem-0058"];
+    warden.monster = "monsters/martel-chamber/hollow-bell";
+    match warden.artwork {
+        Some(original) => {
+            let mut art = original;
+            art.model = "models/previews/martel-chamber/hollow-bell";
+            warden.artwork = Some(art);
+        },
+        None => {}
+    }
+
+    // Close the distance quickly and stay in the fight between attacks.
+    warden.rules.profile.walk_speed = 4.1;
+    warden.rules.profile.turn_ticks = 8;
+    warden.rules.profile.idle_ticks = 8;
+    warden.rules.profile.idle_variation = 5;
+    warden.rules.profile.stagger_ticks = 64;
+
+    // The first row doubles as the approach fallback when nothing else is in range.
+    let mut cut = warden.rules.actions.rows[0];
+    cut.return_to_formation = false;
+    cut.guard_chance = 12;
+    cut.requirements.predicates = [Enemy::EnemyPredicate::DoNotRepeat];
+    cut.execution = Some("battle/artes/enemies/martel-chamber/double-cut");
+    cut.range = [0, 180];
+    cut.approach_range = 64;
+    cut.weight = 38;
+
+    let mut chime = cut;
+    chime.execution = Some("battle/artes/enemies/martel-chamber/shatter-chime");
+    chime.weight = 30;
+    chime.approach_range = 102;
+    chime.range = [0, 215];
+
+    let mut rush = cut;
+    rush.execution = Some("battle/artes/enemies/martel-chamber/prism-rush");
+    rush.weight = 80;
+    rush.range = [155, 0];
+    // Close the gap before the first fist swings past the target.
+    rush.approach_range = 400;
+
+    // Lock each mark onto the floor under the farthest opponent.
+    let mut rain = cut;
+    rain.execution = Some("battle/artes/enemies/martel-chamber/crystal-rain");
+    rain.target_policy = Some(Enemy::TargetPolicy::Farthest);
+    rain.weight = 22;
+    rain.range = [0, 0];
+    rain.approach_range = 2800;
+    rain.requirements.hp_percent = Some(88);
+
+    // Play the four colors from the pillars once, at the turn of the fight.
+    let mut choir = cut;
+    choir.execution = Some("battle/artes/enemies/martel-chamber/glass-choir");
+    choir.requirements.hp_percent = Some(60);
+    choir.requirements.once_per_battle = true;
+    choir.requirements.priority = true;
+    choir.range = [0, 0];
+    choir.approach_range = 250;
+
+    // After the choir, break out of a crowd and leave a delayed blast behind.
+    let mut echo = rush;
+    echo.execution = Some("battle/artes/enemies/martel-chamber/afterimage");
+    echo.requirements.hp_percent = Some(60);
+    echo.range = [0, 200];
+    echo.approach_range = 140;
+    echo.weight = 38;
+    warden.rules.actions.rows = [cut, chime, rush, rain, choir, echo];
+    library.enemies = std::map::insert(library.enemies, "battle/enemies/martel-chamber/hollow-bell", warden);
+    return library;
+}

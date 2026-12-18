@@ -1,31 +1,27 @@
 use super::prepare_party_fixture;
 use super::*;
-use resonance_content::{menu_data::MenuData, session::SessionData};
 use resonance_events::party::Party;
 
 #[test]
 #[ignore = "requires current party and equipment publications; CPU only"]
 fn equipped_rescue_traits_arm_angel_tear() -> Result<()> {
-    let root = common::asset_root();
-
-    let files = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-
-    let menus: MenuData = resonance_content::menu_data::MenuData::load(&files)?;
-    let mut data: SessionData = resonance_content::session::SessionData::load(&files)?;
-    data.rules = Some(Arc::new(menus.clone()));
+    let (files, data, menus) = super::installed_session()?;
     let mut party = Party::new(&data, Default::default())?;
-    party.formation = vec![2];
-    let member = &mut party.members[1];
-    member.ex_skills = [20, 21, 22, 9];
+    let colette = native_key::<resonance_content::characters::Entry>(&files, 2)?;
+    party.formation = vec![colette.clone()];
+    party.field_leader = Some(colette.clone());
+    let member = party
+        .members
+        .iter_mut()
+        .find(|member| member.character == colette)
+        .context("missing Colette")?;
+    member.ex_gems = [3, 4, 4, 3];
+    member.ex_skills =
+        native_slots::<resonance_content::ex_skills::Skill, 4>(&files, [20, 21, 22, 9])?;
     member.compound_ex_skills.clear();
     member.recent_compound_ex_skills.clear();
-    member.equipment[3] = 414;
-    member.equipment[4] = 457;
+    member.equipment[3] = Some(native_key::<resonance_content::items::Entry>(&files, 414)?);
+    member.equipment[4] = Some(native_key::<resonance_content::items::Entry>(&files, 457)?);
     let mut actors = prepare_party_fixture(
         &files,
         &menus,

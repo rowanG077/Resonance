@@ -1,17 +1,16 @@
 //! Native victory speakers and voices with maintained story-selection rules.
 use crate::{dol, rel::Rel};
 use anyhow::{Context, Result, ensure};
+use resonance_content::characters::NATIVE_PARTY_NAMES;
 use resonance_content::{
     battle_victory::{
         Condition, GROUP_COUNT,
         document::{NamedGroup, NamedSelection},
     },
-    battle_voice::Sound,
-    library::Mappings,
+    sound,
 };
 use serde::Deserialize;
 use std::{collections::BTreeMap, fs, path::Path};
-use symphonia_constants::PartyCharacterId;
 
 /// The original table has character IDs, participants and sound IDs. The
 /// conditions and selection gates are interpreted gameplay rules, so they are
@@ -22,33 +21,28 @@ struct Recipe {
     condition: Condition,
     #[serde(default)]
     required_leader: Option<String>,
-    selection: NamedSelection,
+    selection: NamedSelection<u16>,
 }
 
-fn sound(encoded: u16) -> Result<Option<Sound>> {
-    Ok(match encoded {
-        0 => None,
-        value if value & 0x8000 != 0 => Some(Sound::Stream(value & 0x7fff)),
-        value => Some(Sound::Cue(
-            value.checked_add(501).context("victory cue overflow")?,
-        )),
-    })
+fn sound(encoded: u16, library: &Path) -> Result<Option<sound::Key>> {
+    use resonance_content::field_audio::document::{EFFECTS, SPEECH};
+    crate::battle_audio::decode_voice(
+        encoded,
+        |id| crate::authoring::native_key(library, EFFECTS, id.into()),
+        |id| crate::authoring::native_key(library, SPEECH, id.into()),
+    )
+    .transpose()
 }
 
-fn groups(module: &Rel) -> Result<Vec<NamedGroup>> {
+fn convert(root: &Path, library: &Path) -> Result<Vec<NamedGroup>> {
     let recipes: BTreeMap<u8, Recipe> =
         serde_json::from_str(include_str!("battle-victory-groups.json"))?;
     ensure!(
         recipes.keys().copied().eq(1..=GROUP_COUNT),
         "incomplete victory selection recipes"
     );
-    let names = Mappings::new(
-        PartyCharacterId::RESOURCE_NAMES
-            .iter()
-            .enumerate()
-            .map(|(index, name)| ((index + 1) as u32, (*name).to_owned()))
-            .collect(),
-    )?;
+    let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
+    let formation_keys = crate::battle_formations::source_bindings(root)?;
     let mut decoded = Vec::new();
     let mut groups = Vec::new();
     for (id, recipe) in recipes {
@@ -58,23 +52,44 @@ fn groups(module: &Rel) -> Result<Vec<NamedGroup>> {
             (1..=4).contains(&count),
             "invalid victory participants for {id}"
         );
-        let name = |character: u8| -> Result<String> {
-            Ok(names.target(u32::from(character))?.to_owned())
-        };
+        let name = |character: u8| crate::characters::source_key(u32::from(character));
         let group = NamedGroup {
             id,
             character: name(row[4])?,
-            voice: sound(dol::u16(row, 0)?)?,
+            voice: sound(dol::u16(row, 0)?, library)?,
             participants: row[4..4 + count]
                 .iter()
                 .copied()
                 .map(name)
                 .collect::<Result<_>>()?,
-            required_leader: recipe.required_leader,
+            required_leader: recipe
+                .required_leader
+                .map(|name| {
+                    let id = NATIVE_PARTY_NAMES
+                        .iter()
+                        .position(|value| *value == name)
+                        .context("unknown native victory leader")?;
+                    crate::characters::source_key(id as u32 + 1)
+                })
+                .transpose()?,
             condition: recipe.condition,
-            selection: recipe.selection,
+            selection: match recipe.selection {
+                NamedSelection::Encounter {
+                    priority,
+                    formations,
+                } => NamedSelection::Encounter {
+                    priority,
+                    formations: formations
+                        .into_iter()
+                        .map(|id| formation_keys.target(u32::from(id)).cloned())
+                        .collect::<Result<_>>()?,
+                },
+                NamedSelection::Ordinary { priority, gate } => {
+                    NamedSelection::Ordinary { priority, gate }
+                }
+            },
         };
-        let prepared = group.clone().prepare(&names)?;
+        let prepared = group.clone().prepare()?;
         ensure!(
             decoded
                 .iter()
@@ -89,14 +104,14 @@ fn groups(module: &Rel) -> Result<Vec<NamedGroup>> {
     Ok(groups)
 }
 
-pub fn cook_battle_victory_groups(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     use resonance_content::battle_victory::{LINEUPS, Lineups};
     let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
-    let groups = groups(&module)?;
+    let groups = convert(root, library)?;
     let positions = |row: usize| -> Result<[[f32; 2]; 4]> {
         let bytes = module.slice(4, 0x2cd4 + row * 48, 48)?;
         let mut positions = [[0.; 2]; 4];
-        for (xyz, position) in bytes.chunks_exact(12).zip(&mut positions) {
+        for (xyz, position) in bytes.as_chunks::<12>().0.iter().zip(&mut positions) {
             let at = |i| -> Result<f32> { Ok(f32::from_bits(dol::u32(xyz, i)?)) };
             let [x, y, z] = [at(0)?, at(4)?, at(8)?];
             ensure!(
@@ -115,7 +130,7 @@ pub fn cook_battle_victory_groups(root: &Path, library: &Path) -> Result<()> {
             four: positions(2)?,
         },
     )?;
-    let output = library.join("battle/victory/groups.json");
+    let output = library.join(resonance_content::battle_victory::document::GROUPS);
     crate::output::json(&output, &groups)?;
     Ok(())
 }

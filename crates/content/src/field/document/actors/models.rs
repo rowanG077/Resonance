@@ -1,106 +1,79 @@
-//! Script identities and physical model owners are separate only for aliases.
+//! Shared rosters declare model keys and their explicit native selector routing.
 use super::*;
 
-pub const MODEL_GROUPS: &str = "meshes/groups.json";
+pub const MODEL_GROUPS: &str = "bindings/field-model-groups.jsonc";
+pub type ModelMappings = crate::resources::NativeBindings<Model>;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(transparent)]
-pub struct ModelMappings(pub BTreeMap<u32, ModelTarget>);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(untagged)]
-pub enum ModelTarget {
-    Model(String),
-    Alias(ModelAlias),
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct ModelAlias {
-    pub name: String,
-    pub model: String,
-}
-
-impl ModelTarget {
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Model(name) => name,
-            Self::Alias(alias) => &alias.name,
-        }
-    }
-
-    pub fn model(&self) -> &str {
-        match self {
-            Self::Model(name) => name,
-            Self::Alias(alias) => &alias.model,
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for ModelMappings {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let result =
-            Self(crate::library::MappingValues::<ModelTarget>::deserialize(deserializer)?.0);
-        result.by_name().map_err(serde::de::Error::custom)?;
-        Ok(result)
-    }
-}
-
-impl ModelMappings {
-    /// Build once per field preparation, without inspecting any model payloads.
-    pub fn by_name(&self) -> Result<BTreeMap<&str, (u32, &str)>> {
-        let mut names = BTreeMap::new();
-        for (&id, target) in &self.0 {
-            validate_path(target.name())?;
-            validate_path(target.model())?;
-            ensure!(
-                names.insert(target.name(), (id, target.model())).is_none(),
-                "duplicate model name {}",
-                target.name()
-            );
-        }
-        Ok(names)
-    }
-
-    pub fn model_path(&self, resource: u32) -> Result<String> {
-        let target = self.0.get(&resource).context("unmapped actor resource")?;
-        validate_path(target.model())?;
-        Ok(format!("meshes/{}/model.json", target.model()))
-    }
+pub struct ModelGroup {
+    pub models: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "ModelMappings::is_empty")]
+    pub native_models: ModelMappings,
 }
 
 impl Actors {
     pub(super) fn expand_models(
         models: Vec<ModelBinding>,
-        read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
-    ) -> Result<Vec<ModelBinding>> {
-        let groups: BTreeMap<String, Vec<ModelBinding>> = if models
+        native_models: ModelMappings,
+        namespace: &crate::library::Library,
+    ) -> Result<(Vec<Actor>, BTreeMap<u32, ModelKey>)> {
+        let groups = if models
             .iter()
             .any(|model| matches!(model, ModelBinding::Group { .. }))
         {
-            json(read, MODEL_GROUPS)?
+            Some(namespace.document::<BTreeMap<String, ModelGroup>>(MODEL_GROUPS)?)
         } else {
-            BTreeMap::new()
+            None
         };
-        let mut result = Vec::new();
-        for model in models {
-            if let ModelBinding::Group { group } = model {
-                let members = groups
-                    .get(&group)
-                    .with_context(|| format!("unknown model group {group}"))?;
-                ensure!(
-                    members
-                        .iter()
-                        .all(|m| !matches!(m, ModelBinding::Group { .. })),
-                    "model group {group} cannot contain other groups"
-                );
-                result.extend(members.iter().cloned());
-            } else {
-                result.push(model);
+        let mut result: Vec<Actor> = Vec::new();
+        let mut indices = BTreeMap::<ModelKey, usize>::new();
+        let mut routes = BTreeMap::new();
+        for binding in models {
+            let (actors, local) = match binding {
+                ModelBinding::Shared(model) => (
+                    vec![Actor {
+                        model,
+                        hidden_geometry: None,
+                    }],
+                    false,
+                ),
+                ModelBinding::Local(actor) => (vec![actor], true),
+                ModelBinding::Group { group } => {
+                    let group = groups
+                        .unwrap()
+                        .get(&group)
+                        .with_context(|| format!("unknown model group {group}"))?;
+                    for (id, key) in group.native_models.iter() {
+                        if let Some(previous) = routes.insert(id, key.clone()) {
+                            ensure!(
+                                previous == *key,
+                                "model groups disagree on native selector {id}"
+                            );
+                        }
+                    }
+                    (group.models.clone(), false)
+                }
+            };
+            for actor in actors {
+                if let Some(&index) = indices.get(&actor.model) {
+                    ensure!(
+                        local || result[index] == actor,
+                        "conflicting model selection {}",
+                        actor.model
+                    );
+                    if local {
+                        result[index] = actor;
+                    }
+                } else {
+                    indices.insert(actor.model.clone(), result.len());
+                    result.push(actor);
+                }
             }
         }
-        Ok(result)
+        for (id, key) in native_models.iter() {
+            routes.insert(id, key.clone());
+        }
+        Ok((result, routes))
     }
 }

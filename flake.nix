@@ -132,6 +132,7 @@
               rustfmt
               clippy
               sqlite
+              mdbook
             ];
           };
           website-cross = pkgs.mkShell {
@@ -160,6 +161,8 @@
               ./crates
               ./scripts
               ./mods
+              ./resources
+              ./tools/media
               ./tools/oracle
             ];
           };

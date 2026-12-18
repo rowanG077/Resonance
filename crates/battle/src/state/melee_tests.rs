@@ -493,6 +493,31 @@ fn melee_windows_expire_and_rearm_without_repeating_targets() {
             .any(|cue| matches!(cue, Cue::WeaponTrail { .. }))
     );
     assert_eq!((battle.actors[1].hp, battle.actors[2].hp), (40, 45));
+    // Compressed action ticks resolve independently, so a second window cannot be lost.
+    for (percent, expected_hits) in [(0, 1), (100, 2)] {
+        let mut prepared = candidate(vec![actor(Side::Party), actor(Side::Enemy)]);
+        prepared.actors[0].haste = crate::ActionRate::new(percent, 10);
+        prepared.actors[0].conditions.apply_stat_condition(
+            crate::conditions::Condition::AttackUp,
+            10,
+            10,
+            false,
+        );
+        crate::tests::attack_mut(Arc::make_mut(&mut prepared.resources.actions.entries[0]))
+            .events = vec![contact(0, 1, &definition()), contact(1, 1, &definition())];
+        let mut battle = prepared.finish().unwrap();
+        let frame = battle.step(request(0)).unwrap();
+        assert_eq!(recipients(&frame).len(), expected_hits);
+        assert_eq!(battle.actors[0].haste.remaining(), 9);
+        assert_eq!(
+            battle.actors[0]
+                .conditions
+                .remaining(crate::conditions::Condition::AttackUp),
+            Some(9)
+        );
+        battle.apply_cure(ActorId(0), crate::conditions::Cure::All, &mut vec![]);
+        assert_eq!(battle.actors[0].haste.remaining(), 0);
+    }
 }
 
 #[test]

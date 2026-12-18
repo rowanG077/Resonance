@@ -1,6 +1,7 @@
 //! Translate scenario constructors and properties into the live effect settings.
 use super::{Emitter, Kind, PHASE_PROPERTY, ProjectileColor, stream};
 use crate::effect::{BILLBOARD_LIMIT, BillboardEffect, Fade, SpriteOrientation};
+use symphonia_constants::{ActorProperty, EmitterRecipe};
 
 macro_rules! setting {
     ($field:expr, $value:expr) => {
@@ -22,63 +23,86 @@ impl Emitter {
             return Err("invalid emitter arguments".into());
         }
         let impact_texture = assets.textures[0];
-        let kind = match a[5] {
-            74 => Kind::SoftBurst(Default::default()),
-            4 => Kind::Awakening { size: 0. },
-            67 => Kind::ChargedRay(Default::default()),
-            70 => Kind::Cylinder(super::planes::Cylinder {
+        // Selectors 2 and 3 share the smoke variant of the fire emitter.
+        let recipe = match a[5] {
+            2 | 3 => EmitterRecipe::FireWithSmoke,
+            id => EmitterRecipe::try_from(id).map_err(|_| format!("unsupported emitter {id}"))?,
+        };
+        let kind = match recipe {
+            EmitterRecipe::SoftBurst => Kind::SoftBurst(Default::default()),
+            EmitterRecipe::Awakening => Kind::Awakening { size: 0. },
+            EmitterRecipe::ChargedRay => Kind::ChargedRay(Default::default()),
+            EmitterRecipe::Cylinder => Kind::Cylinder(super::planes::Cylinder {
                 palette: 0,
                 textures: [
                     assets.textures[0].ok_or("cylinder texture 0 is not bound")?,
                     assets.textures[1].ok_or("cylinder texture 1 is not bound")?,
                 ],
             }),
-            71 | 72 => Kind::Sheet(super::planes::Sheet {
-                burst: a[5] == 72,
+            EmitterRecipe::Sheet | EmitterRecipe::BurstSheet => Kind::Sheet(super::planes::Sheet {
+                burst: recipe == EmitterRecipe::BurstSheet,
                 ..Default::default()
             }),
-            11 => Kind::Gathering {
+            EmitterRecipe::Gathering => Kind::Gathering {
                 delay: 0,
                 state: Default::default(),
             },
-            49 => Kind::Seal(Default::default()),
-            31 => Kind::Contract(Default::default()),
-            29 => Kind::Burst(Default::default()),
-            18 => Kind::Mote(Default::default()),
-            23 | 63 => Kind::Column(super::column::Column {
-                expands: a[5] == 63,
-                ..Default::default()
-            }),
-            0..=3 => Kind::Fire {
-                size: 0.,
-                smoke: a[5] != 0,
-            },
-            9 | 17 | 20 | 21 | 24 | 25 | 36 | 39 | 41 | 44 | 54 | 57 | 62 | 64 | 75 => {
-                Kind::Stream(stream::Stream::new(a[5]))
+            EmitterRecipe::Seal => Kind::Seal(Default::default()),
+            EmitterRecipe::Contract => Kind::Contract(Default::default()),
+            EmitterRecipe::Burst => Kind::Burst(Default::default()),
+            EmitterRecipe::Mote => Kind::Mote(Default::default()),
+            EmitterRecipe::Column | EmitterRecipe::ExpandingColumn => {
+                Kind::Column(super::column::Column {
+                    expands: recipe == EmitterRecipe::ExpandingColumn,
+                    ..Default::default()
+                })
             }
-            12 => Kind::Glow {
+            EmitterRecipe::Fire | EmitterRecipe::FireWithSmoke => Kind::Fire {
+                size: 0.,
+                smoke: recipe != EmitterRecipe::Fire,
+            },
+            EmitterRecipe::Splash
+            | EmitterRecipe::Rain
+            | EmitterRecipe::ConvergingShafts
+            | EmitterRecipe::Spiral
+            | EmitterRecipe::Smoke
+            | EmitterRecipe::Flame
+            | EmitterRecipe::TargetedStars
+            | EmitterRecipe::Lightning
+            | EmitterRecipe::RisingSmoke
+            | EmitterRecipe::FilledStars
+            | EmitterRecipe::Stars
+            | EmitterRecipe::PlanarLights
+            | EmitterRecipe::Embers
+            | EmitterRecipe::RisingCircle
+            | EmitterRecipe::FilledSplash => Kind::Stream(stream::Stream::new(recipe)),
+            EmitterRecipe::Glow => Kind::Glow {
                 angle: 0.,
                 palette: 0,
                 size: 0,
                 retire_with_emitter: false,
             },
-            13 => Kind::Scatter(Default::default()),
-            59 => Kind::Cloud(Default::default()),
-            65 | 68 => Kind::Orbiting(super::orbiting::Orbiting {
-                expanding: a[5] == 68,
-                ..Default::default()
-            }),
-            14 => Kind::Portal {
+            EmitterRecipe::Scatter => Kind::Scatter(Default::default()),
+            EmitterRecipe::Cloud => Kind::Cloud(Default::default()),
+            EmitterRecipe::Orbiting | EmitterRecipe::ExpandingOrbit => {
+                Kind::Orbiting(super::orbiting::Orbiting {
+                    expanding: recipe == EmitterRecipe::ExpandingOrbit,
+                    ..Default::default()
+                })
+            }
+            EmitterRecipe::Portal => Kind::Portal {
                 palette: 0,
                 size: 0.,
                 alpha_blend: false,
             },
-            15 | 30 | 73 => Kind::RisingOrbs(super::rays::RisingOrbs {
-                drifting: a[5] != 15,
+            EmitterRecipe::RisingOrbs
+            | EmitterRecipe::DriftingOrbs
+            | EmitterRecipe::DestinationOrbs => Kind::RisingOrbs(super::rays::RisingOrbs {
+                drifting: recipe != EmitterRecipe::RisingOrbs,
                 alpha: 255,
                 fade: -1.,
                 field_fog: true,
-                destination: if a[5] == 73 {
+                destination: if recipe == EmitterRecipe::DestinationOrbs {
                     Some(
                         assets
                             .rising_light_destination
@@ -89,12 +113,12 @@ impl Emitter {
                 },
                 ..Default::default()
             }),
-            16 => Kind::Crown {
+            EmitterRecipe::Crown => Kind::Crown {
                 palette: 0,
                 radius: 0.,
                 spread: 0.,
             },
-            46 | 47 => Kind::Travel {
+            EmitterRecipe::TravelWithAfterimages | EmitterRecipe::Travel => Kind::Travel {
                 flight: None,
                 texture: impact_texture,
                 palette: 33,
@@ -102,9 +126,9 @@ impl Emitter {
                 burst_size: 0,
                 fade: -10,
                 target: [0.; 3],
-                afterimages: a[5] == 46,
+                afterimages: recipe == EmitterRecipe::TravelWithAfterimages,
             },
-            19 => Kind::Charge {
+            EmitterRecipe::Charge => Kind::Charge {
                 velocity: None,
                 palette: 0,
                 radius: 0,
@@ -112,35 +136,35 @@ impl Emitter {
                 target: [0.; 3],
                 travelling: false,
             },
-            22 => Kind::Quake,
-            26 => Kind::Shafts(Default::default()),
-            27 => Kind::Convergence(Default::default()),
-            28 => Kind::Aura {
+            EmitterRecipe::Quake => Kind::Quake,
+            EmitterRecipe::Shafts => Kind::Shafts(Default::default()),
+            EmitterRecipe::Convergence => Kind::Convergence(Default::default()),
+            EmitterRecipe::Aura => Kind::Aura {
                 palette: 0,
                 offset: 0.,
             },
-            33 => Kind::TwinTrail {
+            EmitterRecipe::TwinTrail => Kind::TwinTrail {
                 sprite: BillboardEffect {
                     fade: Fade::Linear(0.),
                     ..super::particle([0.; 3], 0, 0, 61)
                 },
                 radius: 0.,
             },
-            32 => Kind::Ray {
+            EmitterRecipe::Ray => Kind::Ray {
                 palette: 0,
                 size: 0.,
                 target: [0.; 3],
                 velocity: None,
             },
-            34 => Kind::Bloom(Default::default()),
-            42 => Kind::TwinGlow {
+            EmitterRecipe::Bloom => Kind::Bloom(Default::default()),
+            EmitterRecipe::TwinGlow => Kind::TwinGlow {
                 size: 0,
                 satellite_size: 0,
                 angles: [0.; 2],
             },
-            43 => Kind::Explosion(Default::default()),
-            45 => Kind::RadialSpray { palette: 0 },
-            38 => Kind::Inward {
+            EmitterRecipe::Explosion => Kind::Explosion(Default::default()),
+            EmitterRecipe::RadialSpray => Kind::RadialSpray { palette: 0 },
+            EmitterRecipe::Inward => Kind::Inward {
                 palette: 0,
                 radius: 0,
                 count: 0,
@@ -149,34 +173,34 @@ impl Emitter {
                 clear: 0,
                 blend: 0,
             },
-            48 => Kind::Rising(Default::default()),
-            51 => Kind::Fireball {
+            EmitterRecipe::Rising => Kind::Rising(Default::default()),
+            EmitterRecipe::Fireball => Kind::Fireball {
                 velocity: None,
                 size: 0.,
                 updates: 1,
                 target: [0.; 3],
             },
-            55 => Kind::AttachedTrail {
+            EmitterRecipe::AttachedTrail => Kind::AttachedTrail {
                 sprite: super::particle([0.; 3], 0, 0, 1),
                 offset: 0.,
                 interval: 1,
             },
-            50 => Kind::ModelTrail {
+            EmitterRecipe::ModelTrail => Kind::ModelTrail {
                 remaining: 1,
                 target: [0.; 3],
                 velocity: None,
             },
-            58 => Kind::ChargedTrail {
+            EmitterRecipe::ChargedTrail => Kind::ChargedTrail {
                 size: 0.,
                 fade: 0.,
                 target: [0.; 3],
                 flight: None,
             },
-            52 | 53 => Kind::Flash {
-                sparks: a[5] == 52,
+            EmitterRecipe::SparkFlash | EmitterRecipe::Flash => Kind::Flash {
+                sparks: recipe == EmitterRecipe::SparkFlash,
                 lifetime: 11,
             },
-            56 => Kind::LinearTrail {
+            EmitterRecipe::LinearTrail => Kind::LinearTrail {
                 sprite: BillboardEffect {
                     size_delta: -0.75,
                     fade: Fade::Linear(0.),
@@ -186,20 +210,24 @@ impl Emitter {
                 target: [0.; 3],
                 velocity: None,
             },
-            60 => Kind::Cardinal {
+            EmitterRecipe::Cardinal => Kind::Cardinal {
                 angle: 0.,
                 count: 0,
             },
-            10 | 37 | 40 | 61 | 66 => Kind::Projectile {
-                completed_phase: match a[5] {
-                    37 => None,
-                    66 => Some(3),
+            EmitterRecipe::VioletProjectile
+            | EmitterRecipe::PaletteProjectile
+            | EmitterRecipe::WhiteProjectile
+            | EmitterRecipe::ColorChangingProjectile
+            | EmitterRecipe::ColorChangingProjectileWithImpact => Kind::Projectile {
+                completed_phase: match recipe {
+                    EmitterRecipe::PaletteProjectile => None,
+                    EmitterRecipe::ColorChangingProjectileWithImpact => Some(3),
                     _ => Some(2),
                 },
-                color: match a[5] {
-                    40 => ProjectileColor::White,
-                    10 => ProjectileColor::Violet,
-                    37 => ProjectileColor::Selected(0),
+                color: match recipe {
+                    EmitterRecipe::WhiteProjectile => ProjectileColor::White,
+                    EmitterRecipe::VioletProjectile => ProjectileColor::Violet,
+                    EmitterRecipe::PaletteProjectile => ProjectileColor::Selected(0),
                     _ => ProjectileColor::Changing { fade: 0. },
                 },
                 path: None,
@@ -207,13 +235,14 @@ impl Emitter {
                 curvature: 0,
                 size: 0.,
                 target: [0.; 3],
-                texture: match a[5] {
-                    40 => Some(impact_texture.ok_or("projectile impact texture is not bound")?),
-                    66 => impact_texture,
+                texture: match recipe {
+                    EmitterRecipe::WhiteProjectile => {
+                        Some(impact_texture.ok_or("projectile impact texture is not bound")?)
+                    }
+                    EmitterRecipe::ColorChangingProjectileWithImpact => impact_texture,
                     _ => None,
                 },
             },
-            kind => return Err(format!("unsupported emitter {kind}")),
         };
         let mut emitter = Self {
             kind,
@@ -221,7 +250,10 @@ impl Emitter {
             age: 0,
         };
         for (slot, &value) in a[8..].iter().enumerate() {
-            emitter.property(113 + slot as i32, Some(value))?;
+            emitter.property(
+                i32::from(ActorProperty::EmitterParameter0) + slot as i32,
+                Some(value),
+            )?;
         }
         Ok(emitter)
     }
@@ -333,7 +365,7 @@ impl Emitter {
             }
             return Ok(previous);
         }
-        const FIRST_PARAMETER: i32 = 113;
+        const FIRST_PARAMETER: i32 = ActorProperty::EmitterParameter0.raw() as i32;
         let Some(slot @ 0..10) = property
             .checked_sub(FIRST_PARAMETER)
             .and_then(|i| usize::try_from(i).ok())
@@ -1144,7 +1176,7 @@ mod tests {
                 assert_eq!(emitter.property(113, None).unwrap(), 33);
             }
             emitter.property(113, Some(maximum)).unwrap();
-            let mut actor = crate::Actor::new(0, [0.; 3]);
+            let mut actor = crate::Actor::empty([0.; 3]);
             let mut random = 1;
             let mut output = super::super::Births::default();
             for tick in 0..30 {
@@ -1178,7 +1210,7 @@ mod tests {
             Default::default(),
         )
         .unwrap();
-        let mut actor = crate::Actor::new(0, [0.; 3]);
+        let mut actor = crate::Actor::empty([0.; 3]);
         actor.set_movement_speed(-2.);
         let mut random = 1;
         let mut output = super::super::Births::default();

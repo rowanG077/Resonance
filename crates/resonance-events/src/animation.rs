@@ -4,18 +4,19 @@ mod locomotion;
 pub(crate) use locomotion::Locomotion;
 
 pub mod slot {
-    pub const IDLE: u16 = 12;
-    pub const TALK: u16 = 24;
-    pub const WALK: u16 = 36;
-    pub const RUN: u16 = 40;
-    pub const TURN_RIGHT: u16 = 44;
-    pub const TURN_LEFT: u16 = 48;
-    pub const TALK_FALLBACK: u16 = 52;
-    pub const STAGGER: u16 = 76;
-    pub const EVENT_TALK: u16 = 112;
-    pub const EVENT_IDLE: u16 = 116;
-    pub const EVENT_WALK: u16 = 120;
-    pub const EVENT_RUN: u16 = 124;
+    use symphonia_constants::AnimationSlot;
+    pub const IDLE: u16 = AnimationSlot::Idle.raw();
+    pub const TALK: u16 = AnimationSlot::Talk.raw();
+    pub const WALK: u16 = AnimationSlot::Walk.raw();
+    pub const RUN: u16 = AnimationSlot::Run.raw();
+    pub const TURN_RIGHT: u16 = AnimationSlot::TurnRight.raw();
+    pub const TURN_LEFT: u16 = AnimationSlot::TurnLeft.raw();
+    pub const TALK_FALLBACK: u16 = AnimationSlot::TalkFallback.raw();
+    pub const STAGGER: u16 = AnimationSlot::Stagger.raw();
+    pub const EVENT_TALK: u16 = AnimationSlot::EventTalk.raw();
+    pub const EVENT_IDLE: u16 = AnimationSlot::EventIdle.raw();
+    pub const EVENT_WALK: u16 = AnimationSlot::EventWalk.raw();
+    pub const EVENT_RUN: u16 = AnimationSlot::EventRun.raw();
 }
 #[derive(Debug, Clone)]
 pub struct Animation {

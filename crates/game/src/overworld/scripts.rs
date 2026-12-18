@@ -6,7 +6,13 @@ use super::{
     travel::Mount,
 };
 use anyhow::{Context, Result, ensure};
-use resonance_content::overworld::{Interaction, Marker};
+use resonance_content::{
+    library::Library,
+    overworld::{
+        Interaction, Landmark, Marker, document::Model as WorldModel, landmarks::Key as LocationKey,
+    },
+    resources::{Key, NativeBindings as ResourceBindings, Resource},
+};
 use resonance_events::PersistentState;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -14,75 +20,36 @@ use std::{
 };
 use symphonia_script::{
     Program,
-    authored::{NativeDeclaration, ScriptState, Type},
+    authored::{
+        NativeDeclaration, ScriptState, Type,
+        Type::{Bool, I32},
+    },
 };
 use symphonia_script_compiler::SourceResolver;
-use symphonia_script_tools::PreparationCache;
-use symphonia_script_vm::{Host, Memory, NativeBindings, NativeResult, RunEvent, Vm};
+use symphonia_script_vm::{Host, Memory, NativeBindings, NativeResult, NativeValue, RunEvent, Vm};
 
-#[repr(u8)]
-enum Native {
-    Global = 64,
-    Flag,
-    ItemCount,
-    Visited,
-    PartyAvailable,
-    GuidepostCount,
-    GuidepostLocation,
-    GuidepostKnown,
-    SetInteraction,
-    HideMarker,
-    SetModel,
-    UnmodeledMarker,
-    Blocked,
-    AlternateTile,
-}
-impl Native {
-    const fn declaration(self) -> NativeDeclaration {
-        let (name, parameters, result): (_, &[Type], _) = match self {
-            Self::Global => ("game::world::global", &[Type::I32], Some(Type::I32)),
-            Self::Flag => ("game::world::flag", &[Type::I32], Some(Type::Bool)),
-            Self::ItemCount => ("game::world::item_count", &[Type::I32], Some(Type::I32)),
-            Self::Visited => ("game::world::visited", &[Type::I32], Some(Type::Bool)),
-            Self::PartyAvailable => (
-                "game::world::party_available",
-                &[Type::I32],
-                Some(Type::Bool),
-            ),
-            Self::GuidepostCount => ("game::world::guidepost_count", &[], Some(Type::I32)),
-            Self::GuidepostLocation => (
-                "game::world::guidepost_location",
-                &[Type::I32],
-                Some(Type::I32),
-            ),
-            Self::GuidepostKnown => (
-                "game::world::guidepost_known",
-                &[Type::I32],
-                Some(Type::Bool),
-            ),
-            Self::SetInteraction => (
-                "game::world::set_interaction",
-                &[Type::I32, Type::I32],
-                None,
-            ),
-            Self::HideMarker => ("game::world::hide_marker", &[Type::I32], None),
-            Self::SetModel => ("game::world::set_model", &[Type::I32, Type::I32], None),
-            Self::UnmodeledMarker => ("game::world::unmodeled_marker", &[Type::I32], None),
-            Self::Blocked => ("game::world::blocked", &[Type::I32], Some(Type::Bool)),
-            Self::AlternateTile => ("game::world::alternate_tile", &[Type::I32, Type::I32], None),
-        };
-        NativeDeclaration {
-            name,
-            opcode: self as u8,
-            parameters,
-            result,
-            suspends: false,
-        }
+const LOCATION: Type = Type::Asset("game::world::Location");
+const MODEL: Type = Type::Asset("game::world::Model");
+const ITEM: Type = Type::Asset("game::items::Item");
+const MUSIC: Type = Type::Asset("game::audio::Music");
+
+const fn native(
+    opcode: u8,
+    name: &'static str,
+    parameters: &'static [Type],
+    result: Option<Type>,
+) -> NativeDeclaration {
+    NativeDeclaration {
+        name,
+        opcode,
+        parameters,
+        result,
+        suspends: false,
     }
 }
 
 enum RuleHost<'a> {
-    Pure,
+    Pure(&'a Library),
     Entry {
         progress: &'a Progress<'a>,
         state: &'a mut ScriptState,
@@ -90,7 +57,7 @@ enum RuleHost<'a> {
     Refresh {
         progress: &'a Progress<'a>,
         locations: &'a Locations,
-        appearances: &'a mut BTreeMap<u16, Appearance>,
+        appearances: &'a mut BTreeMap<LocationKey, Appearance>,
     },
     Terrain {
         progress: &'a Progress<'a>,
@@ -103,7 +70,9 @@ fn value(value: impl Into<i32>) -> Result<NativeResult, String> {
     Ok(NativeResult::Continue(Some(value.into())))
 }
 fn id(value: i32) -> Result<u16, String> {
-    value.try_into().map_err(|_| "invalid world data ID".into())
+    value
+        .try_into()
+        .map_err(|_| "invalid native world selector".into())
 }
 impl RuleHost<'_> {
     fn progress(&self) -> Result<&Progress<'_>, String> {
@@ -114,6 +83,35 @@ impl RuleHost<'_> {
             _ => Err("world progress unavailable".into()),
         }
     }
+    fn library(&self) -> Result<&Library, String> {
+        match self {
+            Self::Pure(library) => Ok(library),
+            _ => Ok(self.progress()?.library),
+        }
+    }
+    fn key<T: Resource>(&self, value: &NativeValue) -> Result<Key<T>, String> {
+        let reference = value
+            .asset_ref()
+            .ok_or("world resource requires a full key")?;
+        if reference.family != T::FAMILY {
+            return Err(format!("expected {}", T::FAMILY));
+        }
+        let key = Key::new(reference.key.clone()).map_err(|e| e.to_string())?;
+        self.library()?
+            .catalogue::<T>()
+            .and_then(|c| c.get(&key))
+            .map_err(|e| e.to_string())?;
+        Ok(key)
+    }
+    fn native_asset<T: Resource>(&self, selector: &NativeValue) -> Result<NativeResult, String> {
+        let library = self.library()?;
+        let id = id(selector.as_scalar()?)?;
+        Ok(NativeResult::Resource(NativeValue::Asset(
+            library
+                .native_asset(T::FAMILY, id.into())
+                .map_err(|e| e.to_string())?,
+        )))
+    }
     fn locations(&self) -> Result<&Locations, String> {
         match self {
             Self::Refresh { locations, .. } | Self::Terrain { locations, .. } => Ok(locations),
@@ -122,122 +120,301 @@ impl RuleHost<'_> {
     }
     fn set(
         &mut self,
-        id: i32,
+        key: &LocationKey,
         update: impl FnOnce(&mut Appearance),
     ) -> Result<NativeResult, String> {
         let Self::Refresh { appearances, .. } = self else {
             return Err("landmark writes require a refresh".into());
         };
-        if let Some(appearance) = appearances.get_mut(&self::id(id)?) {
-            update(appearance);
-        }
+        update(
+            appearances
+                .get_mut(key)
+                .ok_or("landmark is not in this world catalogue")?,
+        );
         Ok(NativeResult::Continue(None))
     }
 }
 impl Host for RuleHost<'_> {
-    fn load_state(&self, name: &str) -> Result<Option<i32>, String> {
+    fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
         let state = match self {
             Self::Entry { state, .. } => &**state,
             _ => self.progress()?.script_state,
         };
-        Ok(state.get(name).copied())
+        Ok(state.get(name).cloned())
     }
-    fn store_state(&mut self, name: &str, value: i32) -> Result<(), String> {
+    fn store_state(&mut self, name: &str, value: NativeValue) -> Result<(), String> {
         let Self::Entry { state, .. } = self else {
             return Err("world state writes require an entry hook".into());
         };
         state.insert(name.into(), value);
         Ok(())
     }
+    fn resolve_asset(
+        &self,
+        declaration: &symphonia_script::authored::AssetDeclaration,
+    ) -> Result<symphonia_script::authored::AssetReference, String> {
+        self.library()?
+            .asset_reference(&declaration.kind, &declaration.path)
+            .map_err(|e| e.to_string())
+    }
+    fn validate_asset(
+        &self,
+        reference: &symphonia_script::authored::AssetReference,
+        kind: &str,
+    ) -> Result<(), String> {
+        self.library()?
+            .validate_asset_type(kind, reference)
+            .map_err(|e| e.to_string())
+    }
     const AUTHORED_NATIVES: NativeBindings<Self> = NativeBindings::<Self>::new()
-        .register_typed(Native::Global.declaration(), |h, a, _| {
-            value(
-                resonance_events::script_global(h.progress()?.memory, a[0])
-                    .map_err(|e| e.to_string())?,
-            )
-        })
-        .register_typed(Native::Flag.declaration(), |h, a, _| {
-            value(h.progress()?.event_flags.contains(&id(a[0])?))
-        })
-        .register_typed(Native::ItemCount.declaration(), |h, a, _| {
-            value(h.progress()?.items.get(&id(a[0])?).copied().unwrap_or(0))
-        })
-        .register_typed(Native::Visited.declaration(), |h, a, _| {
-            value(h.progress()?.visited.contains(&id(a[0])?))
-        })
-        .register_typed(Native::PartyAvailable.declaration(), |h, a, _| {
-            let progress = h.progress()?;
-            value(
-                h.locations()?
-                    .definition(id(a[0])?)
-                    .and_then(|landmark| landmark.required_character)
-                    .is_none_or(|character| progress.formation.contains(&(character as u8))),
-            )
-        })
-        .register_typed(Native::GuidepostCount.declaration(), |h, _, _| {
-            value(h.locations()?.guideposts.len() as i32)
-        })
-        .register_typed(Native::GuidepostLocation.declaration(), |h, a, _| {
-            value(
-                *h.locations()?
+        .register_typed_values(
+            native(64, "game::native::world::global", &[I32], Some(I32)),
+            |h, a, _| {
+                value(
+                    resonance_events::script_global(h.progress()?.memory, a[0].as_scalar()?)
+                        .map_err(|e| e.to_string())?,
+                )
+            },
+        )
+        .register_typed_values(
+            native(65, "game::native::world::flag", &[I32], Some(Bool)),
+            |h, a, _| value(h.progress()?.event_flags.contains(&id(a[0].as_scalar()?)?)),
+        )
+        .register_typed_values(
+            native(66, "game::world::item_count", &[ITEM], Some(I32)),
+            |h, a, _| {
+                value(
+                    h.progress()?
+                        .items
+                        .get(&h.key::<resonance_content::items::Entry>(&a[0])?)
+                        .copied()
+                        .unwrap_or(0),
+                )
+            },
+        )
+        .register_typed_values(
+            native(67, "game::world::visited", &[LOCATION], Some(Bool)),
+            |h, a, _| value(h.progress()?.visited.contains(&h.key::<Landmark>(&a[0])?)),
+        )
+        .register_typed_values(
+            native(68, "game::world::party_available", &[LOCATION], Some(Bool)),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                let landmark = h
+                    .locations()?
+                    .definition(&key)
+                    .ok_or("unknown world location")?;
+                value(h.progress()?.party_available(landmark))
+            },
+        )
+        .register_typed_values(
+            native(69, "game::world::guidepost_count", &[], Some(I32)),
+            |h, _, _| {
+                value(
+                    i32::try_from(h.locations()?.guideposts.len())
+                        .map_err(|_| "guidepost count exceeds range")?,
+                )
+            },
+        )
+        .register_typed_values(
+            native(
+                70,
+                "game::world::guidepost_location",
+                &[I32],
+                Some(LOCATION),
+            ),
+            |h, a, _| {
+                let key = h
+                    .locations()?
                     .guideposts
-                    .get(a[0] as usize)
-                    .ok_or("invalid guidepost index")?,
-            )
-        })
-        .register_typed(Native::GuidepostKnown.declaration(), |h, a, _| {
-            let locations = h.locations()?;
-            let id = *locations
-                .guideposts
-                .get(a[0] as usize)
-                .ok_or("invalid guidepost index")?;
-            let post = locations.guidepost(id).ok_or("missing guidepost")?;
-            value(
-                h.progress()?
-                    .event_flags
-                    .contains(&post.discovery_flag.get()),
-            )
-        })
-        .register_typed(Native::SetInteraction.declaration(), |h, a, _| {
-            let raw = u8::try_from(a[1]).map_err(|_| "invalid landmark interaction")?;
-            let interaction = Interaction::try_from(raw).map_err(|e| e.to_string())?;
-            h.set(a[0], |a| a.interaction = interaction)
-        })
-        .register_typed(Native::HideMarker.declaration(), |h, a, _| {
-            h.set(a[0], |a| a.marker = Marker::None)
-        })
-        .register_typed(Native::SetModel.declaration(), |h, a, _| {
-            if !(1..=17).contains(&a[1]) {
-                return Err("invalid landmark model".into());
-            }
-            h.set(a[0], |appearance| {
-                appearance.marker = Marker::Model(a[1] as u8)
-            })
-        })
-        .register_typed(Native::UnmodeledMarker.declaration(), |h, a, _| {
-            h.set(a[0], |a| a.marker = Marker::Unmodeled)
-        })
-        .register_typed(Native::Blocked.declaration(), |h, a, _| {
-            let id = id(a[0])?;
-            let appearance = match h {
-                RuleHost::Refresh { appearances, .. } => appearances.get(&id).copied(),
-                _ => h.locations()?.appearance(id),
-            };
-            value(appearance.is_some_and(|a| a.interaction == Interaction::Blocked))
-        })
-        .register_typed(Native::AlternateTile.declaration(), |h, a, _| {
-            let RuleHost::Terrain { alternates, .. } = h else {
-                return Err("terrain writes require terrain selection".into());
-            };
-            let column = u8::try_from(a[0]).map_err(|_| "invalid terrain column")?;
-            let row = u8::try_from(a[1]).map_err(|_| "invalid terrain row")?;
-            alternates.insert(TileCoordinate::new(column, row).map_err(|e| e.to_string())?);
-            Ok(NativeResult::Continue(None))
-        });
+                    .get(a[0].as_scalar()? as usize)
+                    .ok_or("invalid guidepost index")?;
+                Ok(NativeResult::Resource(
+                    resonance_events::ResourceLibrary::asset(key),
+                ))
+            },
+        )
+        .register_typed_values(
+            native(71, "game::world::guidepost_known", &[I32], Some(Bool)),
+            |h, a, _| {
+                let locations = h.locations()?;
+                let key = locations
+                    .guideposts
+                    .get(a[0].as_scalar()? as usize)
+                    .ok_or("invalid guidepost index")?;
+                let post = locations.guidepost(key).ok_or("missing guidepost")?;
+                value(
+                    h.progress()?
+                        .event_flags
+                        .contains(&post.discovery_flag.get()),
+                )
+            },
+        )
+        .register_typed_values(
+            native(72, "game::world::set_interaction", &[LOCATION, I32], None),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                let raw =
+                    u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid landmark interaction")?;
+                let interaction = Interaction::try_from(raw).map_err(|e| e.to_string())?;
+                h.set(&key, |a| a.interaction = interaction)
+            },
+        )
+        .register_typed_values(
+            native(73, "game::world::hide_marker", &[LOCATION], None),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                h.set(&key, |a| a.marker = Marker::None)
+            },
+        )
+        .register_typed_values(
+            native(74, "game::world::set_model", &[LOCATION, MODEL], None),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                let model = h.key::<WorldModel>(&a[1])?;
+                h.set(&key, |appearance| appearance.marker = Marker::Model(model))
+            },
+        )
+        .register_typed_values(
+            native(75, "game::world::unmodeled_marker", &[LOCATION], None),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                h.set(&key, |a| a.marker = Marker::Unmodeled)
+            },
+        )
+        .register_typed_values(
+            native(76, "game::world::blocked", &[LOCATION], Some(Bool)),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                let appearance = match h {
+                    RuleHost::Refresh { appearances, .. } => appearances.get(&key).cloned(),
+                    _ => h.locations()?.appearance(&key),
+                };
+                value(appearance.is_some_and(|a| a.interaction == Interaction::Blocked))
+            },
+        )
+        .register_typed_values(
+            native(77, "game::world::alternate_tile", &[I32, I32], None),
+            |h, a, _| {
+                let RuleHost::Terrain { alternates, .. } = h else {
+                    return Err("terrain writes require terrain selection".into());
+                };
+                let column =
+                    u8::try_from(a[0].as_scalar()?).map_err(|_| "invalid terrain column")?;
+                let row = u8::try_from(a[1].as_scalar()?).map_err(|_| "invalid terrain row")?;
+                alternates.insert(TileCoordinate::new(column, row).map_err(|e| e.to_string())?);
+                Ok(NativeResult::Continue(None))
+            },
+        )
+        .register_typed_values(
+            native(78, "game::native::world::location", &[I32], Some(LOCATION)),
+            |h, a, _| h.native_asset::<Landmark>(&a[0]),
+        )
+        .register_typed_values(
+            native(79, "game::native::world::item", &[I32], Some(ITEM)),
+            |h, a, _| h.native_asset::<resonance_content::items::Entry>(&a[0]),
+        )
+        .register_typed_values(
+            native(
+                80,
+                "game::native::world::marker_model",
+                &[I32, I32],
+                Some(MODEL),
+            ),
+            |h, a, _| {
+                let world = a[0].as_scalar()?;
+                let model = a[1].as_scalar()?;
+                if !(0..2).contains(&world) || !(0..256).contains(&model) {
+                    return Err("invalid native marker selector".into());
+                }
+                let library = h.library()?;
+                let key = library
+                    .document::<ResourceBindings<WorldModel>>("bindings/world-markers.jsonc")
+                    .and_then(|b| b.target((world * 256 + model) as u32))
+                    .map_err(|e| e.to_string())?;
+                library
+                    .catalogue::<WorldModel>()
+                    .and_then(|c| c.get(key))
+                    .map_err(|e| e.to_string())?;
+                Ok(NativeResult::Resource(
+                    resonance_events::ResourceLibrary::asset(key),
+                ))
+            },
+        )
+        .register_typed_values(
+            native(
+                81,
+                "game::native::world::location_in_range",
+                &[LOCATION, I32, I32],
+                Some(Bool),
+            ),
+            |h, a, _| {
+                let key = h.key::<Landmark>(&a[0])?;
+                let first = u32::from(id(a[1].as_scalar()?)?);
+                let last = u32::from(id(a[2].as_scalar()?)?);
+                let bindings = h
+                    .library()?
+                    .document::<ResourceBindings<Landmark>>(
+                        resonance_content::overworld::document::LOCATIONS,
+                    )
+                    .map_err(|e| e.to_string())?;
+                value(
+                    bindings
+                        .iter()
+                        .any(|(id, target)| (first..=last).contains(&id) && target == &key),
+                )
+            },
+        )
+        .register_typed_values(
+            native(82, "game::native::world::music", &[I32], Some(MUSIC)),
+            |h, a, _| h.native_asset::<resonance_content::music::Definition>(&a[0]),
+        );
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
     RuleHost::AUTHORED_NATIVES.declarations().collect()
+}
+
+/// One world entry owns its original dispatcher, rules and authored contact handlers.
+pub struct Programs {
+    pub(super) scenario: Program,
+    pub(super) rules: Arc<Rules>,
+    pub(super) landmark_modules: BTreeMap<String, Arc<Program>>,
+}
+
+impl Programs {
+    pub fn prepare(
+        scenario: Program,
+        landmarks: &resonance_content::overworld::Landmarks,
+        sources: &impl SourceResolver,
+    ) -> Result<Self> {
+        use resonance_content::overworld::landmarks::LocationEvent;
+        let mut landmark_modules = BTreeMap::new();
+        for location in landmarks.worlds.iter().flatten() {
+            if let Some(LocationEvent::Task { function }) = &location.event {
+                let (module, _) = function
+                    .rsplit_once("::")
+                    .context("missing landmark task module")?;
+                if !landmark_modules.contains_key(module) {
+                    landmark_modules.insert(
+                        module.to_owned(),
+                        crate::authored::compile_field(module, sources)?,
+                    );
+                }
+            }
+        }
+        Ok(Self {
+            scenario,
+            rules: Rules::prepare(sources)?,
+            landmark_modules,
+        })
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &Program> {
+        [&self.scenario, self.rules.program.as_ref()]
+            .into_iter()
+            .chain(self.landmark_modules.values().map(Arc::as_ref))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -273,15 +450,9 @@ pub struct Rules {
     entries: [u32; Rule::ALL.len()],
 }
 impl Rules {
-    pub fn prepare(
-        cache: &mut PreparationCache,
-        sources: &impl SourceResolver,
-    ) -> Result<Arc<Self>> {
-        let generation = cache.prepare(["world::rules"], sources, &native_declarations())?;
-        let module = generation
-            .module("world::rules")
-            .context("world rules missing")?;
-        ensure!(module.assets.is_empty(), "world rules cannot load assets");
+    pub fn prepare(sources: &impl SourceResolver) -> Result<Arc<Self>> {
+        let module =
+            symphonia_script_compiler::compile("world::rules", sources, &native_declarations())?;
         let authored = module
             .program
             .authored()
@@ -308,17 +479,29 @@ impl Rules {
             entries[rule as usize] = function.entry;
         }
         Ok(Arc::new(Self {
-            program: module.program.clone(),
+            program: Arc::new(module.program),
             entries,
         }))
     }
     fn run<const N: usize>(
         &self,
         rule: Rule,
-        args: &[i32],
+        args: &[NativeValue],
         host: &mut RuleHost<'_>,
-    ) -> Result<[i32; N]> {
-        let mut vm = Vm::with_arguments(self.program.clone(), self.entries[rule as usize], args)?;
+    ) -> Result<[NativeValue; N]> {
+        for declaration in &self
+            .program
+            .authored()
+            .context("world rules are not authored")?
+            .assets
+        {
+            let reference = host
+                .resolve_asset(declaration)
+                .map_err(anyhow::Error::msg)?;
+            host.validate_asset(&reference, &declaration.kind)
+                .map_err(anyhow::Error::msg)?;
+        }
+        let mut vm = Vm::with_values(self.program.clone(), self.entries[rule as usize], args)?;
         let result = vm
             .run(host, &mut Memory::default(), 32_768)
             .with_context(|| format!("world rule {}", rule.signature().0))?;
@@ -326,12 +509,17 @@ impl Rules {
             result.event == RunEvent::Halted,
             "world rule unexpectedly suspended"
         );
-        vm.result()
+        vm.result_values()
             .context("world rule did not return")?
             .try_into()
             .map_err(|_| anyhow::anyhow!("world rule returned the wrong number of values"))
     }
-    pub(super) fn on_enter(&self, world: World, persistent: &mut PersistentState) -> Result<()> {
+    pub(super) fn on_enter(
+        &self,
+        world: World,
+        persistent: &mut PersistentState,
+        library: &Library,
+    ) -> Result<()> {
         let progress = Progress::new(
             &persistent.memory,
             persistent
@@ -340,11 +528,12 @@ impl Rules {
                 .context("world party is missing")?,
             &persistent.event_flags,
             &persistent.script_state,
+            library,
         );
         let mut state = persistent.script_state.clone();
         self.run::<0>(
             Rule::OnEnter,
-            &[world.index() as i32],
+            &[(world.index() as i32).into()],
             &mut RuleHost::Entry {
                 progress: &progress,
                 state: &mut state,
@@ -353,22 +542,34 @@ impl Rules {
         persistent.script_state = state;
         Ok(())
     }
-    pub(super) fn records_visit(&self, location: u16) -> Result<bool> {
-        let [value] = self.run(Rule::RecordsVisit, &[location.into()], &mut RuleHost::Pure)?;
-        Ok(value != 0)
+    pub(super) fn records_visit(&self, location: &LocationKey, library: &Library) -> Result<bool> {
+        let [value] = self.run(
+            Rule::RecordsVisit,
+            &[resonance_events::ResourceLibrary::asset(location)],
+            &mut RuleHost::Pure(library),
+        )?;
+        Ok(value.as_scalar().map_err(anyhow::Error::msg)? != 0)
     }
-    pub(super) fn music(&self, mount: Mount, bank: i32) -> Result<u16> {
-        let [value] = self.run(Rule::Music, &[mount as i32, bank], &mut RuleHost::Pure)?;
-        value
-            .try_into()
-            .context("world music rule returned an invalid track")
+    pub(super) fn music(
+        &self,
+        mount: Mount,
+        bank: i32,
+        resources: &resonance_events::ResourceLibrary,
+    ) -> Result<resonance_content::music::Key> {
+        let [value] = self.run(
+            Rule::Music,
+            &[(mount as i32).into(), bank.into()],
+            &mut RuleHost::Pure(resources.namespace().map_err(anyhow::Error::msg)?),
+        )?;
+        resources.key(&value).map_err(anyhow::Error::msg)
     }
     pub(super) fn refresh(
         &self,
         locations: &Locations,
         progress: &Progress<'_>,
-    ) -> Result<BTreeMap<u16, Appearance>> {
-        let mut appearances = Locations::default_appearances(&locations.definitions);
+    ) -> Result<BTreeMap<LocationKey, Appearance>> {
+        let mut appearances =
+            Locations::default_appearances(&locations.definitions, Some(progress));
         self.run::<0>(
             Rule::Refresh,
             &[],
@@ -389,7 +590,7 @@ impl Rules {
         let mut alternates = BTreeSet::new();
         self.run::<0>(
             Rule::TerrainVariants,
-            &[world.index() as i32],
+            &[(world.index() as i32).into()],
             &mut RuleHost::Terrain {
                 progress,
                 locations,
@@ -406,7 +607,7 @@ pub(crate) fn fixture() -> Arc<Rules> {
     RULES
         .get_or_init(|| {
             let sources = resonance_script_content::modules();
-            Rules::prepare(&mut PreparationCache::default(), &sources).unwrap()
+            Rules::prepare(&sources).unwrap()
         })
         .clone()
 }

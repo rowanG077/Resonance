@@ -75,8 +75,15 @@ Move with WASD or the arrow keys, confirm with Enter, and open the field menu
 with Tab. Gamepads are also supported. Movement runs by default; hold Walk
 (Shift or L2 by default), or tilt the movement stick halfway or less, to walk.
 
-See the [cooking guide](docs/cooking.md) for import options and
-[editing guide](docs/editable-content.md) for modding.
+See the [cooking guide](docs/cooking.md) for import options. To make a mod,
+start with the [modding tutorial](apps/website/modding/src/index.md) or
+browse the [chapters](apps/website/modding/src/SUMMARY.md). The
+[editing guide](docs/editable-content.md) is a shorter reference.
+
+To see the code examples inline and try the interactive load order exercise,
+[set up mdBook](apps/website/README.md#development), run
+`mdbook serve apps/website/modding` from the repository root and open the
+address it prints.
 
 Customize → **Enable experimental high FPS** smooths motion above 60 FPS and
 saves the choice between sessions. `--speculative` forces smoothing on for a
@@ -111,7 +118,7 @@ smoothing. Ordinary rendering and GPU uploads retain their allocation behavior.
 See [the smoothing notes](docs/performance.md#speculative-smoothing) for validation
 and profiling commands.
 
-Cooked content uses format 118 with the original H4M movies and lossless FLAC audio.
+The cooked library keeps the original H4M movies and uses lossless FLAC audio.
 [Recook existing assets](docs/cooking.md) before playing with this version.
 
 Customize → Display Mode selects Windowed, Borderless or Fullscreen. Resolution
@@ -184,9 +191,7 @@ arte. Returning to neutral while holding the button does not fire it either;
 release and press the button again.
 Each input source supplies one direction. Sticks use their stronger axis;
 vertical wins ties, including simultaneous keyboard or D-pad presses. Combined
-directions are unsupported and are unassigned on load.
-When loading older saves, opposite horizontal assignments merge into one slot.
-The first saved assignment is kept; later conflicting assignments become unassigned.
+directions and duplicate arte assignments make a save invalid.
 
 Configured prompts show the keyboard or controller assignment for the last
 configured device input used. Unassigned inputs, held buttons, stick jitter and
@@ -210,6 +215,5 @@ points, with colors indicating better, worse or equal growth.
 
 [Ghost Wolf](mods/ghost-wolf/README.md) is a modding example that adds a new
 Lloyd arte through editable action, animation, effect, learning and menu assets.
-It is not part of the base import: `resonance-import prepare-arte-mod` builds it
-as an ordinary mod against the cooked library. Its Blender source is included
-for animation editing.
+The importer installs it as an ordinary mod in `local/mods/000100-ghost-wolf`.
+The source repository includes the Blender file for animation editing.

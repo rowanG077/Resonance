@@ -1,58 +1,25 @@
 //! Battle party IDs and costumes from native directory entries and maintained names.
-use crate::{dol, text};
+use crate::{character_models, dol, text};
 use anyhow::{Context, Result, ensure};
-use resonance_content::library::Mappings;
-use serde::Deserialize;
-use std::{
-    collections::BTreeMap,
-    fs,
-    path::{Path, PathBuf},
-};
+use resonance_content::{characters, resources::NativeBindings};
+use std::{collections::BTreeMap, fs, path::Path};
 use symphonia_constants::PartyCharacterId;
 
-#[derive(Deserialize)]
-struct Costume {
-    name: String,
+pub(crate) fn costume_name(character: u8, costume: u8) -> Result<&'static str> {
+    Ok(character_models::costume(character, costume)?.battle_name())
 }
 
-pub(crate) fn costume_name(character: u8, costume: u8) -> Result<String> {
-    let names: BTreeMap<u8, BTreeMap<u8, Costume>> =
-        serde_json::from_str(include_str!("costume-names.json"))?;
-    Ok(names
-        .get(&character)
-        .and_then(|row| row.get(&costume))
-        .context("unnamed party costume")?
-        .name
-        .clone())
-}
-
-pub(crate) fn native_path(files: &Path, name: &str) -> Result<Option<PathBuf>> {
-    let mut path = files.to_path_buf();
-    for component in name.split('/') {
-        ensure!(
-            !component.is_empty()
-                && component != "."
-                && component != ".."
-                && !component.contains(char::from(92)),
-            "invalid native party path {name}"
-        );
-        let matches = fs::read_dir(&path)?
-            .filter_map(|entry| entry.ok())
-            .filter(|entry| {
-                entry
-                    .file_name()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(component)
-            })
-            .map(|entry| entry.path())
-            .collect::<Vec<_>>();
-        ensure!(matches.len() <= 1, "ambiguous native party path {name}");
-        let Some(next) = matches.into_iter().next() else {
-            return Ok(None);
-        };
-        path = next;
-    }
-    Ok(path.is_file().then_some(path))
+pub(crate) fn source_key(
+    character: u8,
+    costume: u8,
+) -> Result<resonance_content::battle_model::document::PartyKey> {
+    let owner = PartyCharacterId::try_from(character)?
+        .resource_name()
+        .context("unnamed native party character")?;
+    resonance_content::battle_model::document::PartyKey::new(format!(
+        "battle/party/{owner}/{}",
+        costume_name(character, costume)?
+    ))
 }
 
 pub(crate) fn source_name(exe: &[u8], table: u32, character: u8, costume: u8) -> Result<String> {
@@ -67,37 +34,35 @@ pub(crate) fn source_name(exe: &[u8], table: u32, character: u8, costume: u8) ->
     text::string(exe, pointer)
 }
 
-fn write(path: &Path, entries: BTreeMap<u32, String>) -> Result<()> {
-    let data = resonance_asset_writer::json::encode(&Mappings::new(entries)?)?;
-    crate::output::write(&path, &data)?;
-    Ok(())
-}
-
 /// Publish the stable lookup without converting any party media.
-pub fn cook_battle_party_mappings(extracted: &Path, library: &Path) -> Result<Vec<(u8, u8)>> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<Vec<(u8, u8)>> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let files = extracted.join("disc1/files");
-    let costumes: BTreeMap<u8, BTreeMap<u8, Costume>> =
-        serde_json::from_str(include_str!("costume-names.json"))?;
+    let costumes = character_models::costumes()?;
     let mut party = BTreeMap::new();
-    let mut outputs = Vec::new();
     let mut selected = Vec::new();
     for character in 1..=9_u8 {
-        let name = PartyCharacterId::try_from(character)?
-            .resource_name()
-            .context("unnamed party character")?;
         let mut variants = BTreeMap::new();
+        let mut sources = BTreeMap::new();
         for costume in 0..5_u8 {
             let body = source_name(&exe, 0x801f_ace4, character, costume)?;
             let motion = source_name(&exe, 0x801f_abf4, character, costume)?;
-            let present =
-                native_path(&files, &body)?.is_some() && native_path(&files, &motion)?.is_some();
+            let present = crate::native_archive::path(&files, &body)?.is_some()
+                && crate::native_archive::path(&files, &motion)?.is_some();
             match costumes.get(&character).and_then(|row| row.get(&costume)) {
-                Some(costume_name) if present => {
-                    if !variants.values().any(|name| name == &costume_name.name) {
+                Some(_) if present => {
+                    let key = source_key(character, costume)?;
+                    if let Some(previous) =
+                        sources.insert(key.clone(), (body.clone(), motion.clone()))
+                    {
+                        ensure!(
+                            previous == (body, motion),
+                            "distinct native battle media share {key}"
+                        );
+                    } else {
                         selected.push((character, costume));
                     }
-                    variants.insert(u32::from(costume), costume_name.name.clone());
+                    variants.insert(u32::from(costume), key);
                 }
                 None if !present => {}
                 _ => anyhow::bail!(
@@ -109,15 +74,16 @@ pub fn cook_battle_party_mappings(extracted: &Path, library: &Path) -> Result<Ve
             variants.contains_key(&0),
             "party character {character} lacks a default body"
         );
-        party.insert(u32::from(character), name.to_owned());
-        outputs.push((
-            library.join(format!("battle/party/{name}/mappings.json")),
-            variants,
-        ));
+        party.insert(
+            characters::Key::new(format!(
+                "characters/{}",
+                PartyCharacterId::try_from(character)?
+                    .resource_name()
+                    .context("unnamed party character")?
+            ))?,
+            NativeBindings::new(variants)?,
+        );
     }
-    for (path, variants) in outputs {
-        write(&path, variants)?;
-    }
-    write(&library.join("battle/party/mappings.json"), party)?;
+    crate::output::json(&library.join("bindings/party-models.jsonc"), &party)?;
     Ok(selected)
 }

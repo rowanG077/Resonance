@@ -164,16 +164,16 @@ pub(super) fn stationary_area_targets(source: &Trace, native: &Trace) -> Result<
     if scene.projectiles.is_empty()
         || !scene.projectiles.iter().all(|entry| {
             let definition = &entry.projectile;
-            definition.unsupported_reason.is_none()
+            definition.bindings.unsupported_reason.is_none()
                 && definition.lifetime.is_some_and(|lifetime| lifetime > 0)
                 && stationary_motion(
                     definition.velocity,
                     definition.acceleration,
                     &definition.motion,
                 )
-                && definition.birth_effect.member == 0
-                && definition.ground_effect.member == 0
-                && definition.trail_effect.member == 0
+                && definition.bindings.birth_effect.member == 0
+                && definition.bindings.ground_effect.member == 0
+                && definition.bindings.trail_effect.member == 0
         })
     {
         return Ok(ids);
@@ -376,10 +376,10 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
                     .all(|value| value.is_finite()),
             "invalid randomized projectile launch"
         );
-        validate_authored_action(&launch)?;
+        validate_authored_action(launch)?;
         let mut boundary = false;
         for (label, trace) in [("Dolphin", source), ("native", native)] {
-            boundary |= validate_flight(trace, &launch, label == "Dolphin").with_context(|| {
+            boundary |= validate_flight(trace, launch, label == "Dolphin").with_context(|| {
                 format!(
                     "{label} projectile {} ({} record {})",
                     launch.projectile, launch.template.content.entry, launch.template.index
@@ -394,8 +394,8 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<Validated> {
             && native.setup["contact_damage_observations"] == true
             && native.setup["contact_damage_normalized"] == true
         {
-            let source_contacts = validate_contacts(source, &launch, false)?;
-            let native_contacts = validate_contacts(native, &launch, true)?;
+            let source_contacts = validate_contacts(source, launch, false)?;
+            let native_contacts = validate_contacts(native, launch, true)?;
             if source_contacts == native_contacts && !source_contacts.is_empty() {
                 admitted.contact_timings.insert(launch.projectile);
             }
@@ -648,8 +648,13 @@ fn validate_authored_action(launch: &Launch) -> Result<()> {
         return Ok(());
     };
     action.content.source_digest()?;
-    let definition = serde_json::to_value(action.content.enemy(action.enemy)?.0)?;
-    let events = definition["actions"]["rows"][action.index]["execution"]["attack"]["events"]
+    let enemy = action.content.enemy(action.enemy)?.0;
+    let execution = serde_json::to_value(
+        enemy
+            .native_execution(action.index)?
+            .context("launch has no native enemy execution counterpart")?,
+    )?;
+    let events = execution["attack"]["events"]
         .as_array()
         .context("launch has no authored attack events")?;
     let emissions: Vec<_> = events
@@ -1563,7 +1568,11 @@ fn pinned_json(template: &Template) -> Result<Value> {
     match template.kind {
         TemplateKind::Projectiles => template.content.projectiles(),
         TemplateKind::Scene => Ok(serde_json::to_value(template.content.scene()?.0)?),
-        TemplateKind::Enemy(id) => Ok(serde_json::to_value(template.content.enemy(id)?.0)?),
+        TemplateKind::Enemy(id) => Ok(
+            serde_json::json!({"records": resonance_importer::inspect_enemy_projectiles(
+            &template.content.source()?, id, |path| template.content.read(path)
+        )?}),
+        ),
         TemplateKind::Effects => super::content_evidence::effect_value(template.content.effects()?),
     }
 }
@@ -1700,8 +1709,13 @@ fn validate_static_model_samples(
 fn launch_definition(launch: &Launch) -> Result<Value> {
     if let Some(action) = &launch.authored_action {
         action.content.source_digest()?;
-        let bank = serde_json::to_value(action.content.enemy(action.enemy)?.0)?;
-        let events = bank["actions"]["rows"][action.index]["execution"]["attack"]["events"]
+        let enemy = action.content.enemy(action.enemy)?.0;
+        let execution = serde_json::to_value(
+            enemy
+                .native_execution(action.index)?
+                .context("launch has no native enemy execution counterpart")?,
+        )?;
+        let events = execution["attack"]["events"]
             .as_array()
             .context("missing authored launch events")?;
         let matching: Vec<_> = events
@@ -1714,17 +1728,13 @@ fn launch_definition(launch: &Launch) -> Result<Value> {
         Ok(matching[0][1]["projectile"]["definition"].clone())
     } else {
         let bank = pinned_json(&launch.template)?;
-        let definition = if let Some(records) = bank["records"].as_array() {
-            records.get(launch.template.index as usize)
-        } else {
-            bank["projectiles"]
-                .as_array()
-                .and_then(|records| records.get(launch.template.index as usize))
-                .and_then(|record| {
-                    record
-                        .get("definition")
-                        .or_else(|| record.get("projectile"))
-                })
+        let index = launch.template.index as usize;
+        let definition = match launch.template.kind {
+            TemplateKind::Projectiles | TemplateKind::Enemy(_) => bank["records"].get(index),
+            TemplateKind::Scene => bank["projectiles"]
+                .get(index)
+                .and_then(|row| row.get("projectile")),
+            TemplateKind::Effects => None,
         };
         definition
             .cloned()

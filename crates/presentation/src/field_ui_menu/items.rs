@@ -3,8 +3,8 @@ use anyhow::ensure;
 use resonance_content::menu_data::MenuSpan;
 use resonance_game::battle::command::ListFrame;
 use resonance_game::menu::items::{Description, Focus, ItemRow, VISIBLE_ITEMS};
-
-const KEY_ITEM_CATEGORY: u8 = 45;
+use symphonia_constants::EquipmentClass;
+use symphonia_constants::ItemCategory;
 
 #[derive(Clone, Copy)]
 pub(super) struct Visual {
@@ -170,22 +170,18 @@ impl Drawing<'_> {
             .enumerate()
         {
             let item = data
-                .items
-                .get(usize::from(entry.id))
+                .item_ui(entry.id)
                 .context("inventory item was not prepared")?;
-            let item_text = data.item_text(entry.id)?;
+            let item_text = data.item_ui_text(entry.id)?;
             let x = 48. + (row % 2) as f32 * 296.;
             let y = 88. + (row / 2) as f32 * 26. - layout.rows.offset;
-            if item.category != 0 {
-                let rect = self
-                    .spec
-                    .sprite(Sprite::Items, usize::from(item.category - 1))?;
+            if let Some(sprite) = self.item_sprite(item.category)? {
                 let alpha = if entry.urgent {
                     blink_opacity(self.tick, 60, 15)
                 } else {
                     1.
                 };
-                self.sprite_rect(rect, [x, y, x + 24., y + 24.], [1., 1., 1., alpha]);
+                self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1., 1., 1., alpha]);
             }
             self.text(
                 &item_text.name,
@@ -193,7 +189,7 @@ impl Drawing<'_> {
                 16.,
                 if entry.recent { 4 } else { WHITE },
             )?;
-            if item.category != KEY_ITEM_CATEGORY {
+            if item.category != ItemCategory::KeyItem || entry.count > 1 {
                 self.text(&format!(":{:2}", entry.count), [x + 220., y], 16., 5)?;
             }
         }
@@ -275,8 +271,10 @@ impl Drawing<'_> {
         }
         if let Some(entry) = rows.get(inventory.row) {
             let id = entry.id;
-            let item = &data.items[usize::from(id)];
-            let item_text = data.item_text(id)?;
+            let item = data
+                .item_ui(id)
+                .context("item drawing handle is unavailable")?;
+            let item_text = data.item_ui_text(id)?;
             match inventory.focus {
                 Focus::Categories => {}
                 Focus::Target => {
@@ -343,7 +341,15 @@ impl Drawing<'_> {
         self.frame([x - 4., y - 4., width + 8., 32.])?;
         self.text(label, [x, y], 24., WHITE)?;
         self.offset = [list_offset, 0.];
-        let count = menu.party().items.get(&bottle).copied().unwrap_or(0);
+        let count = menu
+            .party()
+            .items
+            .get(
+                data.item_ui_key(bottle)
+                    .context("transform bottle is unavailable")?,
+            )
+            .copied()
+            .unwrap_or(0);
         let mut x = 176.;
         for span in data.item_bottle_count()? {
             let MenuSpan::Text { text, color } = span else {
@@ -420,7 +426,10 @@ impl Drawing<'_> {
         if statistics
             && session
                 .items
-                .get(usize::from(id))
+                .get(
+                    data.item_ui_key(id)
+                        .context("item statistics handle is unavailable")?,
+                )
                 .is_some_and(|item| item.equipment_kind.is_some())
         {
             self.item_statistics_data(data, session, None, id)
@@ -435,10 +444,9 @@ impl Drawing<'_> {
         id: u16,
     ) -> Result<()> {
         let item = data
-            .items
-            .get(usize::from(id))
+            .item_ui(id)
             .context("item description was not prepared")?;
-        let item_text = data.item_text(id)?;
+        let item_text = data.item_ui_text(id)?;
         self.catalogue_sprite(
             Sprite::ItemImages,
             usize::from(id),
@@ -450,7 +458,7 @@ impl Drawing<'_> {
         let category = data
             .items_text()?
             .item_categories
-            .get(usize::from(item.category))
+            .get(item.category.index())
             .context("unknown item category caption")?;
         self.text(
             category,
@@ -469,35 +477,46 @@ impl Drawing<'_> {
         } else {
             menu.inventory.target
         };
-        let member_index = usize::from(party.formation[slot] - 1);
+        let member_index = party
+            .member_index(
+                party
+                    .formation
+                    .get(slot)
+                    .context("item target slot is unavailable")?,
+            )
+            .map_err(anyhow::Error::msg)
+            .context("item target owner is unavailable")?;
         let target = &party.members[member_index];
-        let stats = self.stats.member(data, target, member_index);
+        let stats = self.stats.member(data, target);
+        let session = &menu.resources.as_ref().unwrap().session;
+        let lloyd = session
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&target.character)?
+            .native_role
+            == Some(resonance_content::overworld::PartyCharacter::Lloyd);
         let opacity = visual.target_opacity;
         let base_opacity = self.opacity;
         self.opacity = opacity;
-        self.portrait(member_index, target, [32., 350.])?;
+        self.portrait(target, [32., 350.])?;
         self.text(menu.character_name(member_index), [96., 336.], 24., WHITE)?;
         self.opacity = base_opacity;
         self.gauge(false, [248., 336.], [16., 24.], target.hp, stats.hp, Full)?;
         self.gauge(true, [432., 336.], [16., 24.], target.tp, stats.tp, Full)?;
-        let definition = &menu.resources.as_ref().unwrap().session.items[usize::from(id)];
+        let key = data.item_ui_key(id).context("target item is unavailable")?;
+        let definition = session
+            .items
+            .get(key)
+            .context("target item rules are unavailable")?;
         let equipment = definition.equipment_kind.is_some();
         let preview = definition
             .equipment_kind
-            .and_then(|kind| target.preferred_equipment_slot(kind))
-            .filter(|_| definition.allowed_characters & (1 << member_index) != 0)
-            .map(|slot| {
-                self.stats
-                    .preview_equipment(data, target, member_index, slot, id)
-            });
+            .map(|kind| target.preferred_equipment_slot(kind))
+            .filter(|_| definition.allowed_characters.contains(&target.character))
+            .map(|slot| self.stats.preview_equipment(data, target, slot, Some(key)));
         let values = if let Some(next) = preview {
             [
                 (
-                    if member_index == 0 {
-                        "item_slash"
-                    } else {
-                        "item_attack"
-                    },
+                    if lloyd { "item_slash" } else { "item_attack" },
                     stats.slash,
                     next.slash,
                 ),
@@ -513,11 +532,7 @@ impl Drawing<'_> {
             [
                 ("strength", stats.strength),
                 (
-                    if member_index == 0 {
-                        "item_slash"
-                    } else {
-                        "item_attack"
-                    },
+                    if lloyd { "item_slash" } else { "item_attack" },
                     stats.slash,
                 ),
                 ("item_thrust", stats.thrust),
@@ -534,9 +549,7 @@ impl Drawing<'_> {
             .take(if equipment { 7 } else { 8 })
             .enumerate()
         {
-            if equipment && preview.is_none()
-                || index == if equipment { 1 } else { 2 } && member_index != 0
-            {
+            if equipment && preview.is_none() || index == if equipment { 1 } else { 2 } && !lloyd {
                 continue;
             }
             let cell = index + usize::from(equipment);
@@ -572,13 +585,8 @@ impl Drawing<'_> {
                     [x, y, x + 24., y + 24.],
                     [1.; 4],
                 );
-                if target.equipment[slot] != 0 {
-                    self.text(
-                        &data.item_text(target.equipment[slot])?.name,
-                        [x + 28., y],
-                        13.,
-                        WHITE,
-                    )?;
+                if let Some(key) = &target.equipment[slot] {
+                    self.text(&data.item_text(key)?.name, [x + 28., y], 13., WHITE)?;
                 }
             }
         }
@@ -624,8 +632,12 @@ impl Drawing<'_> {
             self.text(label, [x, y], 24., WHITE)?;
         }
         self.frame([panel_x, 60., panel_width, 264.])?;
-        for (index, &member) in party.formation.iter().enumerate() {
-            let character = &party.members[usize::from(member - 1)];
+        for (index, member) in party.formation.iter().enumerate() {
+            let member_index = party
+                .member_index(member)
+                .map_err(anyhow::Error::msg)
+                .context("item target owner is unavailable")?;
+            let character = &party.members[member_index];
             let stats = character.stats(data);
             let x = panel_x + (index / 4) as f32 * 188.;
             let y = 62. + (index % 4) as f32 * 65.;
@@ -633,8 +645,8 @@ impl Drawing<'_> {
                 self.highlight([x + 16., y, 160., 64.], 255);
             }
             self.text(&(index + 1).to_string(), [x, y + 20.], 16., WHITE)?;
-            self.portrait(usize::from(member - 1), character, [x + 16., y])?;
-            self.item_equipment_marker(menu, usize::from(member - 1), id, [x + 56., y + 40.])?;
+            self.portrait(character, [x + 16., y])?;
+            self.item_equipment_marker(menu, member_index, id, [x + 56., y + 40.])?;
             self.gauge(
                 false,
                 [x + 80., y + 8.],
@@ -663,13 +675,12 @@ impl Drawing<'_> {
         item: u16,
         at: [f32; 2],
     ) -> Result<()> {
-        self.equipment_marker_data(
-            menu.resources.as_ref().unwrap(),
-            menu.party(),
-            member,
-            item,
-            at,
-        )
+        let resources = menu.resources.as_ref().unwrap();
+        let key = resources
+            .data
+            .item_ui_key(item)
+            .context("equipment marker item is unavailable")?;
+        self.equipment_marker_data(resources, menu.party(), member, key, at)
     }
 
     pub(super) fn equipment_marker_data(
@@ -677,43 +688,68 @@ impl Drawing<'_> {
         resources: &resonance_game::menu::Resources,
         party: &resonance_events::party::Party,
         member: usize,
-        item: u16,
+        key: &resonance_content::items::Key,
         at: [f32; 2],
     ) -> Result<()> {
-        let definition = &resources.session.items[usize::from(item)];
+        let definition = resources
+            .session
+            .items
+            .get(key)
+            .context("equipment marker rules are unavailable")?;
         let Some(kind) = definition.equipment_kind else {
             return Ok(());
         };
         let character = &party.members[member];
-        let (rect, duration, color) = if definition.allowed_characters & (1 << member) == 0 {
-            (self.spec.sprite(Sprite::TechRanks, 1)?, 20, WHITE)
-        } else if character.equipment.contains(&item) {
-            (self.spec.sprite(Sprite::EquipmentMarkers, 7)?, 20, 4)
-        } else if kind < 4 {
-            let slot = character.preferred_equipment_slot(kind).unwrap();
-            let stat = if kind == 0 { 0 } else { 2 };
-            let old = &resources.data.items[usize::from(character.equipment[slot])];
-            let new = &resources.data.items[usize::from(item)];
-            let frame = match self.tick % 60 {
-                9..15 => 0,
-                15..21 => 1,
-                _ => 2,
+        let (rect, duration, color) =
+            if !definition.allowed_characters.contains(&character.character) {
+                (self.spec.sprite(Sprite::TechRanks, 1)?, 20, WHITE)
+            } else if character
+                .equipment
+                .iter()
+                .flatten()
+                .any(|equipped| equipped == key)
+            {
+                (self.spec.sprite(Sprite::EquipmentMarkers, 7)?, 20, 4)
+            } else if kind != EquipmentClass::Accessory {
+                let slot = character.preferred_equipment_slot(kind);
+                let stat = if kind == EquipmentClass::Weapon { 0 } else { 2 };
+                let old = character.equipment[slot]
+                    .as_ref()
+                    .map(|key| {
+                        resources
+                            .data
+                            .items
+                            .get(key)
+                            .context("equipped item is unavailable")
+                    })
+                    .transpose()?;
+                let new = resources
+                    .data
+                    .items
+                    .get(key)
+                    .context("replacement item is unavailable")?;
+                let frame = match self.tick % 60 {
+                    9..15 => 0,
+                    15..21 => 1,
+                    _ => 2,
+                };
+                let old = old.map_or(0, |old| {
+                    self.stats.equipment(old, Some(&character.character))[stat]
+                });
+                let new = self.stats.equipment(new, Some(&character.character))[stat];
+                let (marker, duration) = match new.cmp(&old) {
+                    std::cmp::Ordering::Greater => (frame, 18),
+                    std::cmp::Ordering::Less => (frame + 3, 18),
+                    std::cmp::Ordering::Equal => (6, 20),
+                };
+                (
+                    self.spec.sprite(Sprite::EquipmentMarkers, marker)?,
+                    duration,
+                    WHITE,
+                )
+            } else {
+                return Ok(());
             };
-            let old = self.stats.equipment(old, Some(member))[stat];
-            let new = self.stats.equipment(new, Some(member))[stat];
-            let (marker, duration) = match new.cmp(&old) {
-                std::cmp::Ordering::Greater => (frame, 18),
-                std::cmp::Ordering::Less => (frame + 3, 18),
-                std::cmp::Ordering::Equal => (6, 20),
-            };
-            (
-                self.spec.sprite(Sprite::EquipmentMarkers, marker)?,
-                duration,
-                WHITE,
-            )
-        } else {
-            return Ok(());
-        };
         let mut tint = rgba(self.spec.palette[color]);
         tint[3] *= blink_opacity(self.tick, 60, duration);
         self.sprite_color(rect, at, tint);

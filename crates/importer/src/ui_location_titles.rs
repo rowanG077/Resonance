@@ -46,7 +46,7 @@ pub(crate) fn title_path(field: u32, section: usize) -> Option<String> {
             .find(|&&(owner, slot, _)| owner == field as usize && slot == section)
             .map(|&(_, _, name)| name)
     })?;
-    Some(format!("ui/location-titles/{name}.json"))
+    Some(format!("ui/location-titles/{name}.jsonc"))
 }
 
 fn image_names(name: &str) -> [String; 4] {
@@ -85,7 +85,7 @@ fn cook_title(
     for (index, image) in names.iter().enumerate() {
         let (width, height, rgba) = menu_sprites::decode_image(&tpl, index)
             .with_context(|| format!("location title {name} image {index}"))?;
-        if index == 2 && width <= 8 && rgba.chunks_exact(4).all(|pixel| pixel[3] == 0) {
+        if index == 2 && width <= 8 && rgba.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == 0) {
             document.push(None);
             continue;
         }
@@ -102,7 +102,7 @@ fn cook_title(
         document.push(Some(crate::field_overlays::image(path, [width, height])));
     }
     files.insert(
-        format!("ui/location-titles/{name}.json"),
+        format!("ui/location-titles/{name}.jsonc"),
         resonance_asset_writer::json::encode(&document)?,
     );
     Ok(())
@@ -124,29 +124,15 @@ fn japanese_iselia(extracted: &Path, files: &mut BTreeMap<String, Vec<u8>>) -> R
         "Japanese Iselia image count differs"
     );
     let (width, height, rgba) = menu_sprites::decode_image(&tpl, 0)?;
-    // 259×82 in the source; transparent padding completes its blocks.
-    let mut title = resonance_asset_writer::texture::Pixels {
-        width,
-        height,
-        rgba,
-    };
-    title.pad_to_blocks();
     files.extend(crate::field_overlays::image_files(
-        crate::field_overlays::image(
-            "ui/location-titles/iselia-japanese.ktx2",
-            [title.width, title.height],
-        ),
-        resonance_asset_writer::gpu::encode(&[title])?,
+        crate::field_overlays::image("ui/location-titles/iselia-japanese.ktx2", [width, height]),
+        resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?,
     )?);
     Ok(())
 }
 
 /// `selected` converts one named title for a focused check.
-pub fn cook_ui_location_titles(
-    extracted: &Path,
-    library: &Path,
-    selected: Option<&str>,
-) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, selected: Option<&str>) -> Result<()> {
     let mut files = BTreeMap::new();
     let mut found = false;
     for (field, section, name) in TITLES {
@@ -161,8 +147,5 @@ pub fn cook_ui_location_titles(
         japanese_iselia(extracted, &mut files)?;
     }
     ensure!(found, "unknown location title");
-    for (path, bytes) in files {
-        crate::output::write(&library.join(path), &bytes)?;
-    }
-    Ok(())
+    crate::output::write_files(library, files)
 }

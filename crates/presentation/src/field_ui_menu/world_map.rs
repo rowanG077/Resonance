@@ -1,5 +1,5 @@
 use super::*;
-use resonance_game::menu::world_map::{Focus, ITEM_ROWS, LOCATION_ROWS};
+use resonance_game::menu::world_map::{Focus, ITEM_ROWS, LOCATION_ROWS, SHOP_ROWS};
 
 impl Drawing<'_> {
     pub(super) fn world_map(&mut self, menu: &Menu) -> Result<[f32; 2]> {
@@ -67,8 +67,9 @@ impl Drawing<'_> {
             } else {
                 travel
                     .current_location
-                    .filter(|id| id / 256 == u16::from(state.world))
-                    .and_then(|id| data.world_map.locations.get(&id))
+                    .as_ref()
+                    .and_then(|id| data.world_map.locations.get(id))
+                    .filter(|location| location.world.index() == usize::from(state.world))
                     .map(|location| location.map_point())
             };
         if let Some(point) = current {
@@ -128,12 +129,12 @@ impl Drawing<'_> {
         }
         if state.focus != Focus::Locations || state.shops_opacity != 0 {
             let shops = menu.map_shops();
-            let height = shops.len() as f32 * 26. + 28.;
+            let height = shops.len().min(SHOP_ROWS) as f32 * 26. + 28.;
             self.opacity = state.shops_opacity;
             self.shade([80., 76., 288., 76. + height]);
             self.plane = 2;
             self.frame([80., 76., 208., height])?;
-            let y = 102. + state.shop as f32 * 26.;
+            let y = 102. + (state.shop - state.first_shop) as f32 * 26.;
             self.highlight(
                 [88., y, 192., 24.],
                 if state.focus == Focus::Shops {
@@ -148,17 +149,28 @@ impl Drawing<'_> {
                 [16.; 2],
                 WHITE,
             )?;
-            for (row, &id) in shops.iter().enumerate() {
+            for (row, id) in shops
+                .iter()
+                .skip(state.first_shop)
+                .take(SHOP_ROWS)
+                .enumerate()
+            {
                 self.text(
                     data.shop_text(id)?,
                     [88., 102. + row as f32 * 26.],
                     16.,
-                    if travel.visited_shops.contains(&id) {
+                    if travel.visited_shops.contains(id) {
                         WHITE
                     } else {
                         DISABLED
                     },
                 )?;
+            }
+            if state.first_shop > 0 {
+                self.scroll_arrow(SCROLL_UP, [172., 84.])?;
+            }
+            if state.first_shop + SHOP_ROWS < shops.len() {
+                self.scroll_arrow(SCROLL_DOWN, [172., 300.])?;
             }
             if state.focus == Focus::Shops {
                 anchor = [88. + left, y + 8.];
@@ -171,10 +183,11 @@ impl Drawing<'_> {
                 self.plane = 3;
                 self.frame([144., 92., 208., 236.])?;
                 let (_, shop) = menu.map_shop().context("missing selected map shop")?;
+                let items = shop.items();
                 let y = 118. + (state.item - state.first_item) as f32 * 26.;
                 self.highlight([152., y, 184., 24.], 255);
                 self.text_size(
-                    &format!("{}/{}", state.item + 1, shop.items.len()),
+                    &format!("{}/{}", state.item + 1, items.len()),
                     [152., 92.],
                     [16.; 2],
                     WHITE,
@@ -184,29 +197,20 @@ impl Drawing<'_> {
                     self.scroll
                         .detail
                         .rows(state.first_item, state.item_scroll, ITEM_ROWS, 1, 26);
-                for (row, &id) in shop
-                    .items
-                    .iter()
-                    .skip(rows.first)
-                    .take(rows.count)
-                    .enumerate()
-                {
-                    let item = &data.items[usize::from(id)];
+                for (row, id) in items.iter().skip(rows.first).take(rows.count).enumerate() {
+                    let item = &data.items[id];
                     let item_text = data.item_text(id)?;
                     let y = 118. + row as f32 * 26. - rows.offset;
-                    self.sprite_rect(
-                        self.spec
-                            .sprite(Sprite::Items, usize::from(item.category - 1))?,
-                        [152., y, 176., y + 24.],
-                        [1.; 4],
-                    );
+                    if let Some(sprite) = self.item_sprite(item.category)? {
+                        self.sprite_rect(sprite, [152., y, 176., y + 24.], [1.; 4]);
+                    }
                     self.text(&item_text.name, [176., y], 16., WHITE)?;
                 }
                 self.clip_rows(starts, [116., 324.]);
                 if state.first_item > 0 {
                     self.scroll_arrow(SCROLL_UP, [236., 100.])?;
                 }
-                if state.first_item + ITEM_ROWS < shop.items.len() {
+                if state.first_item + ITEM_ROWS < items.len() {
                     self.scroll_arrow(SCROLL_DOWN, [236., 316.])?;
                 }
                 if state.focus == Focus::Items {

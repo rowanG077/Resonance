@@ -60,7 +60,7 @@ where
     deserializer.deserialize_map(IdTable(std::marker::PhantomData))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Sample {
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -79,7 +79,7 @@ pub struct Sample {
 }
 
 /// Mono silence includes first-pass and repeated-loop frames, just like a FLAC.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Silence {
     pub frames: u32,
@@ -178,7 +178,7 @@ impl Program {
                 samples.insert(id, cached);
                 continue;
             }
-            let reader = resonance_content::flac::Reader::from_bytes(&bytes)
+            let reader = crate::flac::Reader::from_bytes(&bytes)
                 .with_context(|| format!("decode instrument {}", sample.path))?;
             let spec = reader.format();
             ensure!(spec.frames as usize <= remaining, BUDGET_ERROR);

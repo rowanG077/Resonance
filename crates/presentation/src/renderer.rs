@@ -179,7 +179,14 @@ pub(super) fn configure(app: &mut App) {
             schedule.set_executor(SingleThreadedExecutor::new());
         });
     }
+    // The main world waits for the render world's pipeline check before advancing startup.
+    let ready = crate::RenderReady::default();
+    app.insert_resource(ready.clone());
     let render = app.sub_app_mut(RenderApp);
+    render.insert_resource(ready).add_systems(
+        Render,
+        crate::check_pipelines.in_set(bevy::render::RenderSystems::Cleanup),
+    );
     render.configure_sets(
         Render,
         FrameUploads

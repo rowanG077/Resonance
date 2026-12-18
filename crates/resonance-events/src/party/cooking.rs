@@ -1,35 +1,26 @@
 use super::stats::recover;
 use super::*;
 use resonance_content::menu_data::{Ingredient, MealEffect, MenuData};
+use symphonia_constants::ItemCategory;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Cooking {
-    pub known: u32,
-    pub recipe: u8,
-    /// Index into members, independent of formation order.
-    pub chef: u8,
+    pub known: BTreeSet<RecipeKey>,
+    pub recipe: Option<RecipeKey>,
+    /// Character identity, independent of formation order.
+    pub chef: CharacterKey,
     pub full: bool,
 }
-impl Default for Cooking {
-    fn default() -> Self {
-        Self {
-            known: 1,
-            recipe: 0,
-            chef: 0,
-            full: false,
-        }
-    }
-}
 impl Cooking {
-    pub fn knows(&self, recipe: u8) -> bool {
-        recipe < 32 && self.known & (1 << recipe) != 0
+    pub fn knows(&self, recipe: &RecipeKey) -> bool {
+        self.known.contains(recipe)
     }
 }
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Meal {
     pub success: bool,
-    pub ingredients: Vec<u16>,
+    pub ingredients: Vec<ItemKey>,
     /// Each active effect carries its recovery percentage, where applicable.
     pub effects: BTreeMap<MealEffect, u16>,
 }
@@ -41,50 +32,75 @@ pub enum CookingError {
     Full,
 }
 
-impl Party {
-    pub fn ingredient_count(&self, data: &MenuData, ingredient: Ingredient) -> u16 {
-        match ingredient {
-            Ingredient::None => 0,
-            Ingredient::Item(id) => u16::from(self.items.get(&id).copied().unwrap_or(0)),
-            Ingredient::Any(group) => data.cooking.groups[usize::from(group)]
-                .items
-                .iter()
-                .map(|id| u16::from(self.items.get(id).copied().unwrap_or(0)))
-                .sum(),
-        }
+fn candidates<'a>(data: &'a MenuData, ingredient: &'a Ingredient) -> &'a [ItemKey] {
+    match ingredient {
+        Ingredient::None => &[],
+        Ingredient::Item(id) => std::slice::from_ref(id),
+        Ingredient::Any(group) => &data.cooking.groups[group].items,
     }
-    pub fn has_ingredients(&self, data: &MenuData, recipe: u8) -> bool {
+}
+
+impl Party {
+    pub fn ingredient_count(&self, data: &MenuData, ingredient: &Ingredient) -> u16 {
+        candidates(data, ingredient)
+            .iter()
+            .map(|id| u16::from(self.items.get(id).copied().unwrap_or(0)))
+            .fold(0, u16::saturating_add)
+    }
+    // A recipe has at most three required slots. A group choice must leave
+    // enough inventory to fill the remaining slots, including repeated items.
+    fn can_supply<'a>(
+        &self,
+        data: &'a MenuData,
+        slots: &'a [Ingredient],
+        reserved: &mut Vec<&'a ItemKey>,
+    ) -> bool {
+        let Some((slot, rest)) = slots.split_first() else {
+            return true;
+        };
+        candidates(data, slot).iter().any(|id| {
+            let used = reserved.iter().filter(|&&other| other == id).count();
+            if usize::from(self.items.get(id).copied().unwrap_or(0)) <= used {
+                return false;
+            }
+            reserved.push(id);
+            let complete = self.can_supply(data, rest, reserved);
+            reserved.pop();
+            complete
+        })
+    }
+    pub fn has_ingredients(&self, data: &MenuData, recipe: &RecipeKey) -> bool {
         data.cooking
             .recipes
-            .get(usize::from(recipe))
-            .is_some_and(|r| {
-                r.required
-                    .iter()
-                    .all(|&ingredient| self.ingredient_count(data, ingredient) > 0)
-            })
+            .get(recipe)
+            .is_some_and(|r| self.can_supply(data, &r.required, &mut Vec::new()))
     }
-    /// The available chef's character ID, shared by meal admission and result prompts.
-    pub fn cooking_chef(&self, data: &MenuData) -> Result<u8, CookingError> {
+    /// The available chef's member index, shared by meal admission and result prompts.
+    pub fn cooking_chef_index(&self, data: &MenuData) -> Result<usize, CookingError> {
         use CookingError::*;
-        let chef = usize::from(self.cooking.chef);
-        let Some(member) = self.members.get(chef) else {
-            return Err(UnavailableCook);
-        };
-        if !self.formation.contains(&(self.cooking.chef + 1)) || !member.can_lead_field() {
+        let chef = self
+            .member_index(&self.cooking.chef)
+            .map_err(|_| UnavailableCook)?;
+        if !self.formation.contains(&self.cooking.chef) || !self.members[chef].can_lead_field() {
             return Err(UnavailableCook);
         }
-        if !self.cooking.knows(self.cooking.recipe)
-            || usize::from(self.cooking.recipe) >= data.cooking.recipes.len()
-        {
+        let recipe = self.cooking.recipe.as_ref().ok_or(UnknownRecipe)?;
+        if !self.cooking.knows(recipe) || !data.cooking.recipes.contains_key(recipe) {
             return Err(UnknownRecipe);
+        }
+        if !data.cooking.recipes[recipe]
+            .cooks
+            .contains_key(&self.cooking.chef)
+        {
+            return Err(UnavailableCook);
         }
         if self.cooking.full {
             return Err(Full);
         }
-        if !self.has_ingredients(data, self.cooking.recipe) {
+        if !self.has_ingredients(data, recipe) {
             return Err(MissingIngredients);
         }
-        Ok(self.cooking.chef + 1)
+        Ok(chef)
     }
     /// Rejected meals consume neither ingredients nor random draws. Successful
     /// attempts, including failed dishes, consume food and train the cook.
@@ -93,16 +109,21 @@ impl Party {
         data: &MenuData,
         mut random: impl FnMut() -> u32,
     ) -> Result<Meal, CookingError> {
-        let chef = usize::from(self.cooking_chef(data)? - 1);
-        let recipe_id = usize::from(self.cooking.recipe);
-        let recipe = &data.cooking.recipes[recipe_id];
+        let chef = self.cooking_chef_index(data)?;
+        let recipe_id = self
+            .cooking
+            .recipe
+            .as_ref()
+            .ok_or(CookingError::UnknownRecipe)?
+            .clone();
+        let recipe = &data.cooking.recipes[&recipe_id];
         let member = &self.members[chef];
-        let grade = usize::from(member.cooking[recipe_id] / 3);
-        let extra = &recipe.cooks[chef].grades[grade];
+        let grade = usize::from(member.cooking.get(&recipe_id).copied().unwrap_or(0) / 3);
+        let extra = &recipe.cooks[&self.cooking.chef].grades[grade];
         let available_extras = extra
             .extras
             .iter()
-            .filter(|&&v| self.ingredient_count(data, v) > 0)
+            .filter(|v| self.ingredient_count(data, v) > 0)
             .count();
         // Derived luck is already in display units.
         let chance = 100 + i32::from(member.stats(data).luck) / 20
@@ -128,16 +149,20 @@ impl Party {
                 })
                 .collect(),
         };
-        for &ingredient in recipe.required.iter().chain(&extra.extras) {
+        for (slot, ingredient) in recipe.required.iter().chain(&extra.extras).enumerate() {
             let id = match ingredient {
                 Ingredient::None => continue,
                 Ingredient::Item(id) => id,
                 Ingredient::Any(group) => {
-                    let owned: Vec<_> = data.cooking.groups[usize::from(group)]
+                    let remaining = recipe.required.get(slot + 1..).unwrap_or_default();
+                    let owned: Vec<_> = data.cooking.groups[group]
                         .items
                         .iter()
-                        .copied()
-                        .filter(|id| self.items.contains_key(id))
+                        .filter(|id| {
+                            self.items.contains_key(*id)
+                                && (remaining.is_empty()
+                                    || self.can_supply(data, remaining, &mut vec![id]))
+                        })
                         .collect();
                     if owned.is_empty() {
                         continue;
@@ -145,20 +170,20 @@ impl Party {
                     owned[random() as usize % owned.len()]
                 }
             };
-            let Some(count) = self.items.get_mut(&id) else {
+            let Some(count) = self.items.get_mut(id) else {
                 continue;
             };
             *count -= 1;
             if *count == 0 {
-                self.items.remove(&id);
+                self.items.remove(id);
             }
-            meal.ingredients.push(id);
-            let (mask, amount) = match data.items[usize::from(id)].category {
-                7 => (1, 5),
-                9 => (2, 5),
-                10 => (3, 3),
-                11 => (1, 3),
-                12 if !(123..=126).contains(&id) => (3, 3),
+            meal.ingredients.push(id.clone());
+            let (mask, amount) = match data.items[id].category {
+                ItemCategory::Meat => (1, 5),
+                ItemCategory::Vegetable => (2, 5),
+                ItemCategory::Fruit => (3, 3),
+                ItemCategory::Carbs => (1, 3),
+                ItemCategory::MiscellaneousFood if !data.items[id].meal_recovery_excluded => (3, 3),
                 _ => (0, 0),
             };
             for (bit, effect) in [(1, MealEffect::HpRecovery), (2, MealEffect::TpRecovery)] {
@@ -183,31 +208,33 @@ impl Party {
         } else {
             50
         };
-        let skill = &mut self.members[chef].cooking[recipe_id];
+        let skill = self.members[chef].cooking.entry(recipe_id).or_default();
         *skill = (*skill + if meal.success { 1 } else { 2 }).min(8);
         if percent == 0 {
             meal.effects.clear();
         } else {
-            let bonus = u16::from(
-                self.formation.contains(&3)
-                    && self.members[2]
-                        .ex_skills
-                        .contains(&data.cooking.bonus_skill),
-            ) * 5;
+            let bonus = u16::from(data.cooking.bonus_skill.as_ref().is_some_and(|skill| {
+                self.formation
+                    .iter()
+                    .filter_map(|key| self.member(key))
+                    .any(|member| member.equipped_ex(&data.ex_skills).any(|key| key == skill))
+            })) * 5;
             for amount in meal.effects.values_mut() {
                 *amount = ((*amount + bonus) * percent + 50) / 100;
             }
         }
-        for &id in &self.formation {
-            let index = usize::from(id - 1);
+        for id in &self.formation {
+            let index = self.member_index(id).expect("validated formation");
             let member = &mut self.members[index];
-            let preferences = &data.cooking.preferences[index];
-            for (foods, change) in [(&preferences.likes, 5), (&preferences.dislikes, -5)] {
-                if foods.iter().any(|food| meal.ingredients.contains(food)) {
-                    member.overlimit = (i16::from(member.overlimit) + change).clamp(0, 100) as u8;
-                    if chef == 0 {
-                        member.affinity =
-                            (member.affinity + i32::from(change / 5)).clamp(-10000, 10000);
+            if let Some(preferences) = data.cooking.preferences.get(id) {
+                for (foods, change) in [(&preferences.likes, 5), (&preferences.dislikes, -5)] {
+                    if foods.iter().any(|food| meal.ingredients.contains(food)) {
+                        member.overlimit =
+                            (i16::from(member.overlimit) + change).clamp(0, 100) as u8;
+                        if data.cooking.affinity_owner.as_ref() == Some(&self.cooking.chef) {
+                            member.affinity =
+                                (member.affinity + i32::from(change / 5)).clamp(-10000, 10000);
+                        }
                     }
                 }
             }

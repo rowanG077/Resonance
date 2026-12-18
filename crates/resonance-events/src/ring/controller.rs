@@ -1,12 +1,12 @@
 //! One owner for ring timing, contacts, recovery and visual lifetimes.
 use super::{BubblePhase, CallColor, ElectricOrbKind, Hit, SorcerersRing as Ability};
-use crate::animation::{AnimationSource, slot};
+use crate::animation::slot;
 use crate::effect::{StunEffect, ring::Visuals};
 use crate::projectile::Shot;
 use crate::{Actor, Animation, EventRuntime, GameWorld, Operation, PlayerSize, ResourceLibrary};
 use anyhow::{Context, Result};
 use resonance_content::{
-    field::{FIELD_SERVICE_MOTION_RESOURCE_BASE, RingScenery, ServiceMotion},
+    field::{RingScenery, ServiceMotion},
     field_audio::ServiceCue,
 };
 
@@ -234,12 +234,29 @@ impl EventRuntime {
         {
             return Ok(());
         }
+        if self
+            .world
+            .party
+            .as_ref()
+            .is_none_or(|party| party.items.is_empty())
+        {
+            return Ok(());
+        }
         let held = self.world.input.held.contains(crate::input::Button::Ring);
+        let Some(item) = self
+            .resources
+            .key_if_bound::<resonance_content::items::Entry>(
+                &symphonia_script_vm::NativeValue::Scalar(i32::from(super::ITEM)),
+            )
+            .map_err(anyhow::Error::msg)?
+        else {
+            return Ok(());
+        };
         let Some(party) = self
             .world
             .party
             .as_mut()
-            .filter(|p| p.items.get(&super::ITEM).is_some_and(|n| *n > 0))
+            .filter(|p| p.items.get(&item).is_some_and(|n| *n > 0))
         else {
             return Ok(());
         };
@@ -396,8 +413,13 @@ impl Cast {
         };
         if ability == Ability::Mana {
             const TP_COST: u16 = 10;
-            let member =
-                &mut world.party.as_mut().unwrap().members[actor.resource.wrapping_sub(1) as usize];
+            let owner = actor
+                .character
+                .as_ref()
+                .context("Mana ring actor has no playable owner")?;
+            let party = world.party.as_mut().context("Mana ring requires a party")?;
+            let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
+            let member = &mut party.members[index];
             let Some(tp) = member.tp.checked_sub(TP_COST) else {
                 cast.callback(events, Hit::Pulse, true)?;
                 cast.finish(&mut events.world);
@@ -412,7 +434,7 @@ impl Cast {
             cast.play_pose(&mut events.world, &events.resources, true)?;
         }
         sound(&mut events.world, ServiceCue::RingPrepare, 127);
-        let mut actor = Actor::new(0, cast.shot.position);
+        let mut actor = Actor::empty(cast.shot.position);
         actor.operation = Some(cast.operation.clone());
         actor.visible = false;
         actor.grounded = false;
@@ -810,7 +832,13 @@ impl Cast {
                 sound(world, ServiceCue::RingElectric, 127);
             }
             Ability::Bomb => {
-                let resource = resonance_content::field::RING_BOMB_RESOURCE;
+                let resource = events
+                    .resources
+                    .resolve(
+                        resonance_content::field::RING_BOMB_RESOURCE as i32,
+                        crate::ResourceKind::Model,
+                    )
+                    .map_err(anyhow::Error::msg)?;
                 let model = events
                     .resources
                     .model(resource)
@@ -1030,32 +1058,31 @@ impl Cast {
             .actors
             .get_mut(&self.source.0)
             .context("ring actor is missing")?;
-        let (resource, slot, source) = if cast {
-            (
-                FIELD_SERVICE_MOTION_RESOURCE_BASE + actor.resource,
-                ServiceMotion::CastRing as u16,
-                AnimationSource::Resource,
-            )
+        let model = resources
+            .actor_model(actor)
+            .context("ring actor model is missing")?;
+        let mut animation = if cast {
+            model
+                .service_animation(ServiceMotion::CastRing, world.tick)
+                .map_err(anyhow::Error::msg)?
         } else {
-            let model = resources
-                .model(actor.resource)
-                .context("ring actor model is missing")?;
-            (
-                actor.resource,
-                if model.clips.contains_key(&slot::STAGGER) {
-                    slot::STAGGER
-                } else {
-                    slot::IDLE
-                },
-                AnimationSource::Model,
+            let slot = if model.clips.contains_key(&slot::STAGGER) {
+                slot::STAGGER
+            } else {
+                slot::IDLE
+            };
+            Animation::new(
+                actor.model_resource().context("ring actor has no model")?,
+                slot,
+                model
+                    .clips
+                    .get(&slot)
+                    .context("ring recovery animation is missing")?
+                    .duration_ticks,
+                world.tick,
             )
         };
-        let mut animation = Animation::new(resource, slot, 0, world.tick);
-        animation.source = source;
-        animation.duration_ticks = resources
-            .animation(&animation)
-            .context("ring animation is not prepared")?
-            .duration_ticks;
+        let slot = animation.slot;
         animation.repeat = false;
         animation.blend_ticks = if cast { 4 } else { 0 };
         self.pose = Some(Pose {
@@ -1262,7 +1289,7 @@ fn muzzle_height(
     const BONE: &str = "spine-03";
     let actor = &world.actors[&id];
     let model = resources
-        .model(actor.model_resource())
+        .actor_model(actor)
         .context("ring actor model is missing")?;
     if !model.names.iter().any(|name| name == BONE) {
         return Ok(MUZZLE_HEIGHT);
@@ -1271,16 +1298,13 @@ fn muzzle_height(
         .animation
         .as_ref()
         .context("ring animation is missing")?;
-    let clip = resources
-        .animation(animation)
-        .context("ring clip is missing")?;
     let pose = resources
         .attachment_pose(actor)
         .context("ring attachment pose is missing")?;
     let sample = animation.sample(
         world.tick,
         model.attachment_pose_delay,
-        clip.duration_ticks as f32,
+        animation.duration_ticks as f32,
     );
     Ok(pose.sample_offset(BONE, sample, offset)?[2] * actor.scale_percent[2] as f32 / 100.)
 }

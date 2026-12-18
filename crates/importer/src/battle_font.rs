@@ -4,7 +4,7 @@ use anyhow::Result;
 use resonance_content::font::{BitmapFont, Glyph};
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub fn cook_battle_font(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let disc = extracted.join("disc1");
     let image = battle_ui_hud::hud_page(&disc, 0)?;
     let module = Rel::read(fs::read(disc.join("files/US_r_Top2Btl.rel"))?)?;
@@ -49,22 +49,24 @@ pub fn cook_battle_font(extracted: &Path, library: &Path) -> Result<()> {
         })
         .collect();
     let font = BitmapFont {
-        texture: "fonts/battle.ktx2".into(),
+        texture: "fonts/battle/atlas.ktx2".into(),
         width: 512,
         height: 512,
         line_height: 24,
         glyphs,
     };
     font.validate()?;
-    for (relative, bytes) in [
+    let files = [
         (
-            "fonts/battle.json",
+            "fonts/battle/font.jsonc",
             resonance_asset_writer::json::encode(&font)?,
         ),
-        ("fonts/battle.ktx2", image),
-    ] {
-        let path = library.join(relative);
-        crate::output::write(&path, &bytes)?;
-    }
-    Ok(())
+        ("fonts/battle/atlas.ktx2", image),
+    ];
+    crate::output::clear_scopes(
+        library,
+        &[extracted],
+        &[crate::output::Scope::Tree("fonts/battle")],
+    )?;
+    crate::output::write_files(library, files)
 }

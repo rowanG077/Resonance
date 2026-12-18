@@ -1,0 +1,449 @@
+//! Retained ownership/layer regressions, expressed through actual resource files.
+use super::*;
+use crate::{items, resources::NativeBindings};
+use serde_json::{Value, json};
+
+fn item(f: &Fixture, layer: &str, name: &str, price: u32, text: Value) {
+    f.publish(
+        layer,
+        &format!("items/{name}/item.jsonc"),
+        json!({"category":"gel", "price":price,"text":text}),
+    );
+}
+fn patch(f: &Fixture, layer: &str, path: &str, source: &str) {
+    f.write(&format!("{layer}/{path}"), source.as_bytes());
+}
+
+#[test]
+fn empty_collections_open_with_captured_and_validated_bindings() -> Result<()> {
+    let f = Fixture::new();
+    f.publish("base", "bindings/items.jsonc", json!({}));
+    let library = f.open(&[])?;
+    let mut snapshot = library.snapshot();
+    assert_eq!(library.catalogue::<items::Entry>()?.len(), 0);
+    assert!(
+        snapshot
+            .document::<NativeBindings<items::Entry>>("bindings/items.jsonc")?
+            .is_empty()
+    );
+    for bytes in [
+        b"invalid JSON".as_slice(),
+        br#"{"unexpected":true}"#,
+        b"{ /* missing member */ , }",
+    ] {
+        f.write("base/bindings/items.jsonc", bytes);
+        assert!(f.open(&[]).is_err());
+        assert!(
+            snapshot
+                .document::<NativeBindings<items::Entry>>("bindings/items.jsonc")?
+                .is_empty()
+        );
+    }
+    f.write("base/bindings/items.jsonc", b"{}");
+    f.write(
+        "base/ui/boot/sequence.jsonc",
+        b"[ /* missing element */ , ]",
+    );
+    assert!(f.open(&[]).is_err());
+    f.write(
+        "base/ui/boot/sequence.jsonc",
+        b"[{\"image\":\"logo.ktx2\",\"size\":[4,4,],\"fade_out_at\":180,}, // end\r]",
+    );
+    assert_eq!(
+        f.open(&[])?
+            .document::<crate::startup::boot::Sequence>(crate::startup::BOOT)?
+            .0
+            .len(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn named_scenery_tracks_are_editable_in_animation_patches() -> Result<()> {
+    use crate::field::document::script::{Animation, ScenerySection};
+    let f = Fixture::new();
+    f.publish(
+        "base",
+        "animations/water/animation.jsonc",
+        json!({"scenery": {"main": {"motion": "animations/water/calm.glb"}}}),
+    );
+    patch(
+        &f,
+        "mod",
+        "animations/water/animation.patch.sym",
+        r#"
+        script assets; use assets::Animation;
+        pub fn patch(original: Animation) -> Animation {
+            let mut bank = original;
+            bank.scenery["main"].motion = "animations/water/ripples.glb";
+            return bank;
+        }
+    "#,
+    );
+    let library = f.open(&["mod"])?;
+    let bank = &library.catalogue::<Animation>()?.entry(0)?.1;
+    assert_eq!(
+        bank.scenery[&ScenerySection::Main].motion,
+        "animations/water/ripples.glb"
+    );
+    Ok(())
+}
+
+#[test]
+fn independent_item_rules_text_and_additions_resolve_once_at_startup() -> Result<()> {
+    let f = Fixture::new();
+    item(&f, "base", "apple-gel", 100, json!({"name":"Apple Gel"}));
+    patch(
+        &f,
+        "balance",
+        "items/apple-gel/item.patch.sym",
+        r#"
+        script assets; use assets::Item;
+        pub fn patch(original: Item) -> Item {
+            let mut item = original; item.price = 250; return item;
+        }
+    "#,
+    );
+    item(
+        &f,
+        "translation",
+        "translated-label",
+        0,
+        json!({"name":"Appelgel"}),
+    );
+    patch(
+        &f,
+        "translation",
+        "overlay.sym",
+        r#"
+        script assets; use assets::Library; use std;
+        pub fn patch(original: Library) -> Library {
+            let mut library = original;
+            library.items["items/apple-gel"].text = original.items["items/translated-label"].text;
+            library.items = std::map::remove(library.items, "items/translated-label");
+            return library;
+        }
+    "#,
+    );
+    item(&f, "addition", "mod-berry", 5, json!({"name":"Berry"}));
+    let library = f.open(&["balance", "translation", "addition"])?;
+    let key = items::Key::new("items/apple-gel")?;
+    let entries = library.catalogue::<items::Entry>()?;
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries.get(&key)?.price, 250);
+    assert_eq!(entries.get(&key)?.text["name"], "Appelgel");
+    fs::remove_dir_all(f.0.path().join("translation"))?;
+    fs::remove_dir_all(f.0.path().join("base"))?;
+    assert_eq!(
+        library.snapshot().capture_resource(&key)?.text["name"],
+        "Appelgel"
+    );
+    Ok(())
+}
+
+#[test]
+fn learning_registrations_compose_with_explicit_order_and_removal() -> Result<()> {
+    let f = Fixture::new();
+    f.publish(
+        "base",
+        "characters/hero/character.jsonc",
+        json!({"name":"Hero", "growth":{}, "initial":{
+            "costume":"costumes/hero", "title":"titles/hero", "stats":{"hp":1}
+        }}),
+    );
+    for path in ["costumes/hero/costume.jsonc", "titles/hero/title.jsonc"] {
+        f.publish("base", path, json!({"character":"characters/hero"}));
+    }
+    f.publish(
+        "base",
+        "battle/artes/action/action.jsonc",
+        json!({
+            "execution":{"kind":"martial","duration":1,"recovery":1,"events":[]}
+        }),
+    );
+    for name in ["demon-fang", "sword-rain", "flame/blade", "frost/blade"] {
+        f.publish(
+            "base",
+            &format!("battle/artes/{name}/arte.jsonc"),
+            json!({"action":"battle/artes/action", "rules":{}}),
+        );
+    }
+    f.publish(
+        "base",
+        "characters/hero/learning.jsonc",
+        json!({
+            "battle/artes/demon-fang": 0,
+            "battle/artes/sword-rain": 1000
+        }),
+    );
+    // Both mods use the same local name and order. The full path breaks the tie.
+    for (layer, name) in [("first", "frost/blade"), ("second", "flame/blade")] {
+        patch(
+            &f,
+            layer,
+            "characters/hero/learning.patch.sym",
+            &format!(
+                r#"
+            script assets; use assets::Learning; use std;
+            pub fn patch(original: Learning) -> Learning {{
+                return std::map::insert(original, "battle/artes/{name}", 5000);
+            }}
+        "#
+            ),
+        );
+    }
+    patch(
+        &f,
+        "removal",
+        "characters/hero/learning.patch.sym",
+        r#"
+        script assets; use assets::Learning; use std;
+        pub fn patch(original: Learning) -> Learning {
+            return std::map::remove(original, "battle/artes/demon-fang");
+        }
+    "#,
+    );
+    let library = f.open(&["first", "second", "removal"])?;
+    let prepared = crate::arte::document::load_namespace(&library)?;
+    let entries = prepared
+        .catalogue
+        .learned_by(&crate::characters::Key::new("characters/hero")?)?;
+    assert_eq!(
+        entries.iter().map(|key| key.as_str()).collect::<Vec<_>>(),
+        [
+            "battle/artes/sword-rain",
+            "battle/artes/flame/blade",
+            "battle/artes/frost/blade"
+        ]
+    );
+    patch(
+        &f,
+        "dangling",
+        "characters/hero/learning.patch.sym",
+        r#"
+        script assets; use assets::Learning; use std;
+        pub fn patch(original: Learning) -> Learning {
+            return std::map::insert(original, "battle/artes/missing", 100);
+        }
+    "#,
+    );
+    let error = f.open(&["dangling"]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("missing arte resource battle/artes/missing"),
+        "{error:#}"
+    );
+    patch(
+        &f,
+        "fixed",
+        "overlay.sym",
+        r#"script assets; use assets::Library; use std;
+        pub fn patch(original: Library) -> Library {
+            return std::map::remove(original, "characters");
+        }"#,
+    );
+    let error = f.open(&["fixed"]).unwrap_err();
+    assert!(
+        format!("{error:#}").contains("requires a map or list"),
+        "{error:#}"
+    );
+    Ok(())
+}
+
+#[test]
+fn ownership_roundtrip_preserves_empty_values_and_literal_names() -> Result<()> {
+    let f = Fixture::new();
+    for (name, text) in [
+        ("collection", Value::Null),
+        ("A/B.glb", json!({})),
+        ("a%2Fb", json!([])),
+        ("日本語", json!(false)),
+    ] {
+        item(&f, "base", name, 0, text.clone());
+    }
+    let library = f.open(&[])?;
+    for (name, text) in [
+        ("collection", Value::Null),
+        ("A/B.glb", json!({})),
+        ("a%2Fb", json!([])),
+        ("日本語", json!(false)),
+    ] {
+        let key = items::Key::new(format!("items/{name}"))?;
+        assert_eq!(library.catalogue::<items::Entry>()?.get(&key)?.text, text);
+        assert!(f.0.path().join("base").join(key.entry_path()).is_file());
+    }
+    for path in ["items/..", "items/../outside", "items/\0"] {
+        assert!(items::Key::new(path).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn partial_ui_patch_keeps_inherited_settings_and_requires_its_document() -> Result<()> {
+    let f = Fixture::new();
+    f.publish(
+        "base",
+        crate::startup::BOOT,
+        json!([
+            {"image":"ui/old.ktx2", "size":[16,16], "fade_out_at":100}
+        ]),
+    );
+    patch(
+        &f,
+        "mod",
+        "ui/boot/sequence.patch.sym",
+        r#"
+        script assets; use assets::BootSequence;
+        pub fn patch(original: BootSequence) -> BootSequence {
+            let mut logos = original; logos[0].image = "ui/new.ktx2"; return logos;
+        }
+    "#,
+    );
+    let library = f.open(&["mod"])?;
+    let logos = library.document::<crate::startup::boot::Sequence>(crate::startup::BOOT)?;
+    assert_eq!(logos.0[0].image, "ui/new.ktx2");
+    assert_eq!(logos.0[0].size, [16, 16]);
+    assert_eq!(logos.0[0].fade_out_at, 100);
+    assert_eq!(logos.0[0].fade_ticks, 64);
+    f.publish(
+        "mod",
+        DESCRIPTOR,
+        serde_json::to_value(library.descriptor())?,
+    );
+    let error = Library::open_paths(&f.0.path().join("mod"), &[]).unwrap_err();
+    assert!(format!("{error:#}").contains("inherited document"));
+    Ok(())
+}
+
+#[test]
+fn ambiguous_sources_and_unresolved_bindings_fail_at_startup() -> Result<()> {
+    let f = Fixture::new();
+    item(&f, "base", "gel", 0, Value::Null);
+    patch(
+        &f,
+        "base",
+        "items/gel/item.patch.sym",
+        r#"
+        script assets; use assets::Item;
+        pub fn patch(original: Item) -> Item { return original; }
+    "#,
+    );
+    assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("supplies both"));
+    fs::remove_file(f.0.path().join("base/items/gel/item.patch.sym"))?;
+    for bindings in [json!({"1":"items/missing"}), json!({"01":"items/gel"})] {
+        f.publish("bad", "bindings/items.jsonc", bindings);
+        assert!(f.open(&["bad"]).is_err());
+    }
+    f.publish("misspelled", "items/gel/misspelled.jsonc", json!({}));
+    assert!(f.open(&["misspelled"]).is_err());
+    f.publish(
+        "bad-price",
+        "items/gel/item.jsonc",
+        json!({"category":"gel","price":false}),
+    );
+    item(&f, "replacement", "gel", 30, Value::Null);
+    let error = format!("{:#}", f.open(&["bad-price", "replacement"]).unwrap_err());
+    assert!(
+        error.contains("bad-price")
+            && error.contains("items/gel/item.jsonc")
+            && error.contains(r#"["price"]"#),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn an_overlay_retires_dropped_entries_and_clears_optional_settings() -> Result<()> {
+    let f = Fixture::new();
+    f.publish(
+        "base",
+        "items/gel/item.jsonc",
+        json!({
+            "category":"gel","stack_limit":8,"transforms_to":"items/drifter"
+        }),
+    );
+    item(&f, "base", "drifter", 0, Value::Null);
+    let bindings = json!({"1":"items/gel", "2":"items/drifter"});
+    f.publish("base", "bindings/items.jsonc", bindings.clone());
+    assert_eq!(
+        f.open(&[])?.native_key::<items::Entry>(2)?,
+        items::Key::new("items/drifter")?
+    );
+    patch(
+        &f,
+        "mod",
+        "overlay.sym",
+        r#"
+        script assets; use assets::Library; use std;
+        pub fn patch(original: Library) -> Library {
+            let mut library = original;
+            library.items["items/gel"].stack_limit = None;
+            library.items["items/gel"].transforms_to = None;
+            library.items = std::map::remove(library.items, "items/drifter");
+            return library;
+        }
+    "#,
+    );
+    // A full replacement and its root overlay both contribute, but belong to one layer.
+    f.publish(
+        "mod",
+        "items/gel/item.jsonc",
+        json!({"category":"gel","stack_limit":6,"transforms_to":"items/drifter"}),
+    );
+    f.publish("binding-owner", "bindings/items.jsonc", bindings);
+    patch(
+        &f,
+        "unrelated-bindings",
+        "bindings/items.patch.sym",
+        r#"
+        script assets; use assets::ItemBindings;
+        pub fn patch(original: ItemBindings) -> ItemBindings {
+            let mut bindings = original; bindings[3] = "items/gel"; return bindings;
+        }
+    "#,
+    );
+    let error = format!(
+        "{:#}",
+        f.open(&["binding-owner", "mod", "unrelated-bindings"])
+            .unwrap_err()
+    );
+    let (reference, removed) = error.split_once("; target source ").expect(&error);
+    assert!(
+        reference.contains(r#"bindings/items.jsonc$["2"]: missing item resource items/drifter"#)
+            && reference.contains("binding-owner"),
+        "{error}"
+    );
+    assert!(
+        removed.contains(r#""mod""#) && removed.contains("overlay.sym"),
+        "{error}"
+    );
+    assert!(!error.contains("unrelated-bindings"), "{error}");
+    f.publish("mod", "bindings/items.jsonc", json!({"1":"items/gel"}));
+    let library = f.open(&["mod"])?;
+    let mut snapshot = library.snapshot();
+    snapshot.read("items/gel/item.jsonc", crate::preparation::JSON_LIMIT)?;
+    let history = snapshot.overrides();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        (&*history[0].previous, &*history[0].replacement),
+        ("base", "mod")
+    );
+    assert_eq!(
+        library
+            .provenance("items/gel/item.jsonc", "$[\"stack_limit\"]")
+            .unwrap()
+            .path,
+        "overlay.sym"
+    );
+    let entries = library.catalogue::<items::Entry>()?;
+    assert_eq!(entries.len(), 1);
+    let value = entries.get(&items::Key::new("items/gel")?)?;
+    assert!(value.stack_limit.is_none() && value.transforms_to.is_none());
+    assert!(entries.get(&items::Key::new("items/drifter")?).is_err());
+    assert_eq!(
+        library.native_key::<items::Entry>(1)?,
+        items::Key::new("items/gel")?
+    );
+    assert!(library.native_key::<items::Entry>(2).is_err());
+    Ok(())
+}

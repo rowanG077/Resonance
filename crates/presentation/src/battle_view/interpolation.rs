@@ -127,12 +127,11 @@ impl Cache {
         for (slot, part) in &view.scenery {
             let mut from = view.stage_color.color();
             let mut to = next_color.color();
-            if let Some(fade) = &view.stage.scenery_fade
-                && let Some(&minimum) = fade.minimum_alpha.get(slot)
-            {
+            let layer = &view.stage.layers[usize::from(*slot)];
+            if let Some(minimum) = layer.minimum_alpha {
                 let alpha = view.scenery_alpha.entry(*slot).or_insert(u8::MAX);
                 let point = |future: bool| {
-                    let attachment = match view.stage.scenery_bones.get(slot) {
+                    let attachment = match layer.joint.as_ref() {
                         Some(&bone) => Mat4::from_cols_array_2d(
                             &self.scenery[&0].endpoint(usize::from(bone), future),
                         ),
@@ -151,11 +150,18 @@ impl Cache {
                             }),
                     )
                 };
-                *alpha = fade_alpha(*alpha, minimum, fade.step, elapsed, source, point(false))?;
+                *alpha = fade_alpha(
+                    *alpha,
+                    minimum,
+                    view.stage.fade_step,
+                    elapsed,
+                    source,
+                    point(false),
+                )?;
                 let future = fade_alpha(
                     *alpha,
                     minimum,
-                    fade.step,
+                    view.stage.fade_step,
                     self.next_tick - view.scenery_tick,
                     next,
                     point(true),

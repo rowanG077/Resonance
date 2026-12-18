@@ -1454,9 +1454,8 @@ fn optional_seal_conditions(
     );
     // Strike-route seals are guaranteed. A registration cannot turn them into
     // optional outcomes, even if a malformed fixture supplies one.
-    let catalogue = super::content_evidence::action_catalogue(source)?;
-    let index: usize = source.case.rsplit(':').next().unwrap().parse()?;
-    let definition = &catalogue["definitions"][index];
+    let index: u16 = source.case.rsplit(':').next().unwrap().parse()?;
+    let definition = super::content_evidence::technique(source, index)?;
     if definition["learning"]["route"] == "strike" || definition["capabilities"]["spell"] != false {
         return Ok(());
     }
@@ -1661,7 +1660,7 @@ fn validate_seal_callbacks(
         "seal program has no witnessed callback"
     );
     validate_seal_feedback(trace, binding, recipe, &births)?;
-    for (&(clock, presentation, member), _) in &births {
+    for &(clock, presentation, member) in births.keys() {
         let declarations: Vec<_> = events
             .iter()
             .filter(|event| {
@@ -1880,10 +1879,10 @@ fn optional_enemy_conditions(trace: &Trace, events: &mut Vec<Value>) -> Result<(
         return Ok(());
     }
     let row: usize = trace.case.rsplit(':').next().unwrap().parse()?;
-    let catalogue = super::content_evidence::action_catalogue(trace)?;
-    let Some(authored) =
-        catalogue["actions"]["rows"][row]["execution"]["attack"]["events"].as_array()
-    else {
+    let Some(execution) = super::content_evidence::enemy_execution(trace, row)? else {
+        return Ok(());
+    };
+    let Some(authored) = execution["attack"]["events"].as_array() else {
         return Ok(());
     };
     optional_contact_conditions(trace, authored, events)

@@ -5,6 +5,7 @@ use crate::{
     effect::{BillboardEffect, Fade, SpriteOrientation},
     world::random,
 };
+use symphonia_constants::EmitterRecipe;
 
 #[derive(Debug, Clone)]
 pub(crate) enum Stream {
@@ -85,10 +86,10 @@ pub(crate) enum Stream {
 }
 
 impl Stream {
-    pub(super) fn new(kind: i32) -> Self {
+    pub(super) fn new(kind: EmitterRecipe) -> Self {
         let mut sprite = particle([0.; 3], 0, 0, 1);
         match kind {
-            9 | 75 => {
+            EmitterRecipe::Splash | EmitterRecipe::FilledSplash => {
                 sprite.recipe = crate::effect::STATION_GLOW_SPRITE;
                 sprite.gravity = -0.98;
                 sprite.fade = Fade::Linear(0.);
@@ -100,18 +101,18 @@ impl Stream {
                     variation: 0,
                     rise: 0.,
                     speed: 0.,
-                    filled: kind == 75,
+                    filled: kind == EmitterRecipe::FilledSplash,
                 }
             }
-            44 | 54 => Self::Stars {
-                filled: kind == 44,
+            EmitterRecipe::FilledStars | EmitterRecipe::Stars => Self::Stars {
+                filled: kind == EmitterRecipe::FilledStars,
                 sprite,
                 interval: 1,
                 radius: 0.,
                 variation: 0,
                 speed_variation: 0,
             },
-            36 => {
+            EmitterRecipe::TargetedStars => {
                 sprite.rgba[3] = 150;
                 Self::TargetedStars {
                     sprite,
@@ -120,10 +121,10 @@ impl Stream {
                     target: [0.; 3],
                 }
             }
-            17 => Self::Rain,
-            20 => Self::ConvergingShafts,
-            21 => Self::Spiral,
-            57 => {
+            EmitterRecipe::Rain => Self::Rain,
+            EmitterRecipe::ConvergingShafts => Self::ConvergingShafts,
+            EmitterRecipe::Spiral => Self::Spiral,
+            EmitterRecipe::PlanarLights => {
                 sprite.orientation = SpriteOrientation::World;
                 Self::PlanarLights {
                     sprite,
@@ -133,29 +134,29 @@ impl Stream {
                     spin: 0.,
                 }
             }
-            64 => Self::RisingCircle {
+            EmitterRecipe::RisingCircle => Self::RisingCircle {
                 radius: 0.,
                 size: 0.,
                 variation: 0,
                 interval: 1,
                 interval_variation: 0,
             },
-            39 => {
+            EmitterRecipe::Lightning => {
                 sprite.recipe = crate::effect::LIGHTNING_BOLT_SPRITE;
                 Self::Lightning { sprite, radius: 0 }
             }
-            25 => Self::Flame {
+            EmitterRecipe::Flame => Self::Flame {
                 size: 0,
                 palette: 0,
                 tint: [0; 3],
                 cleanup: false,
             },
-            62 => Self::Embers {
+            EmitterRecipe::Embers => Self::Embers {
                 radius: 0,
                 size: 0.,
                 variation: 0,
             },
-            41 => {
+            EmitterRecipe::RisingSmoke => {
                 sprite.recipe = crate::effect::GLOW_SPRITE;
                 sprite.palette = Some(33);
                 Self::RisingSmoke {
@@ -168,7 +169,7 @@ impl Stream {
                     alpha_variation: 0,
                 }
             }
-            24 => {
+            EmitterRecipe::Smoke => {
                 sprite.recipe = crate::effect::SMOKE_SPRITE;
                 sprite.palette = Some(33);
                 sprite.lifetime = 301;

@@ -17,7 +17,7 @@ from battle_state import watch_locations
 from effect_fixture import prepare
 from state import State, digest, inspect
 from strategy_buffs import DISC_SHA256
-from technique_content import native_learning
+from named_content import Snapshot
 
 CASES = (
     dict(name="heal-tie", techniques=[98], hp=[400, 400], native=236, targets=[1], benefit="hp", cost=8),
@@ -188,8 +188,8 @@ def run(args):
     out.mkdir(parents=True, exist_ok=False)
     source = State(args.state)
     observed = inspect(source)
-    catalogue = args.assets / "game/techniques.json"
-    learning = native_learning(read_json(catalogue))[3]
+    content = Snapshot(args.assets)
+    learning = content.source_learning(source)[4]
     techniques = sorted(set(learning) - {0})
     entry = out / "entry.s01"
     fixture = prepare(source, entry, observed, [], [(0x24, [1]), (0x24, [4])]
@@ -227,7 +227,7 @@ def run(args):
         for word in (0, 4):
             locations[f"{pointer} {at:x} {offset + word:x}"] = f"owner_{name}_{word}"
     report = dict(complete=False, cases=[], fixture=fixture, source_sha256=source.sha256,
-                  techniques_sha256=resolved_content.digest(catalogue), scope="First autonomous support decision, TP payment and declared attributable benefits; no timing or audiovisual equivalence.")
+                  techniques_inputs=content.dependency_hashes(), scope="First autonomous support decision, TP payment and declared attributable benefits; no timing or audiovisual equivalence.")
     worker = None
     try:
         worker = BattleFixture(args.disc, movie, entry, out / "worker", fixture["marker_address"],

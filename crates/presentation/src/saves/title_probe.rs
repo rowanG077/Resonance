@@ -4,7 +4,7 @@ use replay::{Event, Key, MenuPage, SlotMode, SlotState, Step, assert_checkpoint,
 use std::{fs, path::Path};
 
 pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Result<()> {
-    let bytes = Store::new(directory).read(Kind::Save, &SlotId::new("a-001")?)?;
+    let bytes = Store::new(directory).read(&SlotId::new("a-001")?)?;
     let (_, SceneCheckpoint::Field(expected)) = resonance_persistence::decode(&bytes)?.into_parts()
     else {
         anyhow::bail!("probe requires a field save");
@@ -59,7 +59,7 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     steps.push(settled());
     steps.push(Step::capture("title-load-confirm"));
     steps.extend(Step::tap(Key::Interact));
-    steps.push(field(expected.map_id));
+    steps.push(field(expected.field.clone()));
     steps.push(Step::capture("loaded-field"));
     steps.push(Step::Hold {
         keys: vec![],
@@ -67,16 +67,7 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     });
     steps.push(Step::capture("field-continued"));
     replay::record_app(&mut app, output, &CheckpointReplay::new(steps), false)?;
-    // Compare the previous release's slot after applying just its outfit migration.
-    let mut recovered = expected.clone();
-    let session = app
-        .world()
-        .get_resource::<new_game::Session>()
-        .context("loaded session missing")?;
-    recovered
-        .progress
-        .party
-        .recover_story_costumes(session.data(), &recovered.progress.event_flags);
+    let recovered = expected.clone();
     drop(app);
     let report: serde_json::Value =
         serde_json::from_slice(&fs::read(output.join("recording.json"))?)?;
@@ -117,7 +108,7 @@ pub fn run_title_load_probe(root: &Path, directory: &Path, output: &Path) -> Res
     let state: FieldCheckpoint =
         serde_json::from_value(capture_from(&report, "field-continued")?["checkpoint"].clone())?;
     ensure!(
-        state.map_id == restored.map_id
+        state.field == restored.field
             && state.progress.tick > restored.progress.tick
             && state.played_ticks > restored.played_ticks,
         "loaded field did not resume ordinary updates"
@@ -150,10 +141,10 @@ fn settled() -> Step {
         600,
     )
 }
-pub(super) fn field(map_id: u32) -> Step {
+pub(super) fn field(field: resonance_content::field::document::Key) -> Step {
     Step::wait(
         Event::Field {
-            map_id,
+            field,
             free_control: true,
             story: None,
             max_x: None,

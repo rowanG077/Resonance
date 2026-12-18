@@ -1,6 +1,9 @@
 use super::*;
 use anyhow::ensure;
-use resonance_game::menu::strategy::{Focus, Page as StrategyPage, Strategy};
+use resonance_game::menu::{
+    VISIBLE_PARTY,
+    strategy::{Focus, Page as StrategyPage, Strategy},
+};
 
 impl Drawing<'_> {
     pub(super) fn strategy(&mut self, page: StrategyPage<'_>) -> Result<[f32; 2]> {
@@ -31,14 +34,23 @@ impl Drawing<'_> {
             .scroll
             .primary
             .sample((state.first, state.scroll), 4, 1, 69, 10);
-        for (slot, &id) in party
-            .formation
-            .iter()
-            .enumerate()
-            .skip(rows.first)
-            .take(rows.count)
-        {
-            let member = usize::from(id - 1);
+        let show_formation = !focus.setting() && !focus.options() && focus != Focus::Rename;
+        let mut lanes = [0; VISIBLE_PARTY];
+        let mut description = None;
+        for (slot, id) in party.formation.iter().enumerate() {
+            let visible = (rows.first..rows.first + rows.count).contains(&slot);
+            let in_formation = show_formation && slot < VISIBLE_PARTY;
+            if !visible && !in_formation {
+                continue;
+            }
+            let member = party.member_index(id).map_err(anyhow::Error::msg)?;
+            let choices = page.choices(member);
+            if in_formation {
+                lanes[slot] = data.strategy.lane(id, choices[2]);
+            }
+            if !visible {
+                continue;
+            }
             let y = 60. + (slot - rows.first) as f32 * 69. - rows.offset;
             self.colored_frame([16., y, 414., 59.], false, self.party_color(slot))?;
             if slot == page.state.character
@@ -53,15 +65,18 @@ impl Drawing<'_> {
                 &(slot + 1).to_string(),
                 [16., y + 18.],
                 16.,
-                if slot < resonance_game::menu::VISIBLE_PARTY {
+                if slot < VISIBLE_PARTY {
                     WHITE
                 } else {
                     DISABLED
                 },
             )?;
-            self.portrait(member, &party.members[member], [32., y - 4.])?;
+            self.portrait(&party.members[member], [32., y - 4.])?;
             self.text(page.character_name(member), [96., y + 4.], 24., WHITE)?;
-            for (group, option) in page.choices(member).into_iter().enumerate() {
+            for (group, option) in choices.into_iter().enumerate() {
+                if focus.setting() && slot == state.character && group == state.group {
+                    description = Some([group, usize::from(option)]);
+                }
                 let option = data.strategy_option(group, usize::from(option))?;
                 let y = y + group as f32 * 19.;
                 if slot == state.character
@@ -94,11 +109,11 @@ impl Drawing<'_> {
         }
         if focus.setting() || focus.options() {
             self.offset = [slide(208), 0.];
-            let options = page.options();
-            for (row, id) in options.into_iter().enumerate() {
+            for (row, id) in page.option_indices().enumerate() {
                 let y = 64. + row as f32 * 28.;
                 let label = &data.strategy_option(state.group, id)?.name;
                 if focus.options() && row == state.option {
+                    description = Some([state.group, id]);
                     self.highlight(
                         [
                             452.,
@@ -118,7 +133,10 @@ impl Drawing<'_> {
             self.offset = [0., slide(312)];
             for (description, opacity) in [
                 (state.description_previous, 255 - state.description_opacity),
-                (page.description(), state.description_opacity),
+                (
+                    description.or_else(|| page.description()),
+                    state.description_opacity,
+                ),
             ] {
                 if let Some([group, option]) = description {
                     let option = data.strategy_option(group, option)?;
@@ -137,9 +155,9 @@ impl Drawing<'_> {
                 .get(state.group)
                 .context("Strategy group label was not prepared")?;
             self.text(label, [612. - self.text_width(label, 20.)?, 340.], 20., 5)?;
-        } else if focus != Focus::Rename {
+        } else if show_formation {
             self.offset = [0., slide(312)];
-            self.strategy_formation(page)?;
+            self.strategy_formation(page, lanes)?;
         }
         if focus == Focus::Character {
             self.offset = [0., -slide(48)];
@@ -205,8 +223,11 @@ impl Drawing<'_> {
         Ok(anchor)
     }
 
-    fn strategy_formation(&mut self, page: StrategyPage<'_>) -> Result<()> {
-        let data = &page.data.strategy;
+    fn strategy_formation(
+        &mut self,
+        page: StrategyPage<'_>,
+        lanes: [usize; VISIBLE_PARTY],
+    ) -> Result<()> {
         let party = page.party;
         let opacity = self.opacity;
         self.opacity = 255;
@@ -241,16 +262,24 @@ impl Drawing<'_> {
         self.opacity = opacity;
         let mut counts = [0; 3];
         let mut positions = Vec::new();
-        for &id in party.formation.iter().take(4) {
-            let member = usize::from(id - 1);
-            let lane = data.lane(member, page.choices(member)[2]);
+        for (id, lane) in party.formation.iter().zip(lanes) {
             let overlap = counts[lane] as f32 * 16.;
             counts[lane] += 1;
-            positions.push((member, 422. - lane as f32 * 120. - overlap, 384. - overlap));
+            positions.push((id, 422. - lane as f32 * 120. - overlap, 384. - overlap));
         }
-        for (member, x, y) in positions.into_iter().rev() {
-            let rect = self.spec.sprite(Sprite::StrategyCharacters, member)?;
-            self.sprite(rect, [x - (rect[2] as f32 - 32.).max(0.) / 2., y]);
+        let characters = self
+            .library
+            .catalogue::<resonance_content::characters::Entry>()?;
+        for (slot, (id, x, y)) in positions.into_iter().enumerate().rev() {
+            let role = characters.get(id)?.native_role;
+            if let Some(role) = role {
+                let rect = self
+                    .spec
+                    .sprite(Sprite::StrategyCharacters, role as usize - 1)?;
+                self.sprite(rect, [x - (rect[2] as f32 - 32.).max(0.) / 2., y]);
+            } else {
+                self.shadowed_text(&(slot + 1).to_string(), [x + 6., y + 6.], 20., 2.)?;
+            }
         }
         Ok(())
     }

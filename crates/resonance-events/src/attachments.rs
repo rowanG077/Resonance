@@ -100,7 +100,7 @@ impl GameWorld {
         }
         .root(id, 0)?;
         let frame = match resources
-            .model(actor.model_resource())
+            .actor_model(actor)
             .and_then(|model| model.names.first())
         {
             Some(name) => multiply(root, resources.bone_matrix(actor, name, self.tick)?),
@@ -336,7 +336,7 @@ mod tests {
             actor: 10,
             bone: "socket".into(),
         });
-        let mut emitter = Actor::new(0, [3., 0., 0.]);
+        let mut emitter = Actor::empty([3., 0., 0.]);
         emitter.attachment = Some(Attachment {
             actor: 20,
             bone: "socket".into(),
@@ -395,12 +395,12 @@ mod tests {
                     bind: Default::default(),
                     translation: Some(Channel {
                         interpolation: Interpolation::Linear,
-                        times: vec![0.0, 0.06666666666666667],
+                        times: vec![0.0, 0.066_666_67],
                         values: vec![[10.0, 0.0, 5.0], [30.0, 0.0, 5.0]],
                     }),
                     rotation: Some(Channel {
                         interpolation: Interpolation::Step,
-                        times: vec![0.0, 0.06666666666666667],
+                        times: vec![0.0, 0.066_666_67],
                         values: vec![
                             [0.0, 0.0, 0.70710677, 0.70710677],
                             [0.0, 0.0, 0.70710677, 0.70710677],
@@ -408,7 +408,7 @@ mod tests {
                     }),
                     scale: Some(Channel {
                         interpolation: Interpolation::Linear,
-                        times: vec![0.0, 0.06666666666666667],
+                        times: vec![0.0, 0.066_666_67],
                         values: vec![[2.0, 2.0, 2.0], [2.0, 2.0, 2.0]],
                     }),
                 })],

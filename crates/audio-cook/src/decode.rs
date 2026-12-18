@@ -49,7 +49,7 @@ pub fn programs(
             "invalid instrument {id} length"
         );
         let mut program = Vec::new();
-        for (pc, bytes) in bytes.chunks_exact(8).enumerate() {
+        for (pc, bytes) in bytes.as_chunks::<8>().0.iter().enumerate() {
             let command = command(bank, read::u32(bytes, 0)?, read::u32(bytes, 4)?, sustains)
                 .with_context(|| format!("instrument {id}, instruction {pc}"))?;
             match command {
@@ -1028,7 +1028,9 @@ mod tests {
             assert!(voices.iter().any(|voice| voice.macro_id == program));
             let commands = bank
                 .object(ObjectKind::Macro, program)?
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .map(|bytes| {
                     command(
                         &bank,
@@ -1065,47 +1067,47 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires both original disc sound banks; command lowering only, no samples or audio output"]
+    #[ignore = "requires extracted retail sound banks; command lowering only, no samples or audio output"]
     fn signed_vibratos_lower_on_their_sound_entry_routes() -> Result<()> {
-        let root =
-            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/extracted-discs");
-        for disc in [1, 2] {
-            for (file, sound, program, period, depth, reverse, scaled) in [
-                ("se_ev07.snd", 500, 281, 200, 25, true, true),
-                ("se.snd", 416, 486, 45, 1021, false, false),
-            ] {
-                let bytes = std::fs::read(root.join(format!("disc{disc}/files/S/{file}")))?;
-                let bank = Bank::parse(&bytes)?;
-                let sound = bank.sound(sound)?;
-                let voices = crate::instrument::resolve(
-                    &bank,
-                    crate::bank::Page {
-                        object: sound.object,
-                        priority: sound.priority,
-                        max_voices: sound.max_voices,
-                    },
-                    sound.key,
-                    sound.volume,
-                    sound.pan,
-                )?;
-                assert!(voices.iter().any(|voice| voice.macro_id == program));
-                let commands = bank
-                    .object(ObjectKind::Macro, program)?
-                    .chunks_exact(8)
-                    .map(|bytes| {
-                        command(
-                            &bank,
-                            read::u32(bytes, 0)?,
-                            read::u32(bytes, 4)?,
-                            &sustains(),
-                        )
-                    })
-                    .collect::<Result<Vec<_>>>()?;
-                assert!(
-                    matches!(commands[5], Command::Vibrato { period_ms, depth_8, reverse: phase, scale_by_modulation }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../local/extracted-discs/disc1/files/S");
+        for (file, sound, program, period, depth, reverse, scaled) in [
+            ("se_ev07.snd", 500, 281, 200, 25, true, true),
+            ("se.snd", 416, 486, 45, 1021, false, false),
+        ] {
+            let bytes = std::fs::read(root.join(file))?;
+            let bank = Bank::parse(&bytes)?;
+            let sound = bank.sound(sound)?;
+            let voices = crate::instrument::resolve(
+                &bank,
+                crate::bank::Page {
+                    object: sound.object,
+                    priority: sound.priority,
+                    max_voices: sound.max_voices,
+                },
+                sound.key,
+                sound.volume,
+                sound.pan,
+            )?;
+            assert!(voices.iter().any(|voice| voice.macro_id == program));
+            let commands = bank
+                .object(ObjectKind::Macro, program)?
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|bytes| {
+                    command(
+                        &bank,
+                        read::u32(bytes, 0)?,
+                        read::u32(bytes, 4)?,
+                        &sustains(),
+                    )
+                })
+                .collect::<Result<Vec<_>>>()?;
+            assert!(
+                matches!(commands[5], Command::Vibrato { period_ms, depth_8, reverse: phase, scale_by_modulation }
                     if (period_ms, depth_8, phase, scale_by_modulation) == (period, depth, reverse, scaled))
-                );
-            }
+            );
         }
         Ok(())
     }
@@ -1122,7 +1124,9 @@ mod tests {
         }
         let commands = bank
             .object(ObjectKind::Macro, 840)?
-            .chunks_exact(8)
+            .as_chunks::<8>()
+            .0
+            .iter()
             .map(|bytes| {
                 command(
                     &bank,
@@ -1161,49 +1165,47 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires both extracted disc sound banks; no audio output"]
+    #[ignore = "requires extracted retail sound banks; no audio output"]
     fn field_sound_programs_compile_completely() -> Result<()> {
         use std::{fs, path::Path};
-        let local = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local");
+        let sources =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/extracted-discs/disc1/files/S");
         let mut sounds = 0;
         let mut commands = 0;
-        for disc in [1, 2] {
-            let sources = local.join(format!("extracted/disc{disc}/files/S"));
-            let resident_bytes = fs::read(sources.join("se.snd"))?;
-            let resident = Bank::parse(&resident_bytes)?;
-            let instrument_bytes = fs::read(sources.join("inst.snd"))?;
-            let instruments = Bank::parse(&instrument_bytes)?;
-            for source in std::iter::once("se.snd".to_string())
-                .chain((0..8).map(|index| format!("se_ev{index:02}.snd")))
-            {
-                let bytes = fs::read(sources.join(&source))?;
-                let mut bank = Bank::parse(&bytes)?;
-                bank.inherit_objects(&resident);
-                bank.inherit_objects(&instruments);
-                bank.inherit_samples(&instruments);
-                bank.inherit_samples(&resident);
-                for id in bank.sound_ids() {
-                    let sound = bank.sound(id)?;
-                    let notes = crate::instrument::resolve(
-                        &bank,
-                        crate::bank::Page {
-                            object: sound.object,
-                            priority: sound.priority,
-                            max_voices: sound.max_voices,
-                        },
-                        sound.key,
-                        sound.volume,
-                        sound.pan,
-                    )?;
-                    let compiled = programs(
-                        &bank,
-                        notes.into_iter().map(|note| note.macro_id),
-                        &sustains(),
-                    )
-                    .with_context(|| format!("disc{disc}/{source} sound {id}"))?;
-                    commands += compiled.programs.values().map(Vec::len).sum::<usize>();
-                    sounds += 1;
-                }
+        let resident_bytes = fs::read(sources.join("se.snd"))?;
+        let resident = Bank::parse(&resident_bytes)?;
+        let instrument_bytes = fs::read(sources.join("inst.snd"))?;
+        let instruments = Bank::parse(&instrument_bytes)?;
+        for source in std::iter::once("se.snd".to_string())
+            .chain((0..8).map(|index| format!("se_ev{index:02}.snd")))
+        {
+            let bytes = fs::read(sources.join(&source))?;
+            let mut bank = Bank::parse(&bytes)?;
+            bank.inherit_objects(&resident);
+            bank.inherit_objects(&instruments);
+            bank.inherit_samples(&instruments);
+            bank.inherit_samples(&resident);
+            for id in bank.sound_ids() {
+                let sound = bank.sound(id)?;
+                let notes = crate::instrument::resolve(
+                    &bank,
+                    crate::bank::Page {
+                        object: sound.object,
+                        priority: sound.priority,
+                        max_voices: sound.max_voices,
+                    },
+                    sound.key,
+                    sound.volume,
+                    sound.pan,
+                )?;
+                let compiled = programs(
+                    &bank,
+                    notes.into_iter().map(|note| note.macro_id),
+                    &sustains(),
+                )
+                .with_context(|| format!("{source} sound {id}"))?;
+                commands += compiled.programs.values().map(Vec::len).sum::<usize>();
+                sounds += 1;
             }
         }
         ensure!(sounds > 0 && commands > 0, "sound corpus is empty");

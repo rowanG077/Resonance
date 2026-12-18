@@ -1,5 +1,5 @@
 //! Party conditions appear above the controlled field character.
-use anyhow::Result;
+use anyhow::{Context, Result};
 use resonance_events::{GameWorld, effect::BillboardEffect};
 
 const PUFF_HEIGHT: f32 = 150.;
@@ -16,7 +16,9 @@ pub(super) fn step(world: &mut GameWorld, effect_tick: u32) -> Result<()> {
     let (mut poisoned, mut severe, mut paralyzed) = (false, false, false);
     if let Some(party) = &world.party {
         for id in &party.formation {
-            let member = &party.members[usize::from(id - 1)];
+            let member = party
+                .member(id)
+                .context("formation character is missing from the party")?;
             if member.knocked_out() || member.ailments.petrified {
                 continue;
             }

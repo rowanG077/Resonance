@@ -62,14 +62,52 @@ fn effects() -> Result<Effects> {
 
 #[test]
 fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Result<()> {
+    use resonance_content::battle_effect::{EffectOperation, ScheduledEvent};
     let mut effects = effects()?;
-    Arc::make_mut(effects.banks.get_mut(&ResourceId(17)).unwrap()).bind_weapon_models(
+    let resource = ResourceId(17);
+    let program = crate::EffectDefinition {
+        events: Arc::new(vec![ScheduledEvent {
+            at: 0,
+            operation: EffectOperation::Spawn {
+                particle: 1,
+                blend: None,
+                palette: None,
+                birth: Default::default(),
+            },
+        }]),
+        particles: [(1, Arc::new(definition()))].into(),
+    };
+    let mut bank = EffectBank::new(
+        resource,
+        Default::default(),
+        [(1, Arc::new(program))].into(),
+        &mut |_| Ok(None),
+        &resonance_content::diagnostics::Diagnostics::new(true),
+    )?;
+    bank.bind_weapon_models(
         0,
         ActorId(0),
         crate::WeaponSlot(0),
         [(ResourceId(100), model(41)?), (ResourceId(200), model(42)?)].into(),
-    )?;
+    );
+    effects.banks.insert(resource, Arc::new(bank));
     let mut frame = frame();
+    let request = crate::EffectRequest {
+        owner: ActorId(0),
+        target: ActorId(1),
+        appearance: crate::EffectAppearance {
+            resource,
+            member: 1,
+        },
+        origin: [0.; 3],
+        heading: 0.,
+        follow: Some(EffectFollow::Projectile(ProjectileId(1))),
+        scale: 1.,
+        tint: Default::default(),
+    };
+    effects.advance(&frame, true)?;
+    effects.emit_child(&request, &frame, &mut vec![], false)?;
+    assert!(effects.particles.is_empty());
     frame.weapons.push(crate::WeaponFrame {
         normal_draw_override: None,
         attachment: None,
@@ -90,6 +128,11 @@ fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Re
     });
     effects.advance(&frame, true)?;
     let first = spawn(&mut effects)?;
+    let weapon = frame.weapons.pop().unwrap();
+    effects.advance(&frame, true)?;
+    effects.emit_child(&request, &frame, &mut vec![], false)?;
+    assert_eq!(effects.particles.len(), 1);
+    frame.weapons.push(weapon);
     frame.weapons[0].resource = ResourceId(200);
     effects.advance(&frame, true)?;
     let second = spawn(&mut effects)?;
@@ -99,8 +142,6 @@ fn thrown_weapon_uses_current_equipment_and_retains_existing_projectiles() -> Re
             ResourceId(resource)
         );
     }
-    frame.weapons[0].resource = ResourceId(300);
-    assert!(effects.advance(&frame, true).is_err());
     Ok(())
 }
 fn frame() -> BattleFrame {

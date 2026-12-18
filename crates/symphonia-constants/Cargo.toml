@@ -8,4 +8,6 @@ license.workspace = true
 serde = ["dep:serde"]
 
 [dependencies]
+asset-schema-derive = { path = "../asset-schema-derive" }
+thiserror.workspace = true
 serde = { workspace = true, optional = true }

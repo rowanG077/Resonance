@@ -1,0 +1,13 @@
+script assets;
+use assets::Field;
+
+pub fn patch(original: Field) -> Field {
+    let mut field = original;
+    field.entry = Some(Field::EntryTask {
+        module: "trail_log::journal",
+        task: "arrive",
+        arguments: [],
+        on: Field::EntryWhen::Arrival,
+    });
+    return field;
+}

@@ -1,66 +1,20 @@
-//! Native player-menu artwork directly into named KTX2 images and `ui/menu.json`.
+//! Native player-menu artwork directly into named KTX2 images and `ui/menu.jsonc`.
 use crate::{compression, dol, menu_sprites, menu_ui_labels, text};
-use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    library::Mappings,
-    menu::{MenuArt, MenuTexture, Sprite, WindowArt},
+use anyhow::{Result, ensure};
+use resonance_content::menu::{
+    Sprite,
+    document::{Definition, EDGES, IMAGES, Image, STYLES, Window},
+    sprites::{BARS, COLORS, Gradient, NUMBER_COLORS, Rectangles, SpriteDocument, roles},
 };
 use std::{collections::BTreeMap, fs, path::Path};
-use symphonia_constants::{ItemId, KnownId};
+use symphonia_constants::{ItemId, RecipeId};
 
-const NAMES: [&str; 51] = [
-    "ui/windows/frame-fill",
-    "ui/windows/ornate-top",
-    "ui/windows/ornate-bottom",
-    "ui/windows/ornate-left",
-    "ui/windows/ornate-right",
-    "ui/windows/ornate-top-left",
-    "ui/windows/ornate-top-right",
-    "ui/windows/ornate-bottom-left",
-    "ui/windows/ornate-bottom-right",
-    "ui/windows/ornate-bottom-right-flourish",
-    "ui/windows/ornate-top-left-flourish",
-    "ui/windows/ornate-bottom-left-flourish",
-    "ui/windows/ornate-heading",
-    "ui/menu/panel-left",
-    "ui/menu/panel-right",
-    "ui/menu/panel-middle",
-    "ui/menu/scroll-down",
-    "ui/menu/scroll-up",
-    "ui/menu/icons",
-    "ui/menu/lloyd-portrait",
-    "ui/menu/colette-portrait",
-    "ui/menu/genis-portrait",
-    "ui/menu/raine-portrait",
-    "ui/menu/sheena-portrait",
-    "ui/menu/zelos-portrait",
-    "ui/menu/presea-portrait",
-    "ui/menu/regal-portrait",
-    "ui/menu/kratos-portrait",
-    "ui/menu/sylvarant-map",
-    "ui/menu/tethealla-map",
-    "ui/windows/white-fill",
-    "ui/windows/frame-fill",
-    "ui/windows/gold-top",
-    "ui/windows/gold-bottom",
-    "ui/windows/gold-left",
-    "ui/windows/gold-right",
-    "ui/windows/gold-top-left",
-    "ui/windows/gold-top-right",
-    "ui/windows/gold-bottom-left",
-    "ui/windows/gold-bottom-right",
-    "ui/windows/gold-bottom-right-flourish",
-    "ui/windows/gold-top-left-flourish",
-    "ui/windows/gold-bottom-left-flourish",
-    "ui/windows/gold-heading",
-    "ui/cursors/gold-blade",
-    "ui/windows/cracked-stone",
-    "ui/windows/rough-stone",
-    "ui/windows/fine-grain",
-    "ui/windows/speckled",
-    "ui/windows/small-stones",
-    "ui/cursors/hand",
-];
+#[derive(Clone, Copy, PartialEq)]
+enum Opacity {
+    Texture,
+    Vertex,
+    Background,
+}
 
 struct ImageBank<'a> {
     bytes: &'a [u8],
@@ -76,77 +30,74 @@ impl<'a> ImageBank<'a> {
         Ok(dol::u32(self.bytes, 4)? as usize)
     }
 
-    fn image(&self, index: usize, name: usize, opaque: bool) -> Result<(MenuTexture, Vec<u8>)> {
-        ensure!(index < self.count()?, "missing native menu image");
-        let (width, height, mut rgba) = menu_sprites::decode_image(self.bytes, index)?;
-        if (45..50).contains(&name) {
-            for pixel in rgba.chunks_exact_mut(4) {
+    fn at(exe: &'a [u8], address: u32, length: usize) -> Result<Self> {
+        Self::new(dol::slice(exe, address, length)?)
+    }
+}
+
+#[derive(Default)]
+struct Images {
+    files: BTreeMap<String, Vec<u8>>,
+}
+
+impl Images {
+    fn extract(
+        &mut self,
+        bank: &ImageBank,
+        index: usize,
+        name: &str,
+        opacity: Opacity,
+    ) -> Result<Image> {
+        ensure!(index < bank.count()?, "missing native menu image");
+        let (width, height, mut rgba) = menu_sprites::decode_image(bank.bytes, index)?;
+        if opacity == Opacity::Background {
+            for pixel in rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
             }
         }
-        let table = dol::u32(self.bytes, 8)? as usize;
-        let descriptor = dol::u32(self.bytes, table + index * 8)? as usize;
-        let wrap = dol::u32(self.bytes, descriptor + 12)?;
+        let table = dol::u32(bank.bytes, 8)? as usize;
+        let descriptor = dol::u32(bank.bytes, table + index * 8)? as usize;
+        let wrap = dol::u32(bank.bytes, descriptor + 12)?;
         ensure!(
-            wrap == dol::u32(self.bytes, descriptor + 16)?,
+            wrap == dol::u32(bank.bytes, descriptor + 16)?,
             "mixed menu image wrap"
         );
         ensure!(wrap <= 1, "unsupported menu image wrap");
-        let path = format!("{}.ktx2", NAMES[name]);
-        Ok((
-            MenuTexture {
-                path,
-                width,
-                height,
-                repeat: wrap == 1,
-                opaque,
-            },
-            resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?,
-        ))
-    }
-}
-
-fn append(
-    exe: &[u8],
-    textures: &mut BTreeMap<usize, MenuTexture>,
-    images: &mut BTreeMap<String, Vec<u8>>,
-    address: u32,
-    length: usize,
-    indices: impl IntoIterator<Item = (usize, usize, bool)>,
-) -> Result<()> {
-    let bank = ImageBank::new(dol::slice(exe, address, length)?)?;
-    for (source, target, opaque) in indices {
-        let (texture, bytes) = bank.image(source, target, opaque)?;
-        insert(textures, images, target, texture, bytes)?;
-    }
-    Ok(())
-}
-
-fn insert(
-    textures: &mut BTreeMap<usize, MenuTexture>,
-    images: &mut BTreeMap<String, Vec<u8>>,
-    index: usize,
-    texture: MenuTexture,
-    bytes: Vec<u8>,
-) -> Result<()> {
-    ensure!(
-        textures.insert(index, texture.clone()).is_none(),
-        "duplicate menu texture slot"
-    );
-    match images.get(&texture.path) {
-        Some(existing) => ensure!(
-            existing == &bytes,
-            "conflicting shared menu image {}",
-            texture.path
-        ),
-        None => {
-            images.insert(texture.path, bytes);
+        let path = format!("{name}.ktx2");
+        let bytes = resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)?;
+        if let Some(existing) = self.files.get(&path) {
+            ensure!(existing == &bytes, "conflicting shared menu image {path}");
+        } else {
+            self.files.insert(path.clone(), bytes);
         }
+        Ok(Image {
+            image: path,
+            size: [width, height],
+            repeat: wrap == 1,
+            opaque: opacity != Opacity::Texture,
+        })
     }
-    Ok(())
+
+    fn frame(&mut self, bank: &ImageBank, style: &str) -> Result<BTreeMap<String, Image>> {
+        EDGES
+            .into_iter()
+            .enumerate()
+            .map(|(i, edge)| {
+                let path = format!("ui/windows/{style}-{}", edge.replace('_', "-"));
+                Ok((
+                    edge.to_owned(),
+                    self.extract(bank, 1 + i, &path, Opacity::Texture)?,
+                ))
+            })
+            .collect()
+    }
 }
 
-fn windows(exe: &[u8]) -> Result<[WindowArt; 3]> {
+fn windows(exe: &[u8], files: &mut Images, ornate: &ImageBank) -> Result<BTreeMap<String, Window>> {
+    use Opacity::{Texture, Vertex};
+    let gold = ImageBank::at(exe, 0x8023_6e80, 0x2500)?;
+    let white = ImageBank::at(exe, 0x8023_1720, 0x240)?;
+    let hand = ImageBank::at(exe, 0x8024_9500, 0x280)?;
     let motion = dol::slice(exe, 0x8035_d8a8, 16)?;
     let float = |at| -> Result<f32> {
         let value = f32::from_bits(dol::u32(motion, at)?);
@@ -162,45 +113,62 @@ fn windows(exe: &[u8]) -> Result<[WindowArt; 3]> {
             scale * if mode == 0 { 2. } else { 1. } / divisor,
         ])
     };
-    let patterns = |fill| std::array::from_fn(|index| if index == 5 { fill } else { 45 + index });
-    Ok([
-        WindowArt {
-            patterns: patterns(30),
+    let window = |fill, mode, outset| -> Result<Window> {
+        Ok(Window {
+            fill,
+            patterns: None,
+            frame: None,
             heading: None,
-            cursor: Some(50),
-            cursor_motion: motion(0)?,
-            slices: None,
-            outset: 4,
+            cursor: None,
+            cursor_motion: motion(mode)?,
+            outset,
             flourish_outset: [0; 2],
             foot_outset: 0,
             left_joins: [0; 2],
             left_strip: [0; 2],
-        },
-        WindowArt {
-            patterns: patterns(0),
-            heading: Some(12),
-            cursor: None,
-            cursor_motion: motion(1)?,
-            slices: Some(std::array::from_fn(|index| index)),
-            outset: 3,
-            flourish_outset: [7, 17],
-            foot_outset: 3,
-            left_joins: [49, 37],
-            left_strip: [55, 37],
-        },
-        WindowArt {
-            patterns: patterns(31),
-            heading: Some(43),
-            cursor: Some(44),
-            cursor_motion: motion(1)?,
-            slices: Some(std::array::from_fn(|index| 31 + index)),
-            outset: 4,
-            flourish_outset: [8, 4],
-            foot_outset: 8,
-            left_joins: [48, 32],
-            left_strip: [68, 24],
-        },
-    ])
+        })
+    };
+    Ok(STYLES
+        .into_iter()
+        .map(str::to_owned)
+        .zip([
+            Window {
+                cursor: Some(files.extract(&hand, 0, "ui/cursors/hand", Texture)?),
+                ..window(
+                    files.extract(&white, 0, "ui/windows/white-fill", Vertex)?,
+                    0,
+                    4,
+                )?
+            },
+            Window {
+                frame: Some(files.frame(ornate, "ornate")?),
+                heading: Some(files.extract(ornate, 12, "ui/windows/ornate-heading", Texture)?),
+                flourish_outset: [7, 17],
+                foot_outset: 3,
+                left_joins: [49, 37],
+                left_strip: [55, 37],
+                ..window(
+                    files.extract(ornate, 0, "ui/windows/frame-fill", Vertex)?,
+                    1,
+                    3,
+                )?
+            },
+            Window {
+                frame: Some(files.frame(&gold, "gold")?),
+                heading: Some(files.extract(&gold, 12, "ui/windows/gold-heading", Texture)?),
+                cursor: Some(files.extract(&gold, 13, "ui/cursors/gold-blade", Texture)?),
+                flourish_outset: [8, 4],
+                foot_outset: 8,
+                left_joins: [48, 32],
+                left_strip: [68, 24],
+                ..window(
+                    files.extract(&gold, 0, "ui/windows/frame-fill", Vertex)?,
+                    1,
+                    4,
+                )?
+            },
+        ])
+        .collect())
 }
 
 fn color_rows<const ROWS: usize, const COLUMNS: usize>(
@@ -218,45 +186,26 @@ fn color_rows<const ROWS: usize, const COLUMNS: usize>(
         .collect())
 }
 
-fn character_names(exe: &[u8]) -> Result<Vec<String>> {
-    dol::slice(exe, 0x801f_9fc8, 9 * 280)?
-        .chunks_exact(280)
-        .map(|row| {
-            let end = row[..13]
-                .iter()
-                .position(|&byte| byte == 0)
-                .context("unterminated native character name")?;
-            let (name, _, invalid) = encoding_rs::SHIFT_JIS.decode(&row[..end]);
-            ensure!(!invalid, "invalid native character name");
-            Ok(name.into_owned())
-        })
-        .collect()
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
+    cook_with_menu(extracted, library, menu_sprites::read(extracted)?)
 }
 
-fn prepare(extracted: &Path) -> Result<(MenuArt, BTreeMap<String, Vec<u8>>)> {
+pub(crate) fn cook_with_menu(
+    extracted: &Path,
+    library: &Path,
+    menu: menu_sprites::MenuSource,
+) -> Result<()> {
+    let menu_sprites::MenuSource {
+        exe,
+        rects,
+        atlas,
+        pixels,
+    } = menu;
     let disc = extracted.join("disc1");
-    let exe = fs::read(disc.join("sys/main.dol"))?;
-    let mut textures = BTreeMap::new();
-    let mut images = BTreeMap::new();
-    append(
-        &exe,
-        &mut textures,
-        &mut images,
-        0x8023_4260,
-        0x2c20,
-        (0..16).map(|i| (i, i, i == 0)),
-    )?;
-    append(
-        &exe,
-        &mut textures,
-        &mut images,
-        0x8024_9780,
-        0x16a0,
-        (2..4).map(|i| (i, i + 14, false)),
-    )?;
-    let (atlas, mut sprites, bytes) = menu_sprites::sprites(extracted, &exe)?;
-    insert(&mut textures, &mut images, 18, atlas, bytes)?;
-
+    let mut output = Images::default();
+    let ornate = ImageBank::at(&exe, 0x8023_4260, 0x2c20)?;
+    let symbols = ImageBank::at(&exe, 0x8024_9780, 0x16a0)?;
+    let maps = ImageBank::at(&exe, 0x8024_e2a0, 0x1b0e0)?;
     let declaration = text::string(&exe, 0x8019_9dbc)?;
     let path = declaration.trim_start_matches('/');
     resonance_content::validate_asset_path(path)?;
@@ -267,58 +216,101 @@ fn prepare(extracted: &Path) -> Result<(MenuArt, BTreeMap<String, Vec<u8>>)> {
     let portraits = compression::cabinet(&fs::read(disc.join("files/FIELD/s.z"))?)?;
     let bank = ImageBank::new(&portraits)?;
     ensure!(bank.count()? == 9, "unexpected status portrait count");
-    for i in 0..9 {
-        let (texture, bytes) = bank.image(i, 19 + i, false)?;
-        insert(&mut textures, &mut images, 19 + i, texture, bytes)?;
-    }
-    append(
-        &exe,
-        &mut textures,
-        &mut images,
-        0x8024_e2a0,
-        0x1b0e0,
-        (0..2).map(|i| (i, 28 + i, false)),
-    )?;
-    for (address, length, first, count, opaque) in [
-        (0x8023_1720, 0x240, 30, 1, 1),
-        (0x8023_6e80, 0x2500, 31, 14, 1),
-        (0x8023_1960, 0x2900, 45, 5, 5),
-        (0x8024_9500, 0x280, 50, 1, 0),
+    let [width, height] = atlas.size;
+    output.files.insert(
+        atlas.image.clone(),
+        resonance_asset_writer::gpu::encode_rgba8(width, height, &pixels)?,
+    );
+    let mut images = BTreeMap::from([("icons".to_owned(), atlas)]);
+    for (bank, first, roles) in [
+        (&ornate, 13, &IMAGES[..3]),
+        (&symbols, 2, &IMAGES[3..5]),
+        (&bank, 0, &IMAGES[6..15]),
+        (&maps, 0, &IMAGES[15..]),
     ] {
-        append(
-            &exe,
-            &mut textures,
-            &mut images,
-            address,
-            length,
-            (0..count).map(|i| (i, first + i, i < opaque)),
-        )?;
+        for (i, &role) in roles.iter().enumerate() {
+            let name = format!("ui/menu/{}", role.replace('_', "-"));
+            images.insert(
+                role.to_owned(),
+                output.extract(bank, first + i, &name, Opacity::Texture)?,
+            );
+        }
     }
-
-    sprites.number_colors = color_rows::<18, 2>(&exe, 0x801a_bf74)?;
-    sprites.bar_colors = color_rows::<3, 4>(&exe, 0x801a_bf44)?;
-    sprites.names = character_names(&exe)?;
-    let item_names = Mappings::new(
-        ItemId::ALL
-            .iter()
-            .filter_map(|id| id.resource_name().map(|name| (id.value(), name.to_owned())))
-            .collect(),
-    )?;
-    sprites.name_catalogue(Sprite::ItemImages, &item_names)?;
-    let recipes: Mappings = serde_json::from_str(include_str!("recipe-names.json"))?;
-    sprites.name_catalogue(Sprite::Recipes, &recipes)?;
-    sprites.use_character_defaults(&character_names(&exe)?)?;
-
+    let backgrounds = ImageBank::at(&exe, 0x8023_1960, 0x2900)?;
+    let mut patterns = Vec::new();
+    for (i, name) in [
+        "cracked-stone",
+        "rough-stone",
+        "fine-grain",
+        "speckled",
+        "small-stones",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        patterns.push(output.extract(
+            &backgrounds,
+            i,
+            &format!("ui/windows/{name}"),
+            Opacity::Background,
+        )?);
+    }
+    ensure!(
+        rects[&Sprite::ItemImages].len() == ItemId::ALL.len()
+            && rects[&Sprite::Recipes].len() == RecipeId::ALL.len(),
+        "incomplete native menu icon banks"
+    );
+    let mut sprites = SpriteDocument::default();
+    for (group, values) in rects {
+        let rects = match group {
+            Sprite::ItemImages | Sprite::Recipes => continue,
+            Sprite::Leader | Sprite::Numbers => {
+                let [rect] = values.as_slice() else {
+                    anyhow::bail!("expected one {group:?} sprite")
+                };
+                Rectangles::Single(*rect)
+            }
+            _ => {
+                let names = roles(group);
+                ensure!(
+                    names.len() == values.len(),
+                    "incomplete menu sprite group {group:?}"
+                );
+                Rectangles::Named(names.into_iter().zip(values).collect())
+            }
+        };
+        sprites.rects.insert(group, rects);
+    }
     let original = dol::slice(&exe, 0x8021_9cf8, 48)?;
     let colors = &original[16..44];
     let rgba = |at| colors[at..at + 4].try_into().unwrap();
-    let palette = dol::slice(&exe, 0x8026_bdd0, 44)?
-        .chunks_exact(4)
-        .map(|row| row.try_into().unwrap())
+    let palette: BTreeMap<String, [u8; 4]> = COLORS
+        .iter()
+        .zip(dol::slice(&exe, 0x8026_bdd0, 44)?.as_chunks::<4>().0)
+        .map(|(&name, row)| (name.into(), *row))
         .collect();
-    let art = MenuArt {
-        textures,
-        windows: windows(&exe)?.into_iter().enumerate().collect(),
+    for (&name, gradient) in NUMBER_COLORS
+        .iter()
+        .zip(color_rows::<18, 2>(&exe, 0x801a_bf74)?)
+    {
+        if palette
+            .get(name)
+            .is_none_or(|color| gradient != [*color; 2])
+        {
+            sprites
+                .number_colors
+                .insert(name.into(), Gradient::from(gradient));
+        }
+    }
+    sprites.bar_colors = BARS
+        .iter()
+        .zip(color_rows::<3, 4>(&exe, 0x801a_bf44)?)
+        .map(|(&role, color)| (role.into(), color))
+        .collect();
+    let art = Definition {
+        images,
+        patterns,
+        windows: windows(&exe, &mut output, &ornate)?,
         fill: rgba(0),
         popup_fill: rgba(12),
         shade: [rgba(16), rgba(20)],
@@ -326,16 +318,9 @@ fn prepare(extracted: &Path) -> Result<(MenuArt, BTreeMap<String, Vec<u8>>)> {
         labels: menu_ui_labels::menu_labels(&exe)?,
         sprites,
     };
-    art.validate(528)?;
-    Ok((art, images))
-}
-
-pub fn cook_menu_art(extracted: &Path, library: &Path) -> Result<()> {
-    let (art, images) = prepare(extracted)?;
-    for (relative, bytes) in images {
-        crate::output::write(&library.join(&relative), &bytes)?;
+    resonance_content::menu::document::validate_labels(&art.labels)?;
+    for (relative, bytes) in output.files {
+        crate::output::write(&library.join(relative), &bytes)?;
     }
-    let document = library.join("ui/menu.json");
-    crate::output::json(&document, &art)?;
-    Ok(())
+    crate::output::json(&library.join("ui/menu.jsonc"), &art)
 }

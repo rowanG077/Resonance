@@ -5,22 +5,39 @@ use std::io::{Seek, SeekFrom};
 fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata() -> Result<()> {
     let fixture = Fixture::new();
     fixture.write(
-        "base/audio/music/mappings.json",
-        br#"{"1":"shared-song.flac","2":"shared-song.flac"}"#,
+        "base/bindings/music.jsonc",
+        br#"{"1":"audio/music/shared-song","2":"audio/music/shared-song"}"#,
     );
-    fixture.write("base/audio/music/shared-song.flac", b"base recording");
-    fixture.write("mod/audio/music/shared-song.flac", b"first mod recording");
+    fixture.write(
+        "base/audio/music/shared-song/music.jsonc",
+        br#"{"file":"audio/music/shared-song/music.flac"}"#,
+    );
+    fixture.write("base/audio/music/shared-song/music.flac", b"base recording");
+    fixture.write(
+        "mod/audio/music/shared-song/music.flac",
+        b"first mod recording",
+    );
     let library = fixture.open(&["mod"])?;
     let mut snapshot = library.snapshot();
-    let first = snapshot.resolve(crate::music::MAPPINGS, 1, None)?;
-    let other = snapshot.resolve(crate::music::MAPPINGS, 2, None)?;
-    assert_eq!(first, other);
+    let bindings = snapshot
+        .document::<crate::resources::NativeBindings<crate::music::Definition>>(
+            crate::field_audio::document::MUSIC,
+        )?
+        .clone();
+    let first_key = bindings.target(1)?;
+    let other_key = bindings.target(2)?;
+    assert_eq!(first_key, other_key);
+    let first = snapshot.capture_resource(first_key)?.file;
+    let other = snapshot.capture_resource(other_key)?.file;
     let mut captured = crate::music::capture(&mut snapshot, &first, &|| false)?;
     assert!(!snapshot.contains_key(&first));
     fixture.write("mod/replacement.flac", b"second mod recording");
     fs::rename(
         fixture.0.path().join("mod/replacement.flac"),
-        fixture.0.path().join("mod/audio/music/shared-song.flac"),
+        fixture
+            .0
+            .path()
+            .join("mod/audio/music/shared-song/music.flac"),
     )?;
     let mut repeated = crate::music::capture(&mut snapshot, &other, &|| false)?;
     let mut bytes = Vec::new();
@@ -50,33 +67,33 @@ fn shared_music_capture_pins_mod_streams_and_reads_only_small_playback_metadata(
 #[test]
 fn intermediate_runtime_views_keep_the_same_snapshot_while_dependencies_expand() -> Result<()> {
     let fixture = Fixture::new();
-    fixture.write("base/battle/rules.json", b"first rules");
-    fixture.write("base/battle/cue.json", b"selected cue");
+    fixture.write("base/battle/rules.bin", b"first rules");
+    fixture.write("base/battle/cue.bin", b"selected cue");
     let library = fixture.open(&[])?;
     let mut snapshot = library.snapshot();
-    snapshot.read("battle/rules.json", 128)?;
+    snapshot.read("battle/rules.bin", 128)?;
 
     let first = crate::prepared::Files::capture_snapshot(
         &snapshot,
         || false,
         crate::diagnostics::Diagnostics::new(true),
     )?;
-    fixture.write("base/battle/rules.json", b"next generation");
-    snapshot.read("battle/cue.json", 128)?;
+    fixture.write("base/battle/rules.bin", b"next generation");
+    snapshot.read("battle/cue.bin", 128)?;
     let final_view = crate::prepared::Files::from_snapshot(
         snapshot,
         || false,
         crate::diagnostics::Diagnostics::new(true),
     )?;
-    assert!(!first.contains_key("battle/cue.json"));
-    assert_eq!(&*final_view.read("battle/cue.json")?, b"selected cue");
-    assert_eq!(&*final_view.read("battle/rules.json")?, b"first rules");
+    assert!(!first.contains_key("battle/cue.bin"));
+    assert_eq!(&*final_view.read("battle/cue.bin")?, b"selected cue");
+    assert_eq!(&*final_view.read("battle/rules.bin")?, b"first rules");
     assert!(Arc::ptr_eq(
-        &first.read("battle/rules.json")?,
-        &final_view.read("battle/rules.json")?
+        &first.read("battle/rules.bin")?,
+        &final_view.read("battle/rules.bin")?
     ));
     assert_eq!(
-        &*library.snapshot().read("battle/rules.json", 128)?,
+        &*library.snapshot().read("battle/rules.bin", 128)?,
         b"next generation"
     );
     Ok(())

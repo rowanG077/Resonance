@@ -1,5 +1,6 @@
 //! Decode the shared party action directory into native attack events.
 use crate::battle_party_native::{float, half, member, signed, vector, word};
+use TechniqueId::*;
 use anyhow::{Context, Result, ensure};
 use resonance_content::battle_action::WeaponSlot;
 use resonance_content::{
@@ -10,8 +11,14 @@ use resonance_content::{
     battle_scene::SceneAction,
 };
 use std::collections::BTreeMap;
+use symphonia_constants::{FIRST_SPELL_ACTION, PartyCharacterId, TechniqueId};
 
-pub(crate) fn read(usual: &[u8], module: &crate::rel::Rel) -> Result<Catalogue> {
+pub(crate) fn read(
+    usual: &[u8],
+    module: &crate::rel::Rel,
+    exe: &[u8],
+    actions: &crate::techniques::NativeActions,
+) -> Result<Catalogue> {
     let directory = member(usual, 8)?;
     let count = word(directory, 0)? as usize;
     ensure!(
@@ -23,10 +30,17 @@ pub(crate) fn read(usual: &[u8], module: &crate::rel::Rel) -> Result<Catalogue> 
         .collect::<Result<Vec<_>>>()?;
     let mut members = BTreeMap::new();
     for (id, &start) in offsets.iter().enumerate() {
+        let id = id.try_into().context("common action ID exceeds limit")?;
         if start == 0 || start == directory.len() {
+            members.insert(
+                id,
+                Member {
+                    variants: BTreeMap::new(),
+                    unsupported_reason: Some("native common action directory slot is empty".into()),
+                },
+            );
             continue;
         }
-        let id = id.try_into().context("common action ID exceeds limit")?;
         let result = (|| {
             ensure!(start >= 4 + count * 4, "invalid common action offset");
             let end = offsets
@@ -50,7 +64,13 @@ pub(crate) fn read(usual: &[u8], module: &crate::rel::Rel) -> Result<Catalogue> 
                 if half(bytes, 16 + variant * 28)? == 0 {
                     continue;
                 }
-                let prepared = prepare(id, variant, bytes, usual, module);
+                let prepared = prepare(
+                    actions.primary.get(&id).copied(),
+                    variant,
+                    bytes,
+                    usual,
+                    module,
+                );
                 variants.insert(
                     variant
                         .try_into()
@@ -77,78 +97,70 @@ pub(crate) fn read(usual: &[u8], module: &crate::rel::Rel) -> Result<Catalogue> 
             },
         );
     }
-    let mut bindings: BTreeMap<u16, BTreeMap<u8, Binding>> = [
-        1, 2, 4, 6, 10, 11, 12, 13, 17, 20, 35, 40, 45, 207, 208, 209, 210, 223,
-    ]
-    .into_iter()
-    .map(|catalogue| {
-        let (member, characters): (_, &[(u8, u8)]) = match catalogue {
-            207 => (1, &[(6, 1), (9, 2)]),
-            208 => (2, &[(6, 1), (9, 2)]),
-            209 => (4, &[(6, 1), (9, 2)]),
-            210 => (10, &[(9, 2)]),
-            223 => (43, &[(2, 0)]),
-            id @ (35 | 40 | 45) => (id, &[(2, 0)]),
-            id => (id, &[(1, 0)]),
-        };
-        let characters = characters
-            .iter()
-            .map(|&(character, variant)| (character, Binding { member, variant }))
-            .collect();
-        (catalogue, characters)
-    })
-    .collect();
-    // Catalogue identities and track ownership are separate from physical member IDs.
-    let mut bind = |catalogue, member, character, variant| {
-        bindings
-            .entry(catalogue)
-            .or_default()
-            .insert(character, Binding { member, variant });
-    };
-    for id in [
-        3, 5, 7, 8, 9, 14, 15, 16, 18, 19, 21, 22, 23, 24, 25, 26, 27, 28, 29,
-    ] {
-        bind(id, id, 1, 0);
-    }
-    bind(228, 140, 1, 0);
-    bind(224, 44, 2, 0);
-    bind(43, 138, 2, 0);
-    bind(44, 139, 2, 0);
-    for (catalogue, member) in [(210, 10), (211, 11), (212, 12)] {
-        bind(catalogue, member, 6, 1);
-        bind(catalogue, member, 9, 2);
-    }
-    for (catalogue, member) in (145..=151).zip(81..=87) {
-        bind(catalogue, member, 6, 0);
-        bind(catalogue, member, 9, 1);
-    }
-    for id in [36, 37, 38, 39, 41, 42, 46, 48, 50, 52] {
-        bind(id, id, 2, 0);
-    }
-    for (catalogue, member) in (125..=136)
-        .zip(62..=73)
-        .chain([(140, 77), (141, 78), (143, 80)])
-    {
-        bind(catalogue, member, 5, 0);
-    }
-    for (catalogue, member) in (154..=175).zip(90..=111) {
-        bind(catalogue, member, 7, 0);
-    }
-    for (catalogue, member) in (176..=191).zip(112..=127).chain((195..=201).zip(131..=137)) {
-        bind(catalogue, member, 8, 0);
+    // Each character's learning list gives the catalogue rows they own.
+    // The row selects the common action, never the character's variant.
+    let mut bindings: BTreeMap<u16, BTreeMap<u8, Binding>> = BTreeMap::new();
+    for list in crate::techniques::learning_lists(exe)? {
+        let (owner, techniques) = list?;
+        for &row in techniques {
+            let id = TechniqueId::try_from(u16::from(row))?;
+            let member = *actions
+                .selectors
+                .get(&id)
+                .context("missing martial selector")?;
+            if member >= FIRST_SPELL_ACTION
+                || matches!(
+                    id,
+                    // Guards have a single shared track. Other excluded rows have
+                    // no supported party execution, even if a directory slot exists.
+                    Guardian
+                        | DamageGuard
+                        | ForceField
+                        | GuardianSeal
+                        | EarthlyProtection
+                        | Bastion
+                        | FinalJustice
+                        | SonicBurst
+                        | AuroraSlash
+                        | HolyGuardian
+                        | ListraColette47
+                        | ListraColette49
+                        | GrandFall
+                        | MirageSaber
+                        | DancingSickles
+                        | FinalFury
+                        | SpiritOfTheEarth
+                        | EternalChaos
+                )
+            {
+                continue;
+            }
+            let variant = match owner {
+                PartyCharacterId::Zelos | PartyCharacterId::Kratos => {
+                    // Tracks shared with Lloyd put his variant before both knights.
+                    let shared = actions.primary[&member] != id;
+                    u8::from(shared) + u8::from(owner == PartyCharacterId::Kratos)
+                }
+                _ => 0,
+            };
+            bindings
+                .entry(id.raw())
+                .or_default()
+                .insert(owner.raw(), Binding { member, variant });
+        }
     }
     Ok(Catalogue { members, bindings })
 }
 
 fn prepare(
-    id: u16,
+    id: Option<TechniqueId>,
     variant: usize,
     bytes: &[u8],
     usual: &[u8],
     module: &crate::rel::Rel,
 ) -> Result<Attack> {
     let mut action = attack(id, variant, bytes, false)
-        .with_context(|| format!("martial action {id}, variant {variant}"))?;
+        .with_context(|| format!("martial action {id:?}, variant {variant}"))?;
     let projectiles = member(usual, 7)?;
     const PROJECTILE_BYTES: usize = 400;
     for (_, event) in &mut action.events {
@@ -169,30 +181,33 @@ fn prepare(
             .get(GRAVE_BLADE_PROJECTILE * PROJECTILE_BYTES + 0x13)
             .context("missing Grave Blade recoil")?;
     }
-    if matches!(id, 40..=42) {
+    if let Some(id @ (PowHammer | PowPowHammer | HammerRain)) = id {
         action.hammer = Some(hammer(id, usual, module, bytes, &action)?);
     }
-    if matches!(id, 43 | 44) {
+    if let Some(id @ (ItemThief | ItemRover)) = id {
         action.steal = Some(steal(id, usual, module, bytes, &action)?);
     }
     use resonance_content::battle_projectile::DamageKind;
     let template_hits: &[(u8, usize)] = match id {
-        37 => &[(0, 6)],
-        39 => &[(0, 11)],
-        50 => &[(0, 25), (1, 4)],
-        52 => &[(0, 13), (1, 24)],
-        64 | 67 | 70 => &[(1, 12)],
-        90..=93 | 106 | 107 => &[(0, 9)],
-        123 => &[(1, 16)],
-        138 | 139 => &[(0, 10), (1, 4)],
+        Some(TripleRayThrust) => &[(0, 6)],
+        Some(TripleRaySatellite) => &[(0, 11)],
+        Some(GrandChariot) => &[(0, 25), (1, 4)],
+        Some(StardustCross) => &[(0, 13), (1, 24)],
+        Some(PowerSealPinion | SerpentSealPinion | MirageSealPinion) => &[(1, 12)],
+        Some(
+            Destruction | DeadlyDestruction | InfiniteDestruction | FieryDestruction
+            | FieryInfliction | EternalDamnation,
+        ) => &[(0, 9)],
+        Some(EagleFall) => &[(1, 16)],
+        Some(ParaBall | TorrentialParaBall) => &[(0, 10), (1, 4)],
         _ => &[],
     };
     let callback_recoils: &[(u8, u8)] = match id {
-        80 => &[(0, 13), (1, 7)],
-        85 => &[(1, 1)],
-        87 => &[(1, 8)],
-        93 => &[(0, 10)],
-        140 => &[(0, 10), (1, 12), (2, 7), (3, 17)],
+        Some(CycloneSeal) => &[(0, 13), (1, 7)],
+        Some(LightningBlade) => &[(1, 1)],
+        Some(SLightningBlade) => &[(1, 8)],
+        Some(FieryDestruction) => &[(0, 10)],
+        Some(FalconsCrest) => &[(0, 10), (1, 12), (2, 7), (3, 17)],
         _ => &[],
     };
     if !template_hits.is_empty() || !callback_recoils.is_empty() {
@@ -224,7 +239,12 @@ fn prepare(
     Ok(action)
 }
 
-fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<Attack> {
+fn attack(
+    id: Option<TechniqueId>,
+    variant: usize,
+    bytes: &[u8],
+    steal_success: bool,
+) -> Result<Attack> {
     let offsets = [
         word(bytes, 0)?,
         word(bytes, 4)?,
@@ -254,12 +274,29 @@ fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<
         .and_then(|rows| rows.get(variant * VARIANT_BYTES..(variant + 1) * VARIANT_BYTES))
         .context("missing martial variant")?;
     let mut events = Vec::new();
-    let mut pose_sequence = matches!(id, 114..=117 | 131 | 133 | 138..=140).then(Vec::new);
+    let mut pose_sequence = matches!(
+        id,
+        Some(
+            TripleKick
+                | Wolverine
+                | HeelKick
+                | DragonFang
+                | TripleRageKick
+                | CrescentDarkMoon
+                | ParaBall
+                | TorrentialParaBall
+                | FalconsCrest
+        )
+    )
+    .then(Vec::new);
     let mut holds = Vec::new();
     let mut finish_pose = None;
     let mut cursor = word(row, 20)? as usize * 12;
     if steal_success {
-        ensure!(matches!(id, 43 | 44), "unexpected alternate steal track");
+        ensure!(
+            matches!(id, Some(ItemThief | ItemRover)),
+            "unexpected alternate steal track"
+        );
         // The opening blend already elapsed before this branch is selected.
         holds.push((
             0,
@@ -436,10 +473,7 @@ fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<
                 }
                 27 => {
                     ensure!(operand(6)? == 2, "unsupported martial voice priority");
-                    (
-                        Event::Voice(crate::battle_party_native::sound(operand(4)?)),
-                        8,
-                    )
+                    (Event::Voice(crate::battle_audio::voice(operand(4)?)), 8)
                 }
                 28 => {
                     ensure!(operand(6)? == 0, "unsupported martial sound mode");
@@ -464,7 +498,7 @@ fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<
                         10,
                     )
                 }
-                40 if id == 137 => (Event::Turn(f32::from(operand(4)? as i16) / 10.), 6),
+                40 if id == Some(Mirage) => (Event::Turn(f32::from(operand(4)? as i16) / 10.), 6),
                 opcode => anyhow::bail!("martial command {opcode} is not prepared"),
             };
             events.push((at, event));
@@ -575,7 +609,7 @@ fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<
         flight,
         hammer: None,
         steal: None,
-        fierce_fang: if id == 4 {
+        fierce_fang: if id == Some(FierceDemonFangLloyd) {
             let hit = |index, recoil| {
                 crate::battle_party_native::hit_rule(
                     rules,
@@ -590,7 +624,7 @@ fn attack(id: u16, variant: usize, bytes: &[u8], steal_success: bool) -> Result<
         } else {
             None
         },
-        hurricane_hit: if id == 11 {
+        hurricane_hit: if id == Some(HurricaneThrustLloyd) {
             Some(crate::battle_party_native::hit_rule(
                 rules,
                 1,
@@ -653,7 +687,7 @@ pub(crate) fn projectile_hit(
 }
 
 fn hammer(
-    id: u16,
+    id: TechniqueId,
     usual: &[u8],
     module: &crate::rel::Rel,
     bytes: &[u8],
@@ -663,7 +697,7 @@ fn hammer(
     let start = word(bytes, 0)? as usize;
     let end = word(bytes, 4)? as usize;
     let all_rules = bytes.get(start..end).context("missing hammer hits")?;
-    let rules = if id == 42 {
+    let rules = if id == HammerRain {
         all_rules.get(28..).context("missing hammer ring hits")?
     } else {
         all_rules
@@ -678,8 +712,8 @@ fn hammer(
     let impact_effect = u16::from(rules[22]);
     let impact_sound = half(rules, 16)?;
     let pattern = match id {
-        40 => {
-            let alternate = attack(40, 1, bytes, false)?;
+        PowHammer => {
+            let alternate = attack(Some(id), 1, bytes, false)?;
             ensure!(
                 (
                     primary.duration,
@@ -699,7 +733,7 @@ fn hammer(
                 alternate_events: alternate.events,
             }
         }
-        41 => {
+        PowPowHammer => {
             let data = module.tail(4, 0x4018)?;
             HammerPattern::Volley {
                 offset: vector(data, 0)?,
@@ -707,7 +741,7 @@ fn hammer(
                 jitter: float(data, 16)?,
             }
         }
-        42 => {
+        HammerRain => {
             let data = module.tail(4, 0x31f0)?;
             HammerPattern::Ring {
                 offset: vector(data, 0)?,
@@ -730,7 +764,9 @@ fn hammer(
         _ => unreachable!("hammer action ID"),
     };
     let hits = rules
-        .chunks_exact(28)
+        .as_chunks::<28>()
+        .0
+        .iter()
         .map(|source| {
             const EFFECT_ON_GUARD: u16 = 0x0800;
             let flags = half(source, 0)?;
@@ -778,13 +814,13 @@ fn following_stream(
 }
 
 fn steal(
-    id: u16,
+    id: TechniqueId,
     usual: &[u8],
     module: &crate::rel::Rel,
     bytes: &[u8],
     primary: &Attack,
 ) -> Result<resonance_content::battle_martial::Steal> {
-    let success = attack(id, 0, bytes, true)?;
+    let success = attack(Some(id), 0, bytes, true)?;
     let opening_blend = primary
         .events
         .iter()

@@ -60,6 +60,7 @@ fn reset_input(world: &mut World) {
 }
 
 fn retire_session(world: &mut World) {
+    crate::overworld::warm::Candidate::abort(world);
     if let Some(mut session) = world.remove_resource::<new_game::Session>() {
         session.events_mut().cancel();
     }
@@ -122,6 +123,7 @@ fn return_to_title(world: &mut World, load: bool) -> Result<()> {
     if let Some(events) = events {
         world.insert_resource(Events(events));
     }
+    crate::scene::resume_title(world);
     let entities: Vec<_> = world
         .query_filtered::<Entity, Or<(With<crate::TitleQuad>, With<crate::scene::PartRoot>)>>()
         .iter(world)
@@ -288,18 +290,26 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    #[ignore = "requires RESONANCE_TEST_ASSETS and extracted discs; publishes a named library and uses no window or audio device"]
+    #[ignore = "requires RESONANCE_TEST_ASSETS; runs with edited game-over text and no output devices"]
     fn game_over_load_and_quit_restore_the_title_and_release_the_field() -> Result<()> {
-        use resonance_content::{diagnostics::Diagnostics, game_over::document};
-        let work = crate::test_support::named_opening_fixture()?;
-        let root = work.path();
-        let path = root.join(document::PATH);
-        let mut edited: resonance_content::game_over::Art =
-            serde_json::from_slice(&fs::read(&path)?)?;
+        use resonance_content::{
+            diagnostics::Diagnostics,
+            game_over::{Art, document},
+            library::Library,
+            session,
+        };
+        let root = crate::test_support::installed_assets()?;
+        let mut edited = Library::open(&root, &[])?
+            .document::<Art>(document::PATH)?
+            .clone();
+        let layer = tempfile::tempdir()?;
+        let path = layer.path().join(document::PATH);
+        fs::create_dir_all(path.parent().unwrap())?;
         edited.caption = "Try again?".into();
         edited.choices = ["Load a save".into(), "Back to title".into()];
         fs::write(path, serde_json::to_vec_pretty(&edited)?)?;
-        let mut snapshot = resonance_content::library::Library::open(root, &[])?.snapshot();
+        let library = Library::open_paths(&root, &[layer.path().to_owned()])?;
+        let mut snapshot = library.snapshot();
         let (title, _) = resonance_content::startup::capture(&mut snapshot, false, &|| false)?;
         let title_art = title.artwork;
         resonance_content::preparation::ui(&mut snapshot, &Diagnostics::new(true), &|| false)?;
@@ -361,8 +371,20 @@ mod tests {
                 Visibility::Inherited,
             ))
             .id();
+        let title_mesh = world.spawn((ChildOf(title), Mesh3d::default())).id();
+        let start = &library
+            .document::<session::PartyRules>(session::PARTY_RULES)?
+            .initial
+            .start_field;
+        let opening = Arc::new(new_game::FieldPackage::capture(
+            &library,
+            start,
+            &mut Default::default(),
+            || false,
+            Default::default(),
+        )?);
         for selected in [0, 1] {
-            let session = new_game::Session::load(root)?;
+            let session = new_game::Session::load_prepared(opening.clone(), None, None)?;
             let data =
                 resonance_game::game_over::Assets::from_prepared(session.files().as_ref().clone())?;
             let _prepared = (
@@ -374,6 +396,7 @@ mod tests {
                     .load::<Image>(data.art.background.path),
             );
             new_game::activate(world, session);
+            assert!(world.get::<Mesh3d>(title_mesh).is_none());
             world
                 .resource_mut::<Assets<TitleOutput>>()
                 .get_mut(&output)
@@ -418,6 +441,7 @@ mod tests {
                 Vec4::X
             );
             assert!(!world.contains_resource::<GameOver>());
+            assert!(world.get::<Mesh3d>(title_mesh).is_some());
             assert!(Arc::ptr_eq(
                 world
                     .resource::<crate::loading::Resident>()

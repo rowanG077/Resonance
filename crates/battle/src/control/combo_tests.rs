@@ -314,10 +314,13 @@ fn chained_normal_accepts_technique_after_its_first_pose_and_chains_families() -
     battle.step(BattleInput::default())?;
     let normal = actor_sequence(&battle).0;
     assert_eq!(actor_sequence(&battle).1.age, 0);
-    for (attack, technique) in [(true, false), (false, true)] {
-        let mut early = battle.clone();
-        early.step(player_buttons(attack, technique, false, [0; 2]))?;
-        assert!(early.runtime[0].combo.buffered.is_none());
+    for percent in [0, 100] {
+        for (attack, technique) in [(true, false), (false, true)] {
+            let mut early = battle.clone();
+            early.actors[0].haste = crate::ActionRate::new(percent, 1);
+            early.step(player_buttons(attack, technique, false, [0; 2]))?;
+            assert!(early.runtime[0].combo.buffered.is_none());
+        }
     }
     let entry = battle.actors[0].position;
     battle.actors[0].movement.forward = 2.;
@@ -657,16 +660,13 @@ fn add_chain_learning(
     seed: u64,
     current: &[u16],
 ) -> Result<PreparedBattle> {
-    let mut table = resonance_content::arte::Catalogue {
-        definitions: vec![Default::default(); 35],
-        learning: vec![vec![1, 34]],
-    };
-    table.definitions[1].required_level = 1;
-    table.definitions[1].learning.technical_successor = Some(34);
-    table.definitions[34].required_level = 1;
-    table.definitions[34].learning.parent = Some(1);
-    table.definitions[34].learning.parent_uses = 50;
-    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table));
+    let mut table = crate::tests::learning_catalogue(35, &[1, 34]);
+    table.rules[1].required_level = 1;
+    table.rules[1].learning.technical_successor = Some(crate::tests::arte_key(34));
+    table.rules[34].required_level = 1;
+    table.rules[34].learning.parent = Some(crate::tests::arte_key(1));
+    table.rules[34].learning.parent_uses = 50;
+    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?;
     prepared.random_seed = seed;
     Arc::make_mut(prepared.resources.actor_setup[0].control.as_mut().unwrap()).shortcuts =
         [None; 4];
@@ -679,7 +679,7 @@ fn add_chain_learning(
     prepared.with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
         actor: ActorId(0),
         member: catalogue.prepare_member(crate::learning::LearningEntry {
-            character: crate::Character::Lloyd,
+            character: crate::tests::learning_owner(),
             level: 1,
             balance: 0,
             story_unlocked: true,

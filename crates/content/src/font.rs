@@ -1,5 +1,5 @@
 //! Cooked bitmap glyphs and advances; no executable lookup tables at runtime.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 mod dialogue;
@@ -33,13 +33,35 @@ impl TextSpan {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, symphonia_script::AssetSchema)]
+#[asset_schema(as = "document::Definition")]
 pub struct BitmapFont {
     pub texture: String,
     pub width: u32,
     pub height: u32,
     pub line_height: u32,
     pub glyphs: BTreeMap<char, Glyph>,
+}
+
+pub type Key = crate::resources::Key<BitmapFont>;
+
+impl Key {
+    pub fn from_entry_path(path: &str) -> Result<Self> {
+        Self::new(
+            path.strip_suffix("/font.jsonc")
+                .context("font reference must name its font.jsonc entry")?,
+        )
+    }
+}
+
+impl crate::resources::Resource for BitmapFont {
+    const FAMILY: &'static str = "font";
+    const ROOT: &'static str = "fonts";
+    const ENTRY: &'static str = "font.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        BitmapFont::validate(self)
+    }
 }
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Glyph {
@@ -48,18 +70,18 @@ pub struct Glyph {
 }
 
 /// Subtitle positions and advances are cooked from the movie's authored text.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
 pub struct MovieSubtitles {
     pub cues: Vec<SubtitleCue>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct SubtitleCue {
     pub frame: u32,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lines: Vec<SubtitleLine>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct SubtitleLine {
     pub position: [f32; 2],
     pub text: String,
@@ -87,14 +109,15 @@ impl MovieSubtitles {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, symphonia_script::AssetSchema)]
+#[asset_schema(as = "dialogue::Definition")]
 pub struct DialogueArt {
     pub font: String,
     pub textures: Vec<UiTexture>,
     pub cursor: UiTexture,
     pub selection: SelectionArt,
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(from = "ImageDefinition", into = "ImageDefinition")]
 pub struct UiTexture {
     pub path: String,
@@ -102,7 +125,7 @@ pub struct UiTexture {
     pub height: u32,
 }
 /// Authored coordinate space, independent of the image's stored resolution.
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct ImageDefinition {
     image: String,

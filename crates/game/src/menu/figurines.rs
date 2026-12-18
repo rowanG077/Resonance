@@ -1,5 +1,6 @@
 use super::*;
 use resonance_content::figurine::Figurine;
+use symphonia_constants::ServiceCue;
 
 pub const VISIBLE: usize = 12;
 
@@ -18,25 +19,35 @@ impl Menu {
             .context("figurines page has not been prepared")
     }
 
-    pub fn figurine_records(&self) -> Vec<&Figurine> {
+    pub(super) fn figurine_entries(&self) -> Vec<(&resonance_content::figurine::Key, &Figurine)> {
         let Some(data) = &self.figurines_data else {
             return Vec::new();
         };
         let Some(checkpoint) = &self.checkpoint else {
             return Vec::new();
         };
-        checkpoint
+        let mut entries: Vec<_> = checkpoint
             .progress()
             .party
             .figurines
             .iter()
-            .filter_map(|&id| data.records.get(usize::from(id)))
+            .filter_map(|key| Some((key, data.records.get(key).ok()?)))
+            .collect();
+        entries.sort_by_key(|(key, record)| (record.number, *key));
+        entries
+    }
+    pub fn figurine_records(&self) -> Vec<&Figurine> {
+        self.figurine_entries()
+            .into_iter()
+            .map(|(_, record)| record)
             .collect()
     }
     pub fn figurine(&self) -> Option<&Figurine> {
-        self.figurine_records().get(self.figurines.row).copied()
+        self.figurine_entries()
+            .get(self.figurines.row)
+            .map(|&(_, record)| record)
     }
-    pub(super) fn step_figurines(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_figurines(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [up, down, page_up, page_down] =
             [Up, Down, PageUp, PageDown].map(|action| input == Some(action));
@@ -50,16 +61,16 @@ impl Menu {
         }
         if input == Some(Cancel) {
             state.view.page_closing = true;
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
-        let count = self.figurine_records().len();
+        let count = self.figurine_entries().len();
         let state = &mut self.figurines;
         if count == 0 {
             return None;
         }
         let old = state.row;
         let first = state.first;
-        let mut cue = 1;
+        let mut cue = ServiceCue::Navigate;
         if up {
             state.row = state.row.saturating_sub(1);
         } else if down {
@@ -68,11 +79,11 @@ impl Menu {
             let first = state.first.saturating_sub(VISIBLE);
             state.row -= state.first - first;
             state.first = first;
-            cue = 38;
+            cue = ServiceCue::Page;
         } else if page_down && state.first + VISIBLE < count {
             state.first += VISIBLE;
             state.row = (state.row + VISIBLE).min(count - 1);
-            cue = 38;
+            cue = ServiceCue::Page;
         }
         state.first = state
             .first
@@ -81,7 +92,7 @@ impl Menu {
         if old == state.row {
             return None;
         }
-        if cue == 1 && state.first != first {
+        if cue == ServiceCue::Navigate && state.first != first {
             state.scroll = (state.first as isize - first as isize).signum() as i8;
         }
         Some(cue)

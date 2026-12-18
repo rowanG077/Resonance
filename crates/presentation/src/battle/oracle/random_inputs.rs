@@ -20,6 +20,16 @@ pub(super) struct Pin {
 
 impl Pin {
     pub(super) fn read_bytes(&self) -> Result<Vec<u8>> {
+        for path in std::path::Path::new(&self.path)
+            .ancestors()
+            .filter(|path| !path.as_os_str().is_empty())
+        {
+            ensure!(
+                !std::fs::symlink_metadata(path)?.file_type().is_symlink(),
+                "symbolic links are unsupported in evidence: {}",
+                path.display()
+            );
+        }
         let bytes = std::fs::read(&self.path).with_context(|| self.path.clone())?;
         ensure!(
             Sha256::digest(&bytes)

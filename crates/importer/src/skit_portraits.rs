@@ -1,15 +1,16 @@
 //! Native skit portrait archive and executable pose tracks into named KTX2.
-use crate::{dol, text, world_texture};
+use crate::{dol, output, text, world_texture};
 use anyhow::{Context, Result, ensure};
-use resonance_content::skit::{
-    PortraitFrame, PortraitRecipe,
-    document::portraits::{Animation, Portraits},
+use resonance_asset_writer::texture::Pixels;
+use resonance_content::{
+    resources::NativeBindings,
+    skit::{
+        PortraitFrame, PortraitRecipe, PortraitTile,
+        document::portraits::{self, CopySource, Document, Key, NativeCopy},
+    },
 };
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::{Path, PathBuf},
-};
+use std::{collections::BTreeMap, fs, path::Path};
+use symphonia_constants::PortraitId;
 
 const GROUPS: u32 = 0x801f86b8;
 const RECIPES: u32 = 0x8020f49c;
@@ -24,28 +25,6 @@ fn archive(root: &Path, exe: &[u8]) -> Result<Vec<u8>> {
     Ok(fs::read(
         root.join("disc1/files").join(name.to_ascii_lowercase()),
     )?)
-}
-
-fn member(archive: &[u8], index: u16) -> Result<Option<&[u8]>> {
-    let count = dol::u32(archive, 0)? as usize;
-    let end = count
-        .checked_mul(8)
-        .and_then(|bytes| bytes.checked_add(4))
-        .context("portrait directory size overflow")?;
-    ensure!(end <= archive.len(), "truncated skit portrait directory");
-    ensure!(usize::from(index) < count, "portrait index outside archive");
-    let at = 4 + usize::from(index) * 8;
-    let start = dol::u32(archive, at)? as usize;
-    let size = dol::u32(archive, at + 4)? as usize;
-    if size == 0 {
-        return Ok(None);
-    }
-    ensure!(start >= end, "portrait overlaps directory");
-    Ok(Some(
-        archive
-            .get(start..start.checked_add(size).context("portrait range overflow")?)
-            .context("portrait exceeds archive")?,
-    ))
 }
 
 fn recipe(exe: &[u8], id: u16) -> Result<PortraitRecipe> {
@@ -94,156 +73,193 @@ fn recipe(exe: &[u8], id: u16) -> Result<PortraitRecipe> {
     Ok(result)
 }
 
-fn recipes(exe: &[u8], names: &BTreeMap<u32, String>) -> Result<BTreeMap<String, Animation>> {
-    let mut groups = Vec::<(Vec<u16>, PortraitRecipe)>::new();
-    for id in 0..RECIPE_COUNT {
-        let parsed = recipe(exe, id)?;
-        if let Some((ids, _)) = groups.iter_mut().find(|(_, previous)| *previous == parsed) {
-            ids.push(id);
-        } else {
-            groups.push((vec![id], parsed));
-        }
-    }
-    let mut animations = BTreeMap::new();
-    for (ids, recipe) in groups {
-        let name = if recipe.tracks.iter().all(Vec::is_empty) {
-            "still".to_owned()
-        } else {
-            ids.iter()
-                .find_map(|id| names.get(&(0xd0000 | u32::from(*id))))
-                .with_context(|| format!("unnamed portrait animation {ids:?}"))?
-                .clone()
-        };
-        ensure!(
-            animations
-                .insert(name, Animation::from_recipe(ids, &recipe)?)
-                .is_none(),
-            "duplicate portrait animation name"
-        );
-    }
-    Ok(animations)
+/// Original pixels and CMPR blocks from one native source image.
+pub struct PortraitSource {
+    pub levels: Vec<Pixels>,
+    pub cmpr: Option<Vec<u8>>,
 }
 
-/// Read only the executable's portrait tracks; no textures are decoded.
-pub fn skit_portrait_animations(root: &Path) -> Result<BTreeMap<String, Animation>> {
-    let names: BTreeMap<u32, String> =
-        serde_json::from_str(include_str!("skit-portrait-names.json"))?;
-    recipes(&fs::read(root.join("disc1/sys/main.dol"))?, &names)
-}
-
-fn image_path(owner: &str, index: usize, recipe: &PortraitRecipe) -> String {
-    let base = format!("skits/portraits/{owner}");
-    if index == 0 {
-        return format!("{base}.ktx2");
-    }
-    for (role, track) in ["eyes", "mouth", "extra"].into_iter().zip(&recipe.tracks) {
-        let images: BTreeSet<_> = track
-            .iter()
-            .filter_map(|frame| frame.image)
-            .filter(|&image| image != 0)
-            .collect();
-        if let Some(position) = images.iter().position(|&image| usize::from(image) == index) {
-            return format!("{base}-{role}-{}.ktx2", position + 1);
-        }
-    }
-    format!("{base}-patch-{index}.ktx2")
-}
-
-fn portrait_images(
-    exe: &[u8],
-    archive: &[u8],
-    index: u16,
-    owner: &str,
-) -> Result<Vec<(resonance_content::font::UiTexture, Vec<u8>)>> {
-    let native = member(archive, index)?.context("named portrait has no archive member")?;
-    ensure!(dol::u32(native, 0)? == 0x0020af30, "invalid portrait TPL");
-    let count = dol::u32(native, 4)? as usize;
-    ensure!(count > 0, "portrait has no images");
-    let recipe = recipe(exe, index)?;
+pub fn decode_portrait_sources(archive: &[u8], index: u16) -> Result<Vec<PortraitSource>> {
+    let tpl = crate::native_archive::group_member(archive, usize::from(index))?
+        .context("portrait archive member is absent")?;
+    let count = dol::u32(tpl, 4)? as usize;
+    ensure!((1..=256).contains(&count), "invalid portrait source count");
     (0..count)
         .map(|image| {
-            let pixels = world_texture::tpl_pixels(native, image, 0, false, true)?;
-            Ok((
-                resonance_content::font::UiTexture {
-                    path: image_path(owner, image, &recipe),
-                    width: pixels[0].width,
-                    height: pixels[0].height,
-                },
-                resonance_asset_writer::gpu::encode(&pixels)?,
-            ))
+            let levels = world_texture::tpl_pixels(tpl, image, 0, false, true)?;
+            let descriptor = dol::u32(tpl, dol::u32(tpl, 8)? as usize + image * 8)? as usize;
+            let cmpr = if dol::u32(tpl, descriptor + 4)? == 14 {
+                let start = dol::u32(tpl, descriptor + 8)? as usize;
+                let count =
+                    (levels[0].width.div_ceil(8) * levels[0].height.div_ceil(8)) as usize * 32;
+                Some(
+                    tpl.get(start..start + count)
+                        .context("truncated portrait CMPR blocks")?
+                        .to_vec(),
+                )
+            } else {
+                None
+            };
+            Ok(PortraitSource { levels, cmpr })
         })
         .collect()
 }
 
-/// One named native member, for a focused image review.
-pub fn cook_skit_portrait(root: &Path, library: &Path, id: u32) -> Result<()> {
-    let names: BTreeMap<u32, String> =
-        serde_json::from_str(include_str!("skit-portrait-names.json"))?;
-    let owner = names.get(&id).context("unnamed skit portrait")?;
-    let index = u16::try_from(id.checked_sub(0xd0000).context("invalid portrait ID")?)?;
-    let exe = fs::read(root.join("disc1/sys/main.dol"))?;
-    let archive = archive(root, &exe)?;
-    for (path, bytes) in portrait_images(&exe, &archive, index, owner)? {
-        crate::output::write(&library.join(path.path), &bytes)?;
+/// Compose exact native tile pixels, including transparent RGB; never blend or rescale.
+pub fn compose_portrait(
+    size: [u32; 2],
+    tiles: &[PortraitTile],
+    sources: &[PortraitSource],
+) -> Result<Pixels> {
+    let [width, height] = size;
+    let runs = portraits::pixel_runs(
+        size,
+        tiles,
+        |i| {
+            let source = sources.get(i)?.levels.first()?;
+            Some([source.width, source.height])
+        },
+        [1; 2],
+        [1; 2],
+    )?;
+    let mut rgba = vec![0; (width * height * 4) as usize];
+    for run in runs {
+        let source = &sources[run.image].levels[0];
+        for y in 0..run.size[1] {
+            let length = run.size[0] as usize * 4;
+            let from = (((run.from[1] + y) * source.width + run.from[0]) * 4) as usize;
+            let to = (((run.to[1] + y) * width + run.to[0]) * 4) as usize;
+            rgba[to..to + length].copy_from_slice(
+                source
+                    .rgba
+                    .get(from..from + length)
+                    .context("portrait source tile exceeds image")?,
+            );
+        }
     }
-    Ok(())
+    Ok(Pixels {
+        width,
+        height,
+        rgba,
+    })
 }
 
-/// One-time direct archive conversion with shared image paths for identical KTX2 data.
-pub fn cook_skit_portraits(root: &Path, library: &Path) -> Result<()> {
-    let names: BTreeMap<u32, String> =
-        serde_json::from_str(include_str!("skit-portrait-names.json"))?;
-    let exe = fs::read(root.join("disc1/sys/main.dol"))?;
-    let archive = archive(root, &exe)?;
-    let count = dol::u32(&archive, 0)?;
-    let mut document = Portraits {
-        mappings: BTreeMap::new(),
-        images: BTreeMap::new(),
-        animations: recipes(&exe, &names)?,
+fn cook(root: &Path, library: &Path, selected: Option<u32>) -> Result<()> {
+    let scope = match selected {
+        Some(id) => format!(
+            "portraits/{}",
+            PortraitId::try_from(id)
+                .ok()
+                .and_then(PortraitId::resource_name)
+                .context("unnamed skit portrait")?
+        ),
+        None => "portraits".into(),
     };
-    let mut unique = BTreeMap::<Vec<u8>, String>::new();
-    let mut files = Vec::<(PathBuf, Vec<u8>)>::new();
-    for index in 0..count {
-        let Some(_) = member(&archive, u16::try_from(index)?)? else {
+    let destination = crate::Destination::new(&library.join(scope), &[root])?;
+    let exe = output::read(&root.join("disc1/sys/main.dol"))?;
+    let archive = archive(root, &exe)?;
+    let recipes = (0..RECIPE_COUNT)
+        .map(|id| Ok((id, recipe(&exe, id)?)))
+        .collect::<Result<BTreeMap<_, _>>>()?;
+    let requested = crate::skit_assets::portrait_requests(root)?;
+    destination.clear()?;
+    let mut copies = BTreeMap::new();
+    let mut original = BTreeMap::new();
+    for portrait in PortraitId::ALL {
+        let id = portrait.raw();
+        if selected.is_some_and(|selected| selected != id) {
             continue;
-        };
-        let id = 0xd0000 | index;
-        let owner = names
-            .get(&id)
-            .with_context(|| format!("unnamed portrait {id}"))?;
-        let mut images = Vec::new();
-        for (path, bytes) in portrait_images(&exe, &archive, index as u16, owner)? {
-            let (width, height) = (path.width, path.height);
-            let path = path.path;
-            let canonical = if let Some(existing) = unique.get(&bytes) {
-                existing.clone()
-            } else {
-                unique.insert(bytes.clone(), path.clone());
-                files.push((library.join(&path), bytes));
-                path
-            };
-            images.push(resonance_content::font::UiTexture {
-                path: canonical,
-                width,
-                height,
-            });
         }
-        ensure!(
-            document.images.insert(owner.clone(), images).is_none(),
-            "duplicate portrait name"
+        let name = portrait.resource_name().context("unnamed skit portrait")?;
+        let key = Key::new(format!("portraits/{name}"))?;
+        let index = u16::try_from(id.checked_sub(0xd0000).context("invalid portrait ID")?)?;
+        let sources = decode_portrait_sources(&archive, index)?;
+        let images = sources
+            .iter()
+            .map(|source| [source.levels[0].width, source.levels[0].height])
+            .collect::<Vec<_>>();
+        let size = *images
+            .first()
+            .context("native portrait has no source images")?;
+        let requests = requested.get(&id);
+        let timelines = requests
+            .into_iter()
+            .flat_map(|request| &request.timelines)
+            .map(|id| {
+                recipes
+                    .get(id)
+                    .with_context(|| format!("unknown original portrait recipe {id}"))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let copy = NativeCopy::build(size, images, timelines)?;
+        let native_paths = sources
+            .iter()
+            .enumerate()
+            .map(|(index, _)| format!("{key}/native/source-{index:04}.ktx2"))
+            .collect::<Vec<_>>();
+        let states = copy
+            .states
+            .keys()
+            .map(|name| (name.clone(), format!("{key}/states/{name}.ktx2")))
+            .collect::<BTreeMap<_, _>>();
+        let mut opening_tiles = portraits::initial_tiles(size);
+        if let Some(timeline) = requests.and_then(|request| request.first_creation) {
+            for channel in PortraitRecipe::COPY_ORDER {
+                if let Some(frame) = recipes[&timeline].tracks[channel].first() {
+                    portraits::copy_tiles(size, &copy.images, &mut opening_tiles, frame)?;
+                }
+            }
+        }
+        let opening = NativeCopy::runs(&opening_tiles);
+        let initial = copy
+            .states
+            .iter()
+            .find_map(|(state, runs)| (runs == &opening).then(|| state.clone()))
+            .context("native portrait opening frame has no published state")?;
+        for (path, source) in native_paths.iter().zip(&sources) {
+            output::write(
+                &library.join(path),
+                &resonance_asset_writer::gpu::encode(&source.levels)?,
+            )?;
+        }
+        for (name, path) in &states {
+            let pixels = compose_portrait(size, &copy.tiles(name)?, &sources)?;
+            output::write(
+                &library.join(path),
+                &resonance_asset_writer::gpu::encode(&[pixels])?,
+            )?;
+        }
+        output::resource(
+            library,
+            &key,
+            &Document::States {
+                size,
+                initial,
+                states,
+                tracks: BTreeMap::new(),
+            },
+        )?;
+        if selected.is_some() {
+            return Ok(());
+        }
+        original.insert(id, key.clone());
+        copies.insert(
+            key,
+            CopySource {
+                images: native_paths,
+                copy,
+            },
         );
-        document.mappings.insert(id, owner.clone());
     }
-    ensure!(
-        document.mappings.len() == names.len(),
-        "portrait name inventory differs from archive"
-    );
-    for (path, bytes) in files {
-        crate::output::write(&path, &bytes)?;
-    }
-    crate::output::write(
-        &library.join(resonance_content::skit::document::portraits::PATH),
-        &resonance_asset_writer::json::encode(&document)?,
-    )?;
-    Ok(())
+    let portraits = NativeBindings::new(original)?;
+    output::json(&library.join(portraits::PATH), &portraits)?;
+    output::json(&library.join(portraits::TRACKS), &recipes)?;
+    output::json(&library.join(portraits::COPIES), &copies)
+}
+
+pub fn cook_skit_portrait(root: &Path, library: &Path, id: u32) -> Result<()> {
+    cook(root, library, Some(id))
+}
+pub fn cook_skit_portraits(root: &Path, library: &Path) -> Result<()> {
+    cook(root, library, None)
 }

@@ -162,20 +162,8 @@ impl EffectBank {
         owner: ActorId,
         weapon_slot: crate::WeaponSlot,
         variants: BTreeMap<ResourceId, crate::PreparedEffectModel>,
-    ) -> Result<()> {
-        ensure!(
-            !variants.is_empty(),
-            "effect weapon has no prepared variants"
-        );
-        let mut models = self.models.clone();
-        for model in variants.values() {
-            models.insert(model_slot, model.clone());
-            for definition in self.members.values() {
-                definition.validate(&mut |slot| models.get(&slot), &|id| {
-                    self.sounds.contains_key(&id)
-                })?;
-            }
-        }
+    ) {
+        self.models.remove(&model_slot);
         self.weapon_model = Some(WeaponModel {
             owner,
             weapon_slot,
@@ -183,7 +171,6 @@ impl EffectBank {
             variants,
             installed: None,
         });
-        Ok(())
     }
 
     pub fn sound(&self, id: u16) -> Option<crate::Sound> {
@@ -465,6 +452,11 @@ impl Effects {
     #[cfg(feature = "test-support")]
     pub fn started_programs(&self) -> &[EffectRequest] {
         &self.started_programs
+    }
+
+    /// Includes particles waiting for their first update and delayed emissions.
+    pub fn is_idle(&self) -> bool {
+        self.emitters.is_empty() && self.particles.is_empty()
     }
 
     /// Live emitters, including waits before a later scheduled birth.
@@ -1117,25 +1109,23 @@ impl Effects {
             let Some(binding) = &bank.weapon_model else {
                 continue;
             };
-            let weapon = frame
+            let equipped = frame
                 .weapons
                 .iter()
                 .find(|weapon| {
                     weapon.owner == binding.owner && weapon.slot == Some(binding.weapon_slot)
                 })
-                .context("effect weapon owner has no equipped model")?;
-            let model = binding
-                .variants
-                .get(&weapon.resource)
-                .context("equipped effect weapon was not prepared")?;
-            if binding.installed == Some(weapon.resource) {
+                .map(|weapon| weapon.resource);
+            if binding.installed == equipped {
                 continue;
             }
-            let (slot, model) = (binding.model_slot, model.clone());
             let bank = Arc::make_mut(bank);
-            bank.models.insert(slot, model);
-            if let Some(binding) = &mut bank.weapon_model {
-                binding.installed = Some(weapon.resource);
+            let binding = bank.weapon_model.as_mut().unwrap();
+            binding.installed = equipped;
+            if let Some(model) = equipped.and_then(|id| binding.variants.get(&id)) {
+                bank.models.insert(binding.model_slot, model.clone());
+            } else {
+                bank.models.remove(&binding.model_slot);
             }
         }
         let mut cues = Vec::new();

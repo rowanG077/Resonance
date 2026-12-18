@@ -8,6 +8,16 @@ use std::{
     f32::consts::{FRAC_PI_2, PI, TAU},
     sync::Arc,
 };
+use symphonia_constants::StoryFlag;
+
+/// All riding modes use the longer view and enemy detection distances.
+pub fn uses_long_range(mount: Mount) -> bool {
+    mount != Mount::Foot
+}
+
+pub fn is_airborne(mount: Mount) -> bool {
+    mount == Mount::Rheairds
+}
 
 const ENEMY_RADII: [f32; 2] = [700., 1000.];
 
@@ -122,15 +132,15 @@ impl Travel {
         state.validate_shape()?;
         let camera_distance = parameters
             .camera_distances
-            .for_view(state.alternate_perspective)[usize::from(state.mount.long_range())];
-        let stick_divisor = if state.mount.long_range() {
+            .for_view(state.alternate_perspective)[usize::from(uses_long_range(state.mount))];
+        let stick_divisor = if uses_long_range(state.mount) {
             parameters.mounted_stick_divisor
         } else {
             parameters.foot_stick_divisor
         };
         Ok(Self {
             map_opacity: state.map_display.opacity(),
-            enemy_radius: ENEMY_RADII[usize::from(state.mount.long_range())],
+            enemy_radius: ENEMY_RADII[usize::from(uses_long_range(state.mount))],
             state,
             parameters,
             transition: None,
@@ -169,7 +179,7 @@ impl Travel {
     pub(super) fn reject_displacement(&mut self, previous: Position) {
         self.stop();
         self.state.position = previous;
-        if !self.state.mount.airborne() {
+        if !is_airborne(self.state.mount) {
             self.state.altitude = previous.map()[2];
         }
     }
@@ -198,7 +208,11 @@ impl Travel {
         context: &Context<'_>,
         rules: &Rules,
     ) -> Option<(ShipAction, Position)> {
-        if !self.player_has_control() || !context.event_flags.contains(&23) {
+        if !self.player_has_control()
+            || !context
+                .event_flags
+                .contains(&StoryFlag::ElementalCargoAvailable.raw())
+        {
             return None;
         }
         match self.state.mount {
@@ -206,7 +220,10 @@ impl Travel {
                 .disembark_destination(self.state.position)
                 .map(|destination| (ShipAction::Disembark, destination)),
             Mount::Foot | Mount::Noishe
-                if !(context.rheairds_owned && context.event_flags.contains(&22)) =>
+                if !(context.rheairds_owned
+                    && context
+                        .event_flags
+                        .contains(&StoryFlag::RheairdsAvailable.raw())) =>
             {
                 rules
                     .embark_destination(self.state.position, self.surface)
@@ -345,7 +362,7 @@ impl Travel {
                     self.state.position,
                     context.event_flags,
                 );
-            if from.airborne() && !self.state.mount.airborne() {
+            if is_airborne(from) && !is_airborne(self.state.mount) {
                 // Descent ends on terrain, not the elevated flight floor.
                 let floor = query.motion(0., self.state.heading, mode)?;
                 self.state.position = self.state.position.translated([0., 0., floor.delta[2]])?;
@@ -355,7 +372,7 @@ impl Travel {
             self.step_mount_transition(&mut cues);
             return Ok(cues);
         }
-        self.update_visibility(self.state.mount.long_range() && !forced_dismount);
+        self.update_visibility(uses_long_range(self.state.mount) && !forced_dismount);
 
         let p = &self.parameters;
         let distances = p
@@ -364,7 +381,7 @@ impl Travel {
         if !forced_dismount {
             self.camera_distance = approach(
                 self.camera_distance,
-                distances[usize::from(self.state.mount.long_range())],
+                distances[usize::from(uses_long_range(self.state.mount))],
                 (distances[1] - distances[0]) / p.zoom_transition_ticks,
             );
         }
@@ -386,7 +403,7 @@ impl Travel {
         let motion = query.motion(self.speed, self.state.heading, mode)?;
         let mut delta = motion.delta;
         self.slope = motion.slope;
-        if self.state.mount.airborne() {
+        if is_airborne(self.state.mount) {
             // Flight retains the ground query for landing, but ignores horizontal
             // ground rejection. Height is displayed from the separate altitude.
             delta[0] = self.speed * collision::sine(self.state.heading);
@@ -400,7 +417,7 @@ impl Travel {
         self.state.camera_yaw = (self.state.camera_yaw
             + camera_input * self.parameters.camera_turn_degrees.to_radians())
         .rem_euclid(TAU);
-        if !self.state.mount.airborne() {
+        if !is_airborne(self.state.mount) {
             self.state.altitude = self.state.position.map()[2];
         }
         if forced_dismount {
@@ -453,7 +470,11 @@ impl Travel {
                     }
                 }
                 Mount::Foot | Mount::Noishe => {
-                    if context.rheairds_owned && context.event_flags.contains(&22) {
+                    if context.rheairds_owned
+                        && context
+                            .event_flags
+                            .contains(&StoryFlag::RheairdsAvailable.raw())
+                    {
                         self.state.altitude = self.state.position.map()[2];
                         self.begin(Mount::Rheairds, Phase::Flight, cues)?;
                     } else if let Some((_, destination)) = self.ship_action(context, rules) {
@@ -547,7 +568,7 @@ impl Travel {
             from,
             phase,
             animation,
-            zoom_done: from.long_range() == target.long_range(),
+            zoom_done: uses_long_range(from) == uses_long_range(target),
             phase_done: false,
         });
         Ok(())
@@ -576,7 +597,7 @@ impl Travel {
     pub(super) fn step_mount_transition(&mut self, cues: &mut Vec<Cue>) {
         self.camera_turn_input = 0.;
         self.speed = 0.;
-        self.update_visibility(self.state.mount.long_range());
+        self.update_visibility(uses_long_range(self.state.mount));
         self.advance_transition(cues);
     }
 
@@ -587,7 +608,7 @@ impl Travel {
             let distances = p
                 .camera_distances
                 .for_view(self.state.alternate_perspective);
-            let goal = distances[usize::from(self.state.mount.long_range())];
+            let goal = distances[usize::from(uses_long_range(self.state.mount))];
             self.camera_distance = approach(
                 self.camera_distance,
                 goal,
@@ -631,7 +652,7 @@ impl Travel {
             }
         }
         if transition.zoom_done && transition.animation.is_none() {
-            self.stick_divisor = if self.state.mount.long_range() {
+            self.stick_divisor = if uses_long_range(self.state.mount) {
                 p.mounted_stick_divisor
             } else {
                 p.foot_stick_divisor

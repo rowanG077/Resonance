@@ -1,7 +1,7 @@
 {
   "version": 2,
   "steps": [
-    {"do":"wait","until":{"kind":"battle","encounter":1,"phase":"combat"},"max_updates":600},
+    {"do":"wait","until":{"kind":"battle","encounter":"battle/formations/zombie-0001","phase":"combat"},"max_updates":600},
     {"do":"hold","keys":[],"updates":60},
     {"do":"hold","keys":["menu"],"updates":1},
     {"do":"hold","keys":[],"updates":1},

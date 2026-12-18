@@ -1,0 +1,11 @@
+script assets;
+use assets::Library;
+use std;
+
+pub fn patch(original: Library) -> Library {
+    let mut library = original;
+    let mut model = library.field_models["models/field/characters/lloyd/nobleman"];
+    model.native_resource = None;
+    library.field_models = std::map::insert(library.field_models, "models/field/traveller/lloyd", model);
+    return library;
+}

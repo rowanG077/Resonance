@@ -5,19 +5,19 @@ use anyhow::{Context, Result, bail, ensure};
 use resonance_battle::{AttackEvent, AttackPose, PreparedAttack};
 use resonance_content::{
     battle_action::{ActionPose, ContactAttachments},
-    battle_martial::{Attack, PoseStart, gameplay_tick},
+    battle_martial::{Attack, PoseStart, PoseStep, gameplay_tick},
     battle_normal::Event,
 };
-use std::sync::Arc;
+use symphonia_constants::TechniqueId;
+
+type TimedEvent<H, E, S, V, P, F> = (u16, Event<H, E, S, V, P, F>);
 
 /// Flatten completion-relative poses once the character's motion lengths are known.
-fn resolve_pose_sequence(
-    attack: &mut Attack,
+pub(crate) fn append_poses<H, E, S, V, P, F>(
+    sequence: Vec<PoseStep>,
+    events: &mut Vec<TimedEvent<H, E, S, V, P, F>>,
     motion_duration: impl Fn(u16) -> Option<f32>,
-) -> Result<()> {
-    let Some(sequence) = attack.pose_sequence.take() else {
-        return Ok(());
-    };
+) -> Result<Vec<(u16, u8)>> {
     let mut previous: Option<(u16, ActionPose)> = None;
     let mut holds = Vec::new();
     for step in sequence {
@@ -48,21 +48,34 @@ fn resolve_pose_sequence(
             "martial pose sequence moves backwards"
         );
         holds.push((at, step.pose.blend));
-        attack.events.push((at, Event::Pose(step.pose)));
+        events.push((at, Event::Pose(step.pose)));
         previous = Some((at, step.pose));
     }
+    Ok(holds)
+}
+
+pub(crate) fn pose_tick(at: u16, holds: &[(u16, u8)]) -> Result<u16> {
+    let hold: u32 = holds
+        .iter()
+        .filter(|(start, _)| *start < at)
+        .map(|(_, blend)| u32::from(*blend))
+        .sum();
+    (u32::from(at) + hold)
+        .try_into()
+        .context("martial timeline exceeds limit")
+}
+
+/// Imported recipes defer their native clock conversion until clip lengths are known.
+fn resolve_native(attack: &mut Attack, motion_duration: impl Fn(u16) -> Option<f32>) -> Result<()> {
+    let Some(sequence) = attack.pose_sequence.take() else {
+        return Ok(());
+    };
+    let holds = append_poses(sequence, &mut attack.events, motion_duration)?;
     let elapsed = |at: u16, pose_clock: bool| -> Result<u16> {
         if !pose_clock && at != 0 {
             return gameplay_tick(at, 0, &holds);
         }
-        let hold: u32 = holds
-            .iter()
-            .filter(|(start, _)| *start < at)
-            .map(|(_, blend)| u32::from(*blend))
-            .sum();
-        (u32::from(at) + hold)
-            .try_into()
-            .context("martial timeline exceeds limit")
+        pose_tick(at, &holds)
     };
     let mut preceding_contacts = 0;
     for (at, event) in &mut attack.events {
@@ -105,13 +118,52 @@ fn resolve_pose_sequence(
     Ok(())
 }
 
+impl Resources<'_> {
+    pub(in crate::battle) fn martial_effect(
+        &mut self,
+        bank: &crate::battle::EffectResource,
+        member: u16,
+    ) -> Result<AttackEvent> {
+        Ok(AttackEvent::ActionEffect {
+            appearance: self.prepared.effect_member(bank, member)?,
+            origin: resonance_battle::AttackOrigin::ActorRoot,
+        })
+    }
+
+    /// Ordinary martial and Unison participant tracks share the same sound and effect opcodes.
+    pub(in crate::battle) fn martial_event(
+        &mut self,
+        event: &Event,
+        bank: &crate::battle::EffectResource,
+        voice_owner: impl FnOnce(&Self) -> Result<crate::battle::model::ModelSource>,
+    ) -> Result<Option<AttackEvent>> {
+        Ok(Some(match event {
+            Event::Sound(cue) => AttackEvent::Sound((self.sound)(Sound::Cue(*cue))?),
+            Event::Voice(voice) => {
+                let Some(sound) =
+                    self.voices
+                        .absolute(voice_owner(self)?, *voice, &mut self.sound)?
+                else {
+                    return Ok(None);
+                };
+                AttackEvent::Voice {
+                    sound,
+                    priority: resonance_battle::VoicePriority::Action,
+                }
+            }
+            Event::Effect(member) => self.martial_effect(bank, *member)?,
+            other => crate::battle::normal::movement_event(other)?,
+        }))
+    }
+}
+
 impl Technique {
     pub(super) fn authored_timeline(
         self,
         table: &resonance_content::battle_profile::Table,
     ) -> Result<Attack> {
         table
-            .martial_attack(self.catalogue, self.character as u8)
+            .martial_attack(self.catalogue.raw(), self.character as u8)
             .cloned()
     }
 
@@ -131,18 +183,19 @@ impl Technique {
         mut attack: resonance_content::battle_martial::Attack,
     ) -> Result<PreparedAttack> {
         let model = model.context("missing martial action model")?;
-        resolve_pose_sequence(&mut attack, |clip| {
+        resolve_native(&mut attack, |clip| {
             model
                 .motions
                 .get(&clip)
                 .map(|motion| motion.duration_frames)
         })?;
-        if self.sequence != Sequence::Asset
-            && matches!(
-                (self.character, self.catalogue),
-                (Character::Lloyd, 20 | 22) | (Character::Regal, 191)
-            )
-        {
+        if matches!(
+            (self.character, self.catalogue),
+            (
+                Character::Lloyd,
+                TechniqueId::BeastLloyd | TechniqueId::HuntingBeast
+            ) | (Character::Regal, TechniqueId::HeavensCharge)
+        ) {
             let contact = attack
                 .events
                 .iter_mut()
@@ -163,11 +216,7 @@ impl Technique {
                 .try_into()
                 .context("martial shoulder index exceeds limit")?;
         }
-        let effect_bank = resources
-            .authored_effects
-            .get(&self.catalogue)
-            .unwrap_or(&resources.techniques)
-            .clone();
+        let effect_bank = resources.techniques.clone();
         let recoil = resources.recoil;
         let pose = |source: ActionPose| -> Result<AttackPose> {
             crate::battle::model::action_pose(Some(model), source)
@@ -176,11 +225,15 @@ impl Technique {
         // Grounded arte movement loses this speed each gameplay tick.
         const GROUND_BRAKING: f32 = 0.55;
         let mut events = vec![
-            (0, AttackEvent::Notice { duration: 90 }),
+            super::ARTE_NOTICE,
             (0, AttackEvent::Braking(GROUND_BRAKING)),
         ];
         if (self.sequence, self.character, self.catalogue)
-            == (Sequence::Authored, Character::Lloyd, 14)
+            == (
+                Sequence::Authored,
+                Character::Lloyd,
+                TechniqueId::SwordRainAlpha,
+            )
         {
             // Sword Rain: Alpha can link before takeoff starting with its 200th use.
             events.push((
@@ -192,67 +245,33 @@ impl Technique {
             ));
         }
         if let Some(member) = attack.effect {
-            let appearance = resources.prepared.effect_member(&effect_bank, member)?;
-            events.push((
-                0,
-                AttackEvent::ActionEffect {
-                    appearance,
-                    origin: resonance_battle::AttackOrigin::ActorRoot,
-                },
-            ));
+            events.push((0, resources.martial_effect(&effect_bank, member)?));
         }
         for (at, event) in &attack.events {
             let event = match event {
                 Event::Pose(source) => {
-                    if !model.motions.contains_key(&source.clip) {
-                        if resources
+                    if !model.motions.contains_key(&source.clip)
+                        && resources
                             .party_null_motions
-                            .get(&self.character)
+                            .get(resources.party_owner()?)
                             .is_some_and(|slots| slots.contains(&source.clip))
-                        {
-                            // An authored empty slot keeps the current pose.
-                            continue;
-                        }
+                    {
+                        // An authored empty slot keeps the current pose.
+                        continue;
                     }
                     AttackEvent::Pose(pose(*source)?)
                 }
                 Event::Contact(contact) => {
-                    let mut hit = crate::battle::hit::authored(&contact.hit, recoil)?;
-                    if let Some(sound) = hit.sound {
-                        hit.sound = (resources.sound)(sound)?;
-                    }
-                    if let Some(member) = contact.hit.effect {
-                        hit.effect = Some(resources.prepared.effect_member(&effect_bank, member)?);
-                    }
-                    // Named asset actions supply their own ribbon commands.
-                    if self.sequence != Sequence::Asset
-                        && let Some(trail) = crate::battle::normal::contact_trail(contact)?
-                    {
+                    let hit = resources.native_hit(&contact.hit, |resources, member| {
+                        resources.prepared.effect_member(&effect_bank, member)
+                    })?;
+                    if let Some(trail) = crate::battle::normal::contact_trail(contact)? {
                         events.push((*at, trail));
                     }
-                    let volume = if matches!(contact.attachments, ContactAttachments::BodyCenter {})
-                    {
-                        resonance_battle::MeleeVolume::BodyCenter {
-                            shape: contact.shape,
-                            radius: contact.radius,
-                            half_height: contact.height,
-                        }
-                    } else {
-                        resonance_battle::MeleeVolume::Attached {
-                            anchors: model.contact_anchors(&contact.attachments)?,
-                            shape: contact.shape,
-                            radius: contact.radius,
-                            half_height: contact.height,
-                        }
-                    };
-                    AttackEvent::Contact {
-                        definition: Arc::new(resonance_battle::MeleeDefinition {
-                            hit,
-                            volume,
-                            trail: None,
-                        }),
-                        duration: contact.duration,
-                    }
+                    let volume = crate::battle::hit::volume(contact, |attachments| {
+                        model.contact_anchors(attachments)
+                    })?;
+                    crate::battle::hit::contact(contact.duration, volume, hit)
                 }
                 Event::Projectile {
                     member,
@@ -270,29 +289,17 @@ impl Technique {
                         resources, &row, hit, *feedback, recoil,
                     )?)
                 }
-                Event::Sound(cue) => AttackEvent::Sound((resources.sound)(Sound::Cue(*cue))?),
-                Event::Voice(voice) => {
-                    let Some(line) = resources.voices.absolute(
-                        crate::battle::model::ModelSource::Party(self.character),
-                        *voice,
-                        &mut resources.sound,
-                    )?
-                    else {
-                        continue;
-                    };
-                    AttackEvent::Voice {
-                        sound: line,
-                        priority: resonance_battle::VoicePriority::Action,
-                    }
-                }
-                Event::Effect(member) => AttackEvent::ActionEffect {
-                    appearance: resources.prepared.effect_member(&effect_bank, *member)?,
-                    origin: resonance_battle::AttackOrigin::ActorRoot,
-                },
                 Event::Throw { .. } => {
                     bail!("unsupported martial action event")
                 }
-                other => crate::battle::normal::movement_event(other)?,
+                other => {
+                    let Some(event) =
+                        resources.martial_event(other, &effect_bank, Resources::source)?
+                    else {
+                        continue;
+                    };
+                    event
+                }
             };
             events.push((*at, event));
         }
@@ -342,7 +349,6 @@ impl Technique {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::battle_martial::PoseStep;
 
     #[test]
     fn consecutive_kicks_follow_clip_completion_and_blends() -> Result<()> {
@@ -354,7 +360,7 @@ mod tests {
             rate,
             repeat: false,
         };
-        let mut attack = Attack {
+        let mut attack: Attack = Attack {
             duration: 75,
             chain_at: Some(65),
             recovery: 10,
@@ -381,7 +387,7 @@ mod tests {
             hurricane_hit: None,
             callback_hits: Default::default(),
         };
-        resolve_pose_sequence(&mut attack, |clip| match clip {
+        resolve_native(&mut attack, |clip| match clip {
             34 => Some(12.),
             35 => Some(22.),
             _ => None,
@@ -410,7 +416,7 @@ mod tests {
         );
         assert!(attack.pose_sequence.is_none());
         // Re-preparation must not count the same blend holds twice.
-        resolve_pose_sequence(&mut attack, |_| None)?;
+        resolve_native(&mut attack, |_| None)?;
         assert_eq!(attack.duration, 81);
         Ok(())
     }

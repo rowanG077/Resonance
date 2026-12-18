@@ -13,6 +13,7 @@ mod lethal_rescue_tests;
 #[cfg(test)]
 mod tests;
 
+#[derive(Clone)]
 pub(crate) struct Contact {
     pub source: ContactSource,
     pub owner: ActorId,
@@ -170,6 +171,31 @@ impl Contacts {
         cues: &mut Vec<Cue>,
         placements: &[Option<resonance_content::animation::Matrix>],
     ) -> Result<()> {
+        // Equipment requests take effect after submission. Expand only fresh
+        // markers, leaving already sampled hit-stop positions unchanged.
+        if let Some(models) = &battle.models {
+            for index in (0..self.0.len()).rev() {
+                let contact = &mut self.0[index];
+                if let Origin::Bone(anchor) = contact.origin
+                    && let Some(markers) = models.replacement_markers(contact.owner, anchor)
+                {
+                    let Some((&first, rest)) = markers.split_first() else {
+                        self.0.remove(index);
+                        continue;
+                    };
+                    contact.origin = Origin::Bone(first);
+                    for &marker in rest.iter().rev() {
+                        self.0.insert(
+                            index + 1,
+                            Contact {
+                                origin: Origin::Bone(marker),
+                                ..self.0[index].clone()
+                            },
+                        );
+                    }
+                }
+            }
+        }
         // A hand's grouped swing is admitted before this update's catch. Store
         // only eligible origins when the action holds this pose for a hit.
         if !battle.weapon_flights.is_empty() {
@@ -430,10 +456,15 @@ impl Contact {
             ContactSource::Melee { action, .. } | ContactSource::Weapon { action, .. } => action,
         };
         let captured = battle.is_captured(actor);
-        let mode = if captured {
-            damage::ContactMode::Captured
-        } else {
-            battle.unison_contact_mode(self.owner, source_action)
+        let mode = match (
+            battle.unison_contact_mode(self.owner, source_action),
+            captured,
+        ) {
+            (damage::ContactMode::Ordinary, true) => damage::ContactMode::Captured,
+            (damage::ContactMode::Unison { bonus, .. }, true) => {
+                damage::ContactMode::Unison { held: true, bonus }
+            }
+            (mode, _) => mode,
         };
         #[cfg(feature = "test-support")]
         if let Some(observations) = &mut battle.contact_observations {
@@ -511,7 +542,10 @@ impl Contact {
                 }
                 battle.random.next_u16()
             },
-            battle.items.all_divide,
+            crate::damage::BattleDamageScale {
+                divide: battle.items.all_divide,
+                multiply: battle.items.all_multiply,
+            },
             available_counts,
             mode,
         );

@@ -1,6 +1,7 @@
 use super::*;
 use crate::sparse_animation::affine::Helper;
 use bevy::{ecs::system::RunSystemOnce, math::Affine3A};
+use std::sync::Arc;
 
 #[test]
 fn camera_facing_preserves_affine_pose_translation_and_attachment_offsets() {
@@ -68,17 +69,42 @@ fn mana_flames_stand_at_the_lamps_and_follow_camera_changes() -> anyhow::Result<
     use std::path::PathBuf;
     let assets = PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
     let library = Library::open(&assets, &[])?;
-    let (_, manifest) = document::capture_scene(&mut library.snapshot(), 362, || false)?;
+    let mut snapshot = library.snapshot();
+    let key = library.native_key::<document::Definition>(362)?;
+    let (_, manifest) = document::capture_scene(&mut snapshot, &key, || false)?;
+    resonance_content::preparation::gameplay(
+        &mut snapshot,
+        &resonance_content::diagnostics::Diagnostics::new(true),
+        &|| false,
+    )?;
+    let files = Arc::new(resonance_content::prepared::Files::from_snapshot(
+        snapshot,
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(true),
+    )?);
+    let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
+    let program = resonance_content::scenario::program(&files, &manifest.script)?;
     let part = manifest.parts.iter().find(|p| p.resource == 2).unwrap();
-    let bytes = std::fs::read(assets.join(&part.mesh))?;
+    let bytes = files.read(&part.mesh)?;
     let skeleton = Skeleton::from_glb(&bytes)?;
     let length = u32::from_le_bytes(bytes[12..16].try_into()?) as usize;
     let gltf: serde_json::Value = serde_json::from_slice(&bytes[20..20 + length])?;
-    let motion = Motion::decode(&std::fs::read(assets.join(&part.clips[0].motion))?)?;
-    let mut field = resonance_game::field::FieldSession::new(
-        &std::fs::read(assets.join(&manifest.script))?,
-        vec![],
+    let motion = Arc::new(Motion::decode(&files.read(&part.clips[0].motion)?)?);
+    let mut field = resonance_game::field::FieldSession::enter_prepared(
+        &resonance_game::field::PreparedProgram::new((*program).clone()),
         &manifest,
+        resonance_game::field::FieldEntry {
+            persistent: resonance_events::PersistentState {
+                party: Some(resonance_events::party::Party::new(
+                    &data,
+                    Default::default(),
+                )?),
+                ..Default::default()
+            },
+            data: Some(data),
+            menu_files: files,
+            ..Default::default()
+        },
     )?;
     let mut camera = resonance_events::camera::CameraRig::default();
     camera.position = [0., -1000., 0.];

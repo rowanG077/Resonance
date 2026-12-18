@@ -82,11 +82,11 @@ pub(crate) fn validate_playback(
     Ok(())
 }
 
+type CachedSample = (std::sync::Weak<[u8]>, std::sync::Weak<Sample>);
+
 /// Reuses decoding when programs share the same captured FLAC buffer.
 #[derive(Default)]
-pub struct SampleCache(
-    BTreeMap<(usize, u8, u32, u32), (std::sync::Weak<[u8]>, std::sync::Weak<Sample>)>,
-);
+pub struct SampleCache(BTreeMap<(usize, u8, u32, u32), CachedSample>);
 
 impl SampleCache {
     pub fn prune(&mut self) {
@@ -109,6 +109,16 @@ pub(crate) fn relative_path(path: &str) -> Result<()> {
 
 pub(crate) mod array {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+    pub struct Wire;
+    impl<T: symphonia_script::schema::AssetSchema, const N: usize>
+        symphonia_script::schema::Wire<[T; N]> for Wire
+    {
+        fn register(
+            graph: &mut symphonia_script::schema::Graph,
+        ) -> symphonia_script::schema::TypeId {
+            graph.register::<[T; N]>()
+        }
+    }
     pub fn serialize<T: Serialize, S: Serializer, const N: usize>(
         value: &[T; N],
         serializer: S,
@@ -128,6 +138,14 @@ pub(crate) mod array {
 
 pub(crate) mod coefficients {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
+    pub struct Wire;
+    impl symphonia_script::schema::Wire<[[[i16; 4]; 128]; 4]> for Wire {
+        fn register(
+            graph: &mut symphonia_script::schema::Graph,
+        ) -> symphonia_script::schema::TypeId {
+            graph.register::<[i16; 2048]>()
+        }
+    }
     pub fn serialize<S: Serializer>(
         value: &[[[i16; 4]; 128]; 4],
         serializer: S,

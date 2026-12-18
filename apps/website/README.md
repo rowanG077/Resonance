@@ -1,7 +1,9 @@
 # Resonance website
 
 A Rust server with HTML templates, SQLite accounts, and ZIP storage. It serves
-project downloads and a mod catalogue. The frontend is embedded in the binary.
+project downloads, a mod catalogue and the [modding tutorial](modding/src/SUMMARY.md).
+The templates and site artwork are embedded in the binary. The tutorial is
+a separate static mdBook served at `/modding/`.
 
 ## Development
 
@@ -9,11 +11,31 @@ From the repository root:
 
 ```sh
 nix develop .#website
+mdbook build apps/website/modding
 cargo run --locked --manifest-path apps/website/Cargo.toml
 ```
 
 Open <http://127.0.0.1:3000>. Data lives in `apps/website/data/`.
-Restart after editing templates or static files. Without Nix, install Rust and a C compiler.
+Restart after editing templates or static files. Without Nix, install Rust,
+a C compiler and mdBook 0.5.
+
+## Write the tutorial
+
+Edit chapters in [modding/src](modding/src/) and list them in
+[SUMMARY.md](modding/src/SUMMARY.md). Keep chapters at that directory level
+so they share mdBook's startup scripts. Run `mdbook serve apps/website/modding`
+for a live preview, or open `apps/website/modding/book/index.html` after a
+build. Leave generated files out of Git.
+
+Build from a checkout that includes [Prism Cross](../../mods/prism-cross/)
+and [the Glass Choir](../../mods/martel-chamber/). The book includes their
+example code directly. Rebuild after changing those files to update the
+examples. No game installation or imported assets are needed to build it.
+
+To try the website integration, rebuild the book and restart the server.
+Open <http://127.0.0.1:3000/modding/>. The server reads the generated script
+hashes on startup. If the book is absent or `print.html` cannot be read,
+the server redirects guide links to the chapter list on GitHub.
 
 ## Configuration
 
@@ -22,6 +44,7 @@ Restart after editing templates or static files. Without Nix, install Rust and a
 | `RESONANCE_WEB_LISTEN` | `127.0.0.1:3000` |
 | `RESONANCE_WEB_URL` | `http://127.0.0.1:3000` (public origin, no trailing slash) |
 | `RESONANCE_WEB_DATA` | `apps/website/data` in the source tree |
+| `RESONANCE_WEB_BOOK` | `apps/website/modding/book` in the source tree |
 | `RESONANCE_WEB_REGISTRATION` | `false`; set `true` to allow sign-ups |
 | `RESONANCE_WEB_TRUSTED_PROXIES` | Empty; comma-separated proxy IPs |
 | `RESONANCE_WEB_DISK_RESERVE_MIB` | `2048` |
@@ -30,21 +53,32 @@ Use `RUST_LOG` to adjust logging.
 
 ## Deployment
 
-Build on the Linux server, then install the [systemd service](deploy/resonance-website.service):
+Install `rsync` alongside the build tools on the Linux server. Reserve
+`/opt/resonance-website/modding/` for the generated book only. The `--delete`
+option removes files from that directory if the new build omits them.
+
+Run these commands from the repository root to install the
+[systemd service](deploy/resonance-website.service).
 
 ```sh
 cargo build --release --locked --manifest-path apps/website/Cargo.toml
 sudo useradd --system --user-group --home-dir /var/lib/resonance-website --no-create-home --shell /usr/sbin/nologin resonance-website
 sudo install -D -m 0755 apps/website/target/release/resonance-website /opt/resonance-website/resonance-website
+sudo install -d /opt/resonance-website/modding
+mdbook build apps/website/modding &&
+    sudo rsync --recursive --times --delete apps/website/modding/book/ /opt/resonance-website/modding/
 sudo install -m 0644 apps/website/deploy/resonance-website.service /etc/systemd/system/
 sudo systemctl daemon-reload
 sudo systemctl enable --now resonance-website
 ```
 
-Skip `useradd` on subsequent deployments and restart the service after replacing
-the binary. Check `/healthz` or `journalctl -u resonance-website`.
-The service stores data in `/var/lib/resonance-website`; back up that whole directory
-with the service stopped.
+On upgrades, skip `useradd` and replace the last command with
+`sudo systemctl restart resonance-website`. Restart even for book-only updates.
+The server reads `print.html` at startup to build the book's Content Security
+Policy. Check `/healthz` or `journalctl -u resonance-website`.
+
+The service stores user data separately in `/var/lib/resonance-website`.
+Back up that whole directory with the service stopped.
 
 The service trusts local Caddy. Terminate HTTPS there and overwrite the client-IP
 header used for login rate limiting:

@@ -132,6 +132,9 @@ impl Battle {
         let discovered = if matches!(kind, Effect::Scan) {
             let mut loan = provider.acquire_scan(request)?;
             // Gameplay writes remain infallible until the loan is consumed.
+            if effect.policy.records_gel_use {
+                loan.item.record_gel_use();
+            }
             let learned = loan.scan();
             self.commit_item_effect(effect, cues);
             loan.consume();
@@ -141,15 +144,29 @@ impl Battle {
             if effect.policy.records_gel_use {
                 loan.record_gel_use();
             }
+            if effect.policy.records_potion_use {
+                let mut credit = |actor: ActorId| {
+                    let count = &mut self.ledger.achievements[actor.index()].potions;
+                    *count = count.saturating_add(1);
+                };
+                match kind {
+                    Effect::PartyRecover { .. } => {
+                        for recovery in &effect.recoveries {
+                            credit(recovery.actor);
+                        }
+                    }
+                    // Battle-wide effects have no individual recipient.
+                    Effect::AllDivide
+                    | Effect::AllMultiply
+                    | Effect::UnisonGauge
+                    | Effect::Hourglass => {}
+                    _ => credit(request.target),
+                }
+            }
             self.commit_item_effect(effect, cues);
             loan.consume();
             false
         };
-        // Bottles and regional potions count for their recipient, not the thrower.
-        if (14..=21).contains(&request.item) {
-            let count = &mut self.ledger.achievements[request.target.index()].potions;
-            *count = count.saturating_add(1);
-        }
         self.ledger.item_consumed(user);
         self.ledger.item_effect();
         self.items.cooldown = ITEM_COOLDOWN_TICKS;
@@ -265,6 +282,17 @@ impl Battle {
         }
         if matches!(policy.effect, Effect::AllDivide) {
             self.items.all_divide = true;
+        }
+        match policy.effect {
+            Effect::AllMultiply => self.items.all_multiply = true,
+            Effect::Haste { percent, updates } => {
+                self.set_haste(request.target, crate::ActionRate::new(percent, updates));
+            }
+            Effect::UnisonGauge if self.prepared.unison_available => {
+                self.unison_gauge = crate::MAX_UNISON_GAUGE;
+            }
+            Effect::Overlimit => self.grant_overlimit(request.target, cues),
+            _ => {}
         }
         if matches!(policy.effect, Effect::Hourglass) {
             let user_side = self.actors[request.user.index()].side;

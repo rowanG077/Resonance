@@ -113,21 +113,9 @@ pub fn read(
         let motion = match part.prepared_motion(index, &bytes) {
             Some(motion) => motion,
             None => {
-                if !motions
-                    .get(&clip.motion)
-                    .is_some_and(|(captured, _)| crate::same_bytes(captured, &bytes))
-                {
-                    motions.insert(
-                        clip.motion.clone(),
-                        (bytes.clone(), NamedMotion::decode(&bytes)?),
-                    );
-                }
-                Arc::new(
-                    motions[&clip.motion]
-                        .1
-                        .bind(&part.bone_names, &clip.joints)
-                        .with_context(|| format!("field attachment motion {}", clip.motion))?,
-                )
+                clip.bind_captured(bytes, &part.bone_names, motions)
+                    .with_context(|| format!("field attachment motion {}", clip.motion))?
+                    .1
             }
         };
         ensure!(

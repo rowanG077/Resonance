@@ -1,5 +1,5 @@
 //! Field scene instances: shared cooked assets, independent actor state.
-use crate::native::{DistanceFog, MeshMaterial2d, MeshMaterial3d};
+use crate::native::{DistanceFog, MeshMaterial3d};
 #[path = "field_backdrop.rs"]
 mod backdrop;
 #[cfg(test)]
@@ -22,9 +22,9 @@ use super::{
 };
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::{
-    camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
+    camera::{RenderTarget, visibility::RenderLayers},
     render::{
-        render_resource::{TextureFormat, TextureUsages},
+        render_resource::TextureUsages,
         view::screenshot::{Screenshot, ScreenshotCaptured},
     },
     window::ExitCondition,
@@ -35,10 +35,7 @@ use bevy::{
     prelude::*,
 };
 pub(super) use prediction::Prediction;
-use resonance_content::{
-    HEIGHT, WIDTH,
-    field::{DrawStage, FieldAssets, MODEL_DRAW_SPAN, SCENERY_RESOURCE_BASE},
-};
+use resonance_content::field::{DrawStage, FieldAssets, MODEL_DRAW_SPAN, SCENERY_RESOURCE_BASE};
 use resonance_events::effect::Blend;
 use resonance_events::input::{Button, Buttons};
 use resonance_events::{Face, effect::LightPosition};
@@ -362,15 +359,17 @@ pub(super) type CachedGraphics = Arc<Mutex<Option<Graphics>>>;
 #[derive(Resource)]
 pub(super) struct Art {
     cache: Weak<Mutex<Option<Graphics>>>,
-    pub(super) map: u32,
+    cacheable: bool,
+    pub(super) map: resonance_content::field::document::Key,
     pub(super) models: BTreeMap<u32, Vec<Part>>,
     pub(super) failed_models: BTreeSet<u32>,
+    pub(super) save_points: BTreeSet<u32>,
     pub(super) environment: resonance_content::field::FieldEnvironment,
     texture_animations: Vec<resonance_content::field::FieldTextureAnimation>,
     instances: BTreeMap<i32, Vec<Entity>>,
     pub(super) ready: bool,
     pub(super) gpu: Option<u32>,
-    pub(super) model_revision: u64,
+    pub(super) model_revision: Arc<()>,
     pub(super) retaining_output: bool,
     pub(super) loads: super::loading::LoadTasks,
     pub(super) loading_since: Instant,
@@ -435,7 +434,9 @@ impl ActorPart {
         Self {
             actor,
             instance: source.instance,
-            resource: source.model_resource(),
+            resource: source
+                .model_resource()
+                .expect("actor part has a selected model"),
             part,
             pass,
             materials,
@@ -449,7 +450,18 @@ impl ActorPart {
     }
 
     pub(super) fn current(&self, actor: &resonance_events::Actor) -> bool {
-        self.instance == actor.instance && self.resource == actor.model_resource()
+        self.instance == actor.instance && Some(self.resource) == actor.model_resource()
+    }
+
+    /// Local clips belong to the bound model, which a costume can replace.
+    pub(super) fn clip_index(
+        &self,
+        animation: &resonance_events::Animation,
+        clips: &[resonance_content::SceneClip],
+    ) -> Option<usize> {
+        clips
+            .iter()
+            .position(|clip| animation.matches(clip, self.resource))
     }
 
     pub(super) fn disable(&mut self) {
@@ -465,6 +477,7 @@ pub(super) fn model_surfaces<'a>(
     unlit: bool,
     resource: u32,
     index: usize,
+    save_point: bool,
 ) -> impl Iterator<Item = TitleSurface> + 'a {
     let part = &models[&resource][index];
     part.materials
@@ -479,14 +492,14 @@ pub(super) fn model_surfaces<'a>(
                     .then(|| model_toon_ramp(models, toon_ramp, resource, index, spec, None))
                     .flatten(),
                 constant_color: part.spec.outline_color_for(spec).is_some(),
-                blend: if resource == resonance_content::field::SAVE_POINT_RESOURCE {
+                blend: if save_point {
                     Some(Blend::Additive)
                 } else {
                     spec.blend.then_some(Blend::Alpha)
                 },
                 depth_write: spec.depth_write,
                 // The circle's translucent shell is visible from both sides.
-                cull: if resource == resonance_content::field::SAVE_POINT_RESOURCE {
+                cull: if save_point {
                     resonance_content::CullFace::None
                 } else {
                     spec.cull
@@ -518,15 +531,35 @@ pub(super) fn model_toon_ramp(
 }
 
 impl Art {
+    /// Re-entering the same map can capture a different script and set of models.
+    pub(super) fn belongs_to(&self, session: &super::new_game::Session) -> bool {
+        session.field_key() == Some(&self.map)
+            && std::ptr::eq(
+                self.cache.as_ptr(),
+                Arc::as_ptr(&session.field_package().graphics),
+            )
+    }
+
     fn has_actor_instances(&self, world: &resonance_events::GameWorld) -> bool {
         world.field_model_actors().all(|(id, actor)| {
-            !self.models.contains_key(&actor.model_resource()) || self.instances.contains_key(id)
+            actor
+                .model_resource()
+                .is_none_or(|resource| !self.models.contains_key(&resource))
+                || self.instances.contains_key(id)
         })
+    }
+
+    pub(super) fn register_model(&mut self, actor: &resonance_content::field::ActorAssets) {
+        if actor.native_resource == Some(resonance_content::field::SAVE_POINT_RESOURCE) {
+            self.save_points.insert(actor.resource);
+        } else {
+            self.save_points.remove(&actor.resource);
+        }
     }
 
     /// Script replacements belong to this live entry, not the captured package.
     pub(super) fn invalidate(&mut self) {
-        self.cache = Weak::new();
+        self.cacheable = false;
     }
     pub(super) fn begin_model_load(&mut self, resident: &super::loading::Resident) {
         // Only a running field has already published a frame for this scene.
@@ -535,7 +568,7 @@ impl Art {
             && resident.active.load(std::sync::atomic::Ordering::Acquire);
         self.ready = false;
         self.gpu = None;
-        self.model_revision += 1;
+        self.model_revision = Arc::new(());
         self.loading_since = Instant::now();
         resident
             .active
@@ -547,7 +580,14 @@ impl Art {
         resource: u32,
         index: usize,
     ) -> impl Iterator<Item = TitleSurface> + 'a {
-        model_surfaces(&self.models, &self.toon_ramp, self.unlit, resource, index)
+        model_surfaces(
+            &self.models,
+            &self.toon_ramp,
+            self.unlit,
+            resource,
+            index,
+            self.save_points.contains(&resource),
+        )
     }
     pub(super) fn toon_ramp_for(
         &self,
@@ -642,7 +682,7 @@ pub(super) fn reset_live(world: &mut World) {
     super::field_model_particles::retire(world);
     if let Some(mut art) = world.get_resource_mut::<Art>() {
         art.retaining_output = false;
-        art.model_revision += 1;
+        art.model_revision = Arc::new(());
         let instances = std::mem::take(&mut art.instances);
         for entity in instances.into_values().flatten() {
             world.despawn(entity);
@@ -688,7 +728,7 @@ pub(super) fn ready(world: &mut World) -> bool {
         .map(|p| art.models.get(&p.resource).map_or(1, Vec::len))
         .sum::<usize>();
     art.ready
-        && art.map == session.map_id()
+        && art.belongs_to(session)
         && art.has_actor_instances(&session.field().events.world)
         && world
             .query::<&ActorPart>()
@@ -707,7 +747,7 @@ pub(super) fn retire_live(world: &mut World) {
         && session.is_field()
         && world
             .get_resource::<Art>()
-            .is_none_or(|art| art.map == session.map_id())
+            .is_none_or(|art| art.belongs_to(session))
     {
         return;
     }
@@ -730,7 +770,9 @@ pub(super) fn retire_live(world: &mut World) {
         ui.despawn(world);
         effects.despawn(world);
         art.retaining_output = false;
-        if let Some(cache) = art.cache.upgrade() {
+        if art.cacheable
+            && let Some(cache) = art.cache.upgrade()
+        {
             *cache.lock().unwrap() = Some((art, effects));
         }
     }
@@ -747,7 +789,6 @@ fn load_live(
     prefetch: Option<Res<super::loading::FieldPrefetch>>,
     server: Res<AssetServer>,
     ui_resident: Res<super::field_ui::Resident>,
-    resident: Res<super::loading::Resident>,
     shared_effects: Option<Res<super::field_effects::Shared>>,
     shared_shadows: Option<Res<SharedShadows>>,
     mut materials: ResMut<Assets<super::field_ui::Surface>>,
@@ -768,7 +809,6 @@ fn load_live(
     let mut ui = match super::field_ui::Artwork::load_with(
         session.field_assets(),
         session.data().clone(),
-        session.field_package().skits.clone(),
         &server,
         &mut materials,
         &mut images,
@@ -797,10 +837,6 @@ fn load_live(
         &mut meshes,
         &mut surfaces,
         &files,
-        resident
-            .common
-            .get()
-            .and_then(|common| common.field.as_ref()),
         shared_effects.as_deref(),
     ) {
         Ok(effects) => effects,
@@ -811,9 +847,15 @@ fn load_live(
     };
     commands.insert_resource(effects);
     commands.insert_resource(ui);
-    let selected = selected_costumes(&session.events().world);
+    let (selected, deferred) = match costume_selection(&session.events().world, &files) {
+        Ok(selection) => selection,
+        Err(error) => {
+            failures.fatal("field costume selection", error);
+            return;
+        }
+    };
     let mut art = load_art_selected(session.field_assets(), &server, |resource| {
-        !is_costume(resource) || selected.contains(&resource)
+        !deferred.contains(&resource) || selected.contains(&resource)
     });
     if let Some(shared) = shared_shadows.as_deref() {
         art.shadows.reuse(shared);
@@ -841,8 +883,7 @@ fn load_live(
 }
 
 pub(super) fn gather_controls(
-    input: Res<ButtonInput<KeyCode>>,
-    pads: Query<&Gamepad>,
+    (input, pads): (Res<ButtonInput<KeyCode>>, Query<&Gamepad>),
     mut controls: ResMut<Controls>,
     testing: Option<Res<super::testing::Controls>>,
     mut session: Option<ResMut<super::new_game::Session>>,
@@ -997,7 +1038,6 @@ mod control_tests {
             let mut gamepad = world.get_mut::<Gamepad>(pad).unwrap();
             gamepad.analog_mut().set(GamepadAxis::LeftStickX, x);
             gamepad.analog_mut().set(GamepadAxis::LeftStickY, y);
-            drop(gamepad);
             world.run_system_once(gather_controls).unwrap();
             let input = &world.resource::<Controls>().input;
             assert!(input.run, "stick {x}, {y}");
@@ -1165,19 +1205,25 @@ pub(super) fn advance_live(
     mut failures: Failures,
     resident: Res<super::loading::Resident>,
     scenario: Option<ResMut<super::saves::ScenarioInput>>,
+    audio: Option<Res<super::field_audio::Control>>,
     testing: Option<Res<super::testing::Controls>>,
 ) {
     if testing.is_some_and(|c| c.skipping) {
         return;
     }
-    let Some(session) = &mut session else {
+    let Some(session) = session.as_mut().filter(|session| session.is_field()) else {
         controls.clear_actions();
         return;
     };
+    if !session.media_ready_for_update(&resident, audio.as_deref(), |scope, error| {
+        failures.fatal(scope, error)
+    }) {
+        controls.clear_actions();
+        return;
+    }
     if !resident.active.load(std::sync::atomic::Ordering::Acquire)
-        || session.overworld().is_some()
         || !session.ready_for_field
-        || session.audio.is_some()
+        || session.events().world.blocked_by_movie()
         || session.field().events.world.field_transition.is_some()
         || session.field().events.battle_pending()
         || !session.field().events.world.resource_requests.is_empty()
@@ -1185,7 +1231,7 @@ pub(super) fn advance_live(
         controls.clear_actions();
         return;
     }
-    let Some(art) = art.filter(|a| a.ready && a.map == session.map_id()) else {
+    let Some(art) = art.filter(|a| a.ready && a.belongs_to(session)) else {
         return;
     };
     if !weapons.ready(&session.field().events.world) {
@@ -1204,7 +1250,7 @@ pub(super) fn advance_live(
             return;
         }
     }
-    match ui.skit_ready(session.field(), &images, &server) {
+    match ui.skit_ready(session.field().active_skit.as_ref(), &images, &server) {
         Ok(true) => {}
         Ok(false) => {
             controls.clear_actions();
@@ -1528,21 +1574,83 @@ fn ui(
     }
 }
 
-pub(super) fn is_costume(resource: u32) -> bool {
-    resource & 0xff00_0000 == 0x2300_0000
+/// Defer alternative costume artwork while retaining each character's declared default.
+pub(super) fn deferred_costumes(
+    namespace: &resonance_content::library::Library,
+) -> Result<BTreeSet<u32>> {
+    let costumes = namespace.catalogue::<resonance_content::costumes::Entry>()?;
+    let models = namespace.catalogue::<resonance_content::field::document::Model>()?;
+    let mut defaults = BTreeSet::new();
+    for initial in namespace
+        .catalogue::<resonance_content::characters::Entry>()?
+        .values()
+        .filter_map(|character| character.initial.as_ref())
+    {
+        if let Some(model) = &costumes.get(&initial.costume)?.field {
+            defaults.insert(model);
+        }
+    }
+    costumes
+        .values()
+        .filter_map(|costume| costume.field.as_ref())
+        .filter(|model| !defaults.contains(model))
+        .map(|model| Ok(u32::try_from(models.resolve(model)?)?))
+        .collect()
 }
 
-pub(super) fn selected_costumes(world: &resonance_events::GameWorld) -> BTreeSet<u32> {
+pub(super) fn party_costume_keys(
+    party: &resonance_events::party::Party,
+    namespace: &resonance_content::library::Library,
+) -> Result<BTreeSet<resonance_content::field::document::ModelKey>> {
+    let mut selected = BTreeSet::new();
+    for member in &party.members {
+        if let Some(model) = member.costume.field_model(namespace)? {
+            selected.insert(model);
+        }
+    }
+    Ok(selected)
+}
+pub(super) fn selected_costume_keys(
+    world: &resonance_events::GameWorld,
+    namespace: &resonance_content::library::Library,
+) -> Result<BTreeSet<resonance_content::field::document::ModelKey>> {
     world
         .party
+        .as_ref()
+        .map(|party| party_costume_keys(party, namespace))
+        .transpose()
+        .map(Option::unwrap_or_default)
+}
+
+pub(super) fn selected_costumes(
+    world: &resonance_events::GameWorld,
+    namespace: &resonance_content::library::Library,
+) -> Result<BTreeSet<u32>> {
+    let models = namespace.catalogue::<resonance_content::field::document::Model>()?;
+    let mut selected = selected_costume_keys(world, namespace)?
         .iter()
-        .flat_map(|party| {
-            party.members.iter().enumerate().map(|(index, member)| {
-                resonance_content::appearance::costume_resource(index as u32 + 1, member.costume)
-            })
-        })
-        .chain(world.actors.values().map(|actor| actor.model_resource()))
-        .collect()
+        .map(|key| Ok(u32::try_from(models.resolve(key)?)?))
+        .collect::<Result<BTreeSet<_>>>()?;
+    selected.extend(
+        world
+            .actors
+            .values()
+            .filter_map(|actor| actor.model_resource()),
+    );
+    Ok(selected)
+}
+
+fn costume_selection(
+    world: &resonance_events::GameWorld,
+    files: &resonance_content::prepared::Files,
+) -> Result<(BTreeSet<u32>, BTreeSet<u32>)> {
+    let namespace = files
+        .library()
+        .context("field metadata namespace is unavailable")?;
+    Ok((
+        selected_costumes(world, namespace)?,
+        deferred_costumes(namespace)?,
+    ))
 }
 
 fn load_costumes(
@@ -1550,16 +1658,24 @@ fn load_costumes(
     art: Option<ResMut<Art>>,
     server: Res<AssetServer>,
     resident: Res<super::loading::Resident>,
+    mut failures: Failures,
 ) {
     let Some(session) = session.filter(|s| s.is_field()) else {
         return;
     };
-    let Some(mut art) = art.filter(|a| a.map == session.map_id()) else {
+    let Some(mut art) = art.filter(|a| a.belongs_to(&session)) else {
         return;
     };
-    let selected = selected_costumes(&session.events().world);
+    let files = session.files();
+    let (selected, deferred) = match costume_selection(&session.events().world, &files) {
+        Ok(selection) => selection,
+        Err(error) => {
+            failures.fatal("field costume selection", error);
+            return;
+        }
+    };
     for actor in &session.field_assets().actors {
-        if is_costume(actor.resource)
+        if deferred.contains(&actor.resource)
             && selected.contains(&actor.resource)
             && !art.models.contains_key(&actor.resource)
             && !art.failed_models.contains(&actor.resource)
@@ -1576,6 +1692,37 @@ fn load_costumes(
     }
 }
 
+pub(super) fn model_parts(
+    field: &FieldAssets,
+    include_actor: impl Fn(u32) -> bool,
+) -> impl Iterator<Item = (u32, &[resonance_content::ScenePart])> {
+    field
+        .actors
+        .iter()
+        .filter(move |actor| include_actor(actor.resource))
+        .map(|actor| (actor.resource, actor.parts.as_slice()))
+        .chain(field.parts.iter().map(|part| {
+            (
+                SCENERY_RESOURCE_BASE + u32::from(part.resource),
+                std::slice::from_ref(part),
+            )
+        }))
+}
+
+pub(super) fn load_toon_ramp(
+    field: &FieldAssets,
+    server: &AssetServer,
+    loads: &super::loading::LoadTasks,
+) -> Handle<Image> {
+    server
+        .load_builder()
+        .with_guard(loads.ticket())
+        .with_settings(|s: &mut ImageLoaderSettings| {
+            s.sampler = ImageSampler::linear();
+        })
+        .load(field.toon_ramp.clone())
+}
+
 fn load_art(manifest: &FieldAssets, server: &AssetServer) -> Art {
     load_art_selected(manifest, server, |_| true)
 }
@@ -1586,36 +1733,36 @@ fn load_art_selected(
     include: impl Fn(u32) -> bool,
 ) -> Art {
     let loads = super::loading::LoadTasks::default();
-    let mut models = BTreeMap::new();
-    for (resource, parts) in manifest
-        .actors
-        .iter()
-        .filter(|actor| include(actor.resource))
-        .map(|a| (a.resource, a.parts.clone()))
-        .chain(manifest.parts.iter().map(|p| {
-            (
-                SCENERY_RESOURCE_BASE + u32::from(p.resource),
-                vec![p.clone()],
-            )
-        }))
-    {
-        let parts = parts
-            .into_iter()
-            .map(|spec| Part::load(spec, server, &loads))
-            .collect();
-        models.insert(resource, parts);
-    }
+    let models = model_parts(manifest, include)
+        .map(|(resource, parts)| {
+            let parts = parts
+                .iter()
+                .cloned()
+                .map(|part| Part::load(part, server, &loads))
+                .collect();
+            (resource, parts)
+        })
+        .collect();
     Art {
         cache: Weak::new(),
-        map: manifest.map_id,
+        cacheable: true,
+        map: manifest.key.clone(),
         texture_animations: manifest.texture_animations.clone(),
         environment: manifest.environment.clone(),
         models,
         failed_models: BTreeSet::new(),
+        save_points: manifest
+            .actors
+            .iter()
+            .filter(|actor| {
+                actor.native_resource == Some(resonance_content::field::SAVE_POINT_RESOURCE)
+            })
+            .map(|actor| actor.resource)
+            .collect(),
         instances: BTreeMap::new(),
         ready: false,
         gpu: None,
-        model_revision: 0,
+        model_revision: Arc::new(()),
         retaining_output: false,
         loading_since: Instant::now(),
         unlit: false,
@@ -1626,16 +1773,19 @@ fn load_art_selected(
             .map(|path| panorama::Artwork::load(path, server, &loads)),
         water: manifest.water.clone().map(water::Artwork::new),
         shadows: shadows::Artwork::load(&manifest.contact_shadow, server),
-        toon_ramp: server
-            .load_builder()
-            .with_guard(loads.ticket())
-            .with_settings(|s: &mut ImageLoaderSettings| {
-                s.is_srgb = false;
-                s.sampler = ImageSampler::linear();
-            })
-            .load(manifest.toon_ramp.clone()),
+        toon_ramp: load_toon_ramp(manifest, server, &loads),
         loads,
     }
+}
+
+#[cfg(test)]
+pub(super) fn prepared_live_test_art(
+    session: &super::new_game::Session,
+    server: &AssetServer,
+) -> Art {
+    let mut art = prepared_test_art(session.field_assets(), server);
+    art.cache = Arc::downgrade(&session.field_package().graphics);
+    art
 }
 
 #[cfg(test)]
@@ -1702,18 +1852,11 @@ fn prepare(
                 .resolve(&mut assets)
                 .with_context(|| format!("model {resource}, {}", part.spec.mesh))?;
             if !resolved
-                && part.layout.is_some()
+                && let Some(layout) = &part.layout
                 && *resource == SCENERY_RESOURCE_BASE + u32::from(part.spec.resource)
                 && DrawStage::scenery(part.spec.resource) == Some(DrawStage::Foreground)
             {
-                for (primitives, material) in part
-                    .layout
-                    .as_ref()
-                    .unwrap()
-                    .meshes
-                    .iter()
-                    .zip(&mut part.spec.materials)
-                {
+                for (primitives, material) in layout.meshes.iter().zip(&mut part.spec.materials) {
                     // Translucent light panels must not occlude later scenery.
                     // Solid meshes keep depth between faces even if vertex opacity
                     // varies by one 4-bit alpha step, as on Flanoir’s statues.
@@ -1816,7 +1959,7 @@ fn instances(
     session: State,
     mut surfaces: ResMut<Assets<TitleSurface>>,
     instances: Query<&ActorPart>,
-    mut missing_models: Local<BTreeSet<(u32, u32)>>,
+    mut missing_models: Local<BTreeSet<(resonance_content::field::document::Key, u32)>>,
 ) {
     profile_span!("field instances");
     for (&id, actor) in session.get().events.world.field_model_actors() {
@@ -1832,12 +1975,14 @@ fn instances(
                 commands.entity(entity).despawn();
             }
         }
-        let resource = actor.model_resource();
+        let Some(resource) = actor.model_resource() else {
+            continue;
+        };
         let Some(parts) = art.models.get(&resource) else {
             // Hidden service actors, including the ring controller, have no model.
             if !actor.interaction_anchor
-                && (actor.visible || resource != 0)
-                && missing_models.insert((art.map, resource))
+                && actor.visible
+                && missing_models.insert((art.map.clone(), resource))
             {
                 warn!(
                     "Field {} actor {} requested unavailable model resource {}",
@@ -1850,7 +1995,7 @@ fn instances(
             .iter()
             .enumerate()
             .flat_map(|(index, part)| {
-                (0..if actor.resource == resonance_content::field::SAVE_POINT_RESOURCE {
+                (0..if art.save_points.contains(&resource) {
                     2
                 } else if actor.wings.is_some() {
                     resonance_events::Wings::LAYERS
@@ -1861,7 +2006,7 @@ fn instances(
             })
             .map(|(index, part, pass)| {
                 let materials = art
-                    .surfaces(actor.model_resource(), index)
+                    .surfaces(resource, index)
                     .map(|surface| surfaces.add(surface))
                     .collect();
                 let root = commands
@@ -1980,7 +2125,7 @@ fn pose(
             .models
             .get(&instance.resource)
             .and_then(|parts| parts.get(instance.part));
-        let Some(part) = part.filter(|_| instance.resource == actor.model_resource()) else {
+        let Some(part) = part.filter(|_| Some(instance.resource) == actor.model_resource()) else {
             failures.skip(
                 "field actor rendering",
                 anyhow::anyhow!("actor {} has an unavailable model binding", instance.actor),
@@ -2059,7 +2204,7 @@ fn pose(
                     |layer| echo_color.map_or(f32::from(layer.alpha), |rgba| rgba[3]),
                 ) / 255.,
             )
-            * if actor.resource == resonance_content::field::SAVE_POINT_RESOURCE {
+            * if art.save_points.contains(&instance.resource) {
                 if sealed {
                     Vec4::new(255. / 64., 255. / 64., 255. / 64., 128. / 255.)
                 } else if instance.pass == 0 {
@@ -2072,7 +2217,7 @@ fn pose(
             };
         if actor.wings.is_none()
             && !actor.ring_station
-            && actor.resource != resonance_content::field::SAVE_POINT_RESOURCE
+            && !art.save_points.contains(&instance.resource)
             && let Some((_, n, a)) = future
         {
             tint.w += (f32::from(n.field_model_pose().opacity) / 255. - tint.w) * a;
@@ -2161,7 +2306,13 @@ fn pose(
                         / f32::from(variant.frames);
                 }
                 if channels.eyes == Some(binding.texture) {
-                    let frame = session.events.eye_frame(actor);
+                    let frame = match session.events.eye_frame(actor) {
+                        Ok(frame) => frame,
+                        Err(error) => {
+                            failures.fatal("field eye animation", anyhow::Error::msg(error));
+                            return;
+                        }
+                    };
                     offset[1] += f32::from(frame) / 16.;
                     applied.ack(Request::Eyes(instance.actor));
                 }
@@ -2299,16 +2450,14 @@ fn pose(
             Visibility::Hidden
         };
         let animation = actor.field_model_animation().and_then(|a| {
-            part.spec
-                .clips
-                .iter()
-                .position(|c| a.matches(c, actor.resource))
+            instance
+                .clip_index(a, &part.spec.clips)
                 .map(|index| (a, index))
         });
         let draw_stage = if save_point.is_some() {
             Layer::FieldOverlay(0)
         } else if (SCENERY_RESOURCE_BASE..=SCENERY_RESOURCE_BASE + u32::from(u16::MAX))
-            .contains(&actor.resource)
+            .contains(&instance.resource)
         {
             Layer::Scene(0)
         } else {
@@ -2488,7 +2637,7 @@ pub fn capture_dialogue(
 }
 
 fn capture_field(root: &Path, output: &Path, target: CaptureTarget<'_>) -> Result<()> {
-    capture_field_cached(root, output, target, &mut BTreeMap::new())
+    capture_field_cached(&mut FieldSequenceRenderer::new(root)?, output, target)
 }
 
 /// Consecutive frames from real scripts; no audio device or movie decoder.
@@ -2496,34 +2645,6 @@ pub fn capture_field_sequence(root: &Path, output: &Path, sequence: &FieldSequen
     FieldSequenceRenderer::new(root)?.capture(output, sequence)
 }
 
-/// Reuse prepared field data while giving each comparison a fresh simulation and renderer.
-pub struct FieldSequenceRenderer {
-    root: PathBuf,
-    packages: BTreeMap<u32, super::new_game::FieldPackage>,
-}
-impl FieldSequenceRenderer {
-    pub fn new(root: &Path) -> Result<Self> {
-        Ok(Self {
-            root: fs::canonicalize(root)?,
-            packages: BTreeMap::new(),
-        })
-    }
-    pub fn capture(&mut self, output: &Path, sequence: &FieldSequence) -> Result<()> {
-        sequence.validate()?;
-        capture_field_cached(
-            &self.root,
-            output,
-            CaptureTarget {
-                scene: sequence.scene.clone(),
-                at: sequence.at.clone(),
-                probe: sequence.probe.as_ref(),
-                sequence: Some(sequence),
-                ..Default::default()
-            },
-            &mut self.packages,
-        )
-    }
-}
 #[derive(Default)]
 struct CaptureTarget<'a> {
     scene: FieldScene,
@@ -2532,11 +2653,41 @@ struct CaptureTarget<'a> {
     preferences: Option<&'a resonance_content::menu_data::CustomizeSettings>,
     sequence: Option<&'a FieldSequence>,
 }
+
+/// Reuse prepared field data while giving each comparison a fresh simulation and renderer.
+pub struct FieldSequenceRenderer {
+    root: PathBuf,
+    library: resonance_content::library::Library,
+    packages: BTreeMap<resonance_content::field::document::Key, super::new_game::FieldPackage>,
+}
+impl FieldSequenceRenderer {
+    pub fn new(root: &Path) -> Result<Self> {
+        let root = fs::canonicalize(root)?;
+        Ok(Self {
+            library: resonance_content::library::Library::open(&root, &[])?,
+            root,
+            packages: BTreeMap::new(),
+        })
+    }
+    pub fn capture(&mut self, output: &Path, sequence: &FieldSequence) -> Result<()> {
+        sequence.validate()?;
+        capture_field_cached(
+            self,
+            output,
+            CaptureTarget {
+                scene: sequence.scene.clone(),
+                at: sequence.at.clone(),
+                probe: sequence.probe.as_ref(),
+                sequence: Some(sequence),
+                ..Default::default()
+            },
+        )
+    }
+}
 fn capture_field_cached(
-    root: &Path,
+    renderer: &mut FieldSequenceRenderer,
     output: &Path,
     target: CaptureTarget<'_>,
-    packages: &mut BTreeMap<u32, super::new_game::FieldPackage>,
 ) -> Result<()> {
     let resolution = target.sequence.map_or(Default::default(), |s| s.resolution);
     let setup_prompt = matches!(target.scene, FieldScene::NewGame);
@@ -2554,11 +2705,17 @@ fn capture_field_cached(
         _ => (None, 0),
     };
     let probe = target.probe;
-    let root = fs::canonicalize(root)?;
     let checkpoint = target.scene.checkpoint();
     let scene_entry = matches!(target.scene, FieldScene::Arrival { .. });
     let (mut assets, mut session, files) = if setup_prompt {
-        let entry = super::new_game::Session::load(&root)?;
+        let entry = super::new_game::Session::capture_start(
+            &renderer.library,
+            None,
+            None,
+            &mut Default::default(),
+            Default::default(),
+            || false,
+        )?;
         {
             let super::new_game::Scene::Field(field) = entry.scene else {
                 unreachable!()
@@ -2570,16 +2727,26 @@ fn capture_field_cached(
             )
         }
     } else {
-        let map = checkpoint.map_or(340, |c| c.map_id);
-        if let std::collections::btree_map::Entry::Vacant(entry) = packages.entry(map) {
-            entry.insert(super::new_game::FieldPackage::prepare(
-                &root,
-                map,
+        let map = match checkpoint {
+            Some(checkpoint) => checkpoint.field.clone(),
+            None => renderer
+                .library
+                .native_key::<resonance_content::field::document::Definition>(
+                    symphonia_constants::FieldId::Iselia0340.into(),
+                )?,
+        };
+        if let std::collections::btree_map::Entry::Vacant(entry) =
+            renderer.packages.entry(map.clone())
+        {
+            entry.insert(super::new_game::FieldPackage::capture(
+                &renderer.library,
+                &map,
                 &mut Default::default(),
                 || false,
+                resonance_content::diagnostics::Diagnostics::new(true),
             )?);
         }
-        let mut package = packages[&map].clone();
+        let mut package = renderer.packages[&map].clone();
         if let Some(script) = target.scene.script() {
             package.program = resonance_game::field::PreparedProgram::decode(
                 &script
@@ -2591,7 +2758,7 @@ fn capture_field_cached(
         let assets = package.assets.clone();
         let entry = if let Some(checkpoint) = checkpoint {
             let data = package.data.clone();
-            let available_fields = super::new_game::available_fields(&root)?;
+            let available_fields = package.files.catalogue()?.clone();
             if scene_entry {
                 ensure!(
                     checkpoint.position.iter().all(|v| v.is_finite())
@@ -2611,19 +2778,24 @@ fn capture_field_cached(
                     camera: checkpoint
                         .camera
                         .clone()
-                        .map(|camera| {
-                            camera
-                                .entry(i32::from(checkpoint.progress.party.field_leader))
-                                .map_err(anyhow::Error::msg)
-                        })
-                        .transpose()?,
+                        .map(resonance_game::field::CameraEntry::Restore),
                     ..Default::default()
                 }
             } else {
                 checkpoint.clone().entry(&assets, data, available_fields)?
             }
         } else {
-            Default::default()
+            resonance_game::field::FieldEntry {
+                persistent: resonance_events::PersistentState {
+                    party: Some(resonance_events::party::Party::new(
+                        &package.data,
+                        Default::default(),
+                    )?),
+                    ..Default::default()
+                },
+                available_fields: package.files.catalogue()?.clone(),
+                ..Default::default()
+            }
         };
         let mut session = package.enter(entry)?;
         if let Some(checkpoint) = checkpoint.filter(|_| !scene_entry) {
@@ -2636,11 +2808,6 @@ fn capture_field_cached(
             super::new_game::initialize_checkpoint(&mut session, checkpoint, &data)?;
         }
         (assets, session, package.files.clone())
-    };
-    session.events.world.voice_durations = if let Some(package) = packages.get(&assets.map_id) {
-        package.audio.voice_durations()
-    } else {
-        super::field_audio::Assets::load(&root, assets.map_id)?.voice_durations()
     };
     let target_dialogue = |player: &resonance_game::dialogue::DialoguePlayer| {
         dialogue_prefix.is_some_and(|prefix| {
@@ -2728,7 +2895,7 @@ fn capture_field_cached(
         assets.water = None;
     }
     let mut app = App::new();
-    super::loading::install(&mut app, &root, files.library());
+    super::loading::install(&mut app, files.library());
     *app.world()
         .resource::<super::loading::Resident>()
         .files
@@ -2741,7 +2908,7 @@ fn capture_field_cached(
     app.add_plugins(
         super::renderer::default_plugins()
             .set(AssetPlugin {
-                file_path: root.to_string_lossy().into_owned(),
+                file_path: renderer.root.to_string_lossy().into_owned(),
                 ..default()
             })
             .set(WindowPlugin {
@@ -2789,15 +2956,6 @@ fn capture_field_cached(
     );
     super::renderer::configure(&mut app);
     super::field_warm::install_capture(&mut app);
-    let ready = super::RenderReady::default();
-    app.insert_resource(ready.clone());
-    app.get_sub_app_mut(bevy::render::RenderApp)
-        .context("render application unavailable")?
-        .insert_resource(ready)
-        .add_systems(
-            bevy::render::Render,
-            super::check_pipelines.in_set(bevy::render::RenderSystems::Cleanup),
-        );
     let failure = target
         .sequence
         .map(|s| sequence::install(&mut app, output, s))
@@ -2840,7 +2998,6 @@ fn setup(
         &mut surfaces,
         &root.files,
         None,
-        None,
     )
     .expect("validated cooked field effects");
     commands.insert_resource(effects);
@@ -2854,13 +3011,6 @@ fn setup(
     let mut ui = super::field_ui::Artwork::load_with(
         &manifest.0,
         data,
-        session
-            .0
-            .events
-            .resources()
-            .skits
-            .clone()
-            .expect("capture skit data"),
         &server,
         &mut ui_materials,
         &mut images,
@@ -2870,73 +3020,14 @@ fn setup(
     .expect("validated cooked dialogue artwork");
     ui.prepare(&mut commands, &mut ui_materials);
     commands.insert_resource(ui);
-    let mut final_image =
-        Image::new_target_texture(size.width, size.height, TextureFormat::Bgra8UnormSrgb, None);
-    final_image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-    let final_image = images.add(final_image);
-    commands.insert_resource(super::Framebuffer(RenderTarget::Image(
-        final_image.clone().into(),
-    )));
-    let mut source = Image::new_target_texture(
-        size.width,
-        size.scene_height(),
-        TextureFormat::Bgra8Unorm,
-        None,
+    let (source, quad) = crate::display::Targets::capture(
+        &mut commands,
+        &mut images,
+        &mut meshes,
+        &mut outputs,
+        size,
     );
-    source.sampler = ImageSampler::linear();
-    source.texture_descriptor.usage |= TextureUsages::COPY_SRC;
-    let source = images.add(source);
-    commands.insert_resource(super::display::Targets {
-        source: source.clone(),
-        output: Some(final_image.clone()),
-    });
-    commands.spawn((
-        Camera2d,
-        Msaa::Off,
-        Camera {
-            order: 0,
-            clear_color: ClearColorConfig::None,
-            ..default()
-        },
-        RenderTarget::Image(source.clone().into()),
-        super::FieldOverlayCamera,
-        super::camera::overlay_alignment(),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: WIDTH as f32,
-                height: HEIGHT as f32,
-            },
-            ..OrthographicProjection::default_2d()
-        }),
-    ));
-    commands.spawn((
-        Mesh2d(meshes.add(Rectangle::new(WIDTH as f32, HEIGHT as f32))),
-        MeshMaterial2d(outputs.add(TitleOutput {
-            overlay: None,
-            source: source.clone(),
-            brightness: Vec4::new(1., 0., 0., 0.),
-        })),
-        RenderLayers::layer(2),
-        super::display::OutputQuad,
-        Transform::default(),
-    ));
-    commands.spawn((
-        Camera2d,
-        Msaa::Off,
-        RenderLayers::layer(2),
-        Camera {
-            order: 1,
-            ..default()
-        },
-        RenderTarget::Image(final_image.into()),
-        Projection::Orthographic(OrthographicProjection {
-            scaling_mode: ScalingMode::Fixed {
-                width: WIDTH as f32,
-                height: HEIGHT as f32,
-            },
-            ..OrthographicProjection::default_2d()
-        }),
-    ));
+    commands.entity(quad).insert(super::display::OutputQuad);
     let camera = session.0.events.world.field_camera.as_ref().unwrap();
     commands.spawn((
         Camera3d {

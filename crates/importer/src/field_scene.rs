@@ -1,27 +1,15 @@
 //! Field scenery from its four native model slots into GLB, KTX2 and scene.json.
 use crate::{
-    dol, field_actors, field_core, field_scene_banks, shared_animations, ui_emotions,
+    dol, field_actors, field_core, field_scene_banks, output, shared_animations, ui_emotions,
     ui_location_titles, world_cinematics, world_gpl, world_motion, world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_asset_writer::gltf;
-use resonance_content::{SceneClip, field::DrawStage};
+use resonance_content::field::DrawStage;
 use serde_json::{Value, json};
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
+use std::{collections::BTreeMap, fs, path::Path, sync::LazyLock};
 
 const LAYERS: [usize; 4] = [0, 10, 12, 2];
-
-// These six fields reuse Altessa's house's native idle scene motion. Keep one
-// editable GLB when the cooked clip really is identical; other releases may
-// supply different motion and retain their field-local file instead.
-fn shared_idle_owner(id: u32, section: usize) -> Option<&'static str> {
-    (section == 0 && matches!(id, 144 | 145 | 146 | 290 | 397 | 446))
-        .then_some("fields/altessas-house-0141/animations/motion-0.glb")
-}
 
 /// Debug menus resolve user-selected model IDs at runtime. Their scenery only
 /// selects these fixed banks (544's Lloyd bank is a native call at PC 0x134c).
@@ -34,29 +22,9 @@ fn debug_scene_bank_ids(id: u32) -> Option<&'static [u32]> {
 }
 
 fn annotate_doors(mesh: Vec<u8>) -> Result<Vec<u8>> {
-    let word = |at: usize| -> Result<usize> {
-        Ok(u32::from_le_bytes(
-            mesh.get(at..at + 4)
-                .context("truncated field GLB")?
-                .try_into()?,
-        ) as usize)
-    };
-    ensure!(
-        word(0)? == 0x4654_6c67 && word(4)? == 2,
-        "invalid field GLB"
-    );
-    let json_len = word(12)?;
-    ensure!(word(16)? == 0x4e4f_534a, "field GLB lacks JSON");
-    let binary_at = 20 + json_len;
-    let binary_len = word(binary_at)?;
-    ensure!(
-        word(binary_at + 4)? == 0x004e_4942,
-        "field GLB lacks geometry"
-    );
-    let binary = mesh
-        .get(binary_at + 8..binary_at + 8 + binary_len)
-        .context("truncated field geometry")?;
-    let mut gltf: Value = serde_json::from_slice(&mesh[20..binary_at])?;
+    let chunks = gltf::Glb::read(&mesh)?;
+    let binary = chunks.binary()?;
+    let mut gltf: Value = serde_json::from_slice(chunks.json)?;
     for node in gltf["nodes"]
         .as_array_mut()
         .context("field GLB lacks nodes")?
@@ -112,24 +80,43 @@ fn annotate_doors(mesh: Vec<u8>) -> Result<Vec<u8>> {
     gltf::pack_glb(&gltf, binary)
 }
 
-fn texture_animations(id: u32) -> Result<Option<Value>> {
-    // UV timing is authored gameplay behavior, absent from native GPL geometry.
-    // Identical rules share one entry in this maintained source catalogue.
-    #[derive(serde::Deserialize)]
-    struct Profile {
-        fields: Vec<u32>,
-        tracks: Vec<Value>,
+// UV timing and atmosphere are authored per field group, independently of its native geometry.
+#[derive(serde::Deserialize)]
+struct FieldGroup {
+    fields: Vec<u32>,
+    #[serde(flatten)]
+    recipe: SceneryRecipe,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SceneryRecipe {
+    TextureAnimations(Vec<Value>),
+    Environment(Value),
+}
+
+fn scene_settings(id: u32) -> Result<Value> {
+    static GROUPS: LazyLock<serde_json::Result<Vec<FieldGroup>>> =
+        LazyLock::new(|| serde_json::from_str(include_str!("field-scenery.json")));
+    let mut scene = json!({"settings":"fields/settings.jsonc"});
+    for group in GROUPS
+        .as_ref()?
+        .iter()
+        .filter(|group| group.fields.contains(&id))
+    {
+        let (key, name, value) = match &group.recipe {
+            SceneryRecipe::TextureAnimations(tracks) => {
+                ("texture_animations", "UV", Value::Array(tracks.clone()))
+            }
+            SceneryRecipe::Environment(value) => ("environment", "environment", value.clone()),
+        };
+        ensure!(
+            scene.get(key).is_none(),
+            "field {id} has duplicate {name} recipes"
+        );
+        scene[key] = value;
     }
-    let profiles: Vec<Profile> =
-        serde_json::from_str(include_str!("field-texture-animations.json"))?;
-    let mut selected = None;
-    for profile in profiles {
-        if profile.fields.contains(&id) {
-            ensure!(selected.is_none(), "field {id} has duplicate UV recipes");
-            selected = Some(Value::Array(profile.tracks));
-        }
-    }
-    Ok(selected)
+    Ok(scene)
 }
 
 fn camera_tracks(
@@ -137,7 +124,7 @@ fn camera_tracks(
     id: u32,
     root: &str,
     library: &Path,
-) -> Result<(BTreeMap<u32, String>, Vec<(String, Vec<u8>)>)> {
+) -> Result<(BTreeMap<u32, String>, crate::output::AssetFiles)> {
     let count = dol::u32(archive, 0)? as usize;
     let mut cameras = Vec::new();
     for section in 16..count {
@@ -189,28 +176,6 @@ fn panorama(archive: &[u8], id: u32, root: &str) -> Result<Option<(String, Vec<u
     Ok(Some((path, image)))
 }
 
-fn environment(id: u32) -> Result<Option<Value>> {
-    // Gameplay atmosphere is authored outside the native field archive. The
-    // shared defaults remain in fields/settings.json; these are field choices.
-    #[derive(serde::Deserialize)]
-    struct Profile {
-        fields: Vec<u32>,
-        environment: Value,
-    }
-    let profiles: Vec<Profile> = serde_json::from_str(include_str!("field-environments.json"))?;
-    let mut selected = None;
-    for profile in profiles {
-        if profile.fields.contains(&id) {
-            ensure!(
-                selected.is_none(),
-                "field {id} has duplicate environment recipes"
-            );
-            selected = Some(profile.environment);
-        }
-    }
-    Ok(selected)
-}
-
 fn water(id: u32) -> Option<Value> {
     if !(519..=521).contains(&id) {
         return None;
@@ -240,7 +205,7 @@ fn unbound_geometry(
     archive: &[u8],
     id: u32,
     root: &str,
-) -> Result<Option<(Value, Vec<(String, Vec<u8>)>)>> {
+) -> Result<Option<(Value, crate::output::AssetFiles)>> {
     if !caller_textured_model(id, 16) {
         return Ok(None);
     }
@@ -264,7 +229,7 @@ fn unbound_geometry(
     normalized[..4].copy_from_slice(&(end as u32).to_be_bytes());
     let base = format!("{root}/models/caller-textured");
     let mesh_path = format!("{base}/mesh.glb");
-    let scene_path = format!("{base}/scene.json");
+    let scene_path = format!("{base}/physical.jsonc");
     let (mesh, scene) = world_gpl::unbound_model(&normalized, &mesh_path)
         .with_context(|| format!("field {id} caller-textured GPL"))?;
     let files = vec![
@@ -287,27 +252,33 @@ fn local_overlay_path(id: u32, section: usize) -> Option<String> {
     match (id, section) {
         (77, 16) => Some(resonance_content::input_prompts::FIELD_BANK_PATH.into()),
         (354, 20..=29) => ui_emotions::picture_path(section),
-        (171, 23) => Some("effects/overlays/flames.json".into()),
-        (474 | 531, 19) => Some("ui/title/title-screen.json".into()),
-        (511..=518, 17) => Some("effects/overlays/gold-glow.json".into()),
-        (511..=518, 22) => Some("effects/overlays/gold-light-strip.json".into()),
+        (171, 23) => Some("effects/overlays/flames.jsonc".into()),
+        (474 | 531, 19) => Some("ui/title/title-screen.jsonc".into()),
+        (511..=518, 17) => Some("effects/overlays/gold-glow.jsonc".into()),
+        (511..=518, 22) => Some("effects/overlays/gold-light-strip.jsonc".into()),
         _ => None,
     }
 }
 
 fn global_overlay_path(id: u32) -> Option<&'static str> {
     match id {
-        38 => Some("ui/location-titles/iselia-japanese.json"),
-        49 => Some("ui/ending/party-with-kratos.json"),
-        50 => Some("ui/ending/party-with-zelos.json"),
-        51 => Some("ui/ending/fin.json"),
-        68611 => Some("effects/overlays/radial-burst.json"),
-        68614 => Some("effects/overlays/ornate-ring.json"),
+        38 => Some("ui/location-titles/iselia-japanese.jsonc"),
+        49 => Some("ui/ending/party-with-kratos.jsonc"),
+        50 => Some("ui/ending/party-with-zelos.jsonc"),
+        51 => Some("ui/ending/fin.jsonc"),
+        68611 => Some("effects/overlays/radial-burst.jsonc"),
+        68614 => Some("effects/overlays/ornate-ring.jsonc"),
         _ => None,
     }
 }
 
-fn overlay_paths(extracted: &Path, archive: &[u8], id: u32) -> Result<BTreeMap<i32, String>> {
+fn overlay_paths(
+    extracted: &Path,
+    exe: &[u8],
+    archive: &[u8],
+    id: u32,
+    resources: &field_actors::Resources,
+) -> Result<BTreeMap<i32, String>> {
     let mut paths = BTreeMap::new();
     let count = dol::u32(archive, 0)? as usize;
     for section in 16..count {
@@ -324,18 +295,15 @@ fn overlay_paths(extracted: &Path, archive: &[u8], id: u32) -> Result<BTreeMap<i
     }
     // Debug menus' unresolved selectors choose models interactively; their
     // statically declared calls select no global scene overlay pictures.
-    let global = if debug_scene_bank_ids(id).is_some() {
-        BTreeSet::new()
-    } else {
-        field_actors::declared_resources(extracted, id)?
-    };
-    for resource in global {
+    for resource in resources
+        .declared()
+        .filter(|_| debug_scene_bank_ids(id).is_none())
+    {
         let Some(path) = global_overlay_path(resource) else {
             continue;
         };
-        let source = field_actors::read_shared_resource(extracted, resource)?;
         ensure!(
-            dol::u32(&source, 0)? == 0x0020_af30,
+            resources.header(extracted, exe, resource)? == 0x0020_af30,
             "field {id} overlay {resource} is not a TPL"
         );
         paths.insert(i32::try_from(resource)?, path.into());
@@ -343,19 +311,25 @@ fn overlay_paths(extracted: &Path, archive: &[u8], id: u32) -> Result<BTreeMap<i
     Ok(paths)
 }
 
-pub fn cook_field_scene(extracted: &Path, library: &Path, id: u32) -> Result<()> {
+pub fn cook_field(extracted: &Path, library: &Path, id: u32) -> Result<()> {
     let (exe, archive) = field_core::read(extracted, id)?;
-    cook_from_source(extracted, library, id, &exe, &archive)
-}
-
-pub(crate) fn cook_from_source(
-    extracted: &Path,
-    library: &Path,
-    id: u32,
-    exe: &[u8],
-    archive: &[u8],
-) -> Result<()> {
-    publish(library, prepare(extracted, library, id, exe, archive)?)
+    let resources = if debug_scene_bank_ids(id).is_some() {
+        field_actors::Resources::default()
+    } else {
+        field_actors::Resources::read(&archive, false)?
+    };
+    output::write_files(
+        library,
+        prepare(
+            extracted,
+            library,
+            id,
+            &exe,
+            &archive,
+            &resources,
+            &Default::default(),
+        )?,
+    )
 }
 
 fn prepare(
@@ -364,26 +338,23 @@ fn prepare(
     id: u32,
     exe: &[u8],
     archive: &[u8],
-) -> Result<Vec<(String, Vec<u8>)>> {
-    let texture_animations = texture_animations(id)?;
-    let environment = environment(id)?;
+    resources: &field_actors::Resources,
+    mappings: &shared_animations::BankMappings,
+) -> Result<crate::output::AssetFiles> {
+    let mut scene = scene_settings(id)?;
     let water = water(id);
     let root = format!("fields/{}", field_core::field_name(id as usize));
-    let (cameras, camera_files) = camera_tracks(&archive, id, &root, library)?;
-    let panorama = panorama(&archive, id, &root)?;
-    let unbound = unbound_geometry(&archive, id, &root)?;
-    let overlays = overlay_paths(extracted, &archive, id)?;
+    let (cameras, camera_files) = camera_tracks(archive, id, &root, library)?;
+    let panorama = panorama(archive, id, &root)?;
+    let unbound = unbound_geometry(archive, id, &root)?;
+    let overlays = overlay_paths(extracted, exe, archive, id, resources)?;
     let banks = if let Some(ids) = debug_scene_bank_ids(id) {
-        let names: resonance_content::field::document::AnimationMappings = if ids.is_empty() {
-            resonance_content::field::document::AnimationMappings(BTreeMap::new())
-        } else {
-            crate::authoring::read_json(library, "animations/mappings.json")?
-        };
         ids.iter()
             .map(|&bank| {
                 Ok((
                     bank,
-                    names
+                    mappings
+                        .read(library)?
                         .target(bank)
                         .with_context(|| format!("debug field {id} lacks bank {bank}"))?
                         .to_owned(),
@@ -391,24 +362,22 @@ fn prepare(
             })
             .collect::<Result<BTreeMap<_, _>>>()?
     } else {
-        field_actors::animation_banks(extracted, exe, archive)?
+        resources.animation_banks(extracted, exe)?
     };
-    let scene_banks = if !banks.is_empty() {
-        ensure!(
-            crate::authoring::document_exists(library, "animations/mappings.json"),
-            "field {id} scene lacks animation mappings"
-        );
-        for &bank in banks.keys() {
-            let path = shared_animations::mapped_motion_path(library, bank)?;
+    let mut scene_banks = Vec::with_capacity(banks.len());
+    if !banks.is_empty() {
+        let mappings = mappings
+            .read(library)
+            .with_context(|| format!("field {id} scene lacks animation mappings"))?;
+        for (bank, name) in banks {
+            let motion = mappings.motion(bank)?;
             ensure!(
-                library.join(&path).is_file(),
-                "field {id} scene lacks {path}"
+                library.join(&motion).is_file(),
+                "field {id} scene lacks {motion}"
             );
+            scene_banks.push((bank, name, motion));
         }
-        Some(banks)
-    } else {
-        None
-    };
+    }
     let mut files = camera_files;
     if let Some((path, image)) = &panorama {
         files.push((path.clone(), image.clone()));
@@ -419,7 +388,7 @@ fn prepare(
     let mut textures = Vec::<(Vec<u8>, String)>::new();
     let mut parts = Vec::new();
     for section in LAYERS {
-        let Some(model) = field_core::optional_section(&archive, section)? else {
+        let Some(model) = field_core::optional_section(archive, section)? else {
             continue;
         };
         let index = parts.len();
@@ -484,33 +453,18 @@ fn prepare(
             material.draw_order += stage.offset();
             material.depth_write = section != 2;
         }
-        if let Some(motion) = field_core::optional_section(&archive, section + 1)? {
+        if let Some(motion) = field_core::optional_section(archive, section + 1)? {
             let bindings = world_gpl::animation_bindings(model)?;
             let encoded = world_motion::encode_bound(motion, &mesh, &bindings)
                 .with_context(|| format!("field {id} scenery motion {section}"))?;
-            let local_path = if index == 0 {
+            let motion_path = if index == 0 {
                 format!("{root}/animations/motion-0.glb")
             } else {
                 format!("{root}/animations/part-{index}-motion-0.glb")
             };
-            let motion_path = shared_idle_owner(id, section)
-                .filter(|owner| {
-                    fs::read(library.join(owner)).is_ok_and(|existing| existing == encoded)
-                })
-                .map(str::to_owned)
-                .unwrap_or_else(|| local_path.clone());
-            part.clips.push(SceneClip {
-                motion: motion_path.clone(),
-                joints: Default::default(),
-                resource_slot: 0,
-                duration_seconds: 0.,
-                animation_resource: None,
-                pose_chains: Vec::new(),
-            });
+            part.clips.push(output::clip(motion_path.clone(), 0, None));
             part.autoplay = true;
-            if motion_path == local_path {
-                files.push((motion_path, encoded));
-            }
+            files.push((motion_path, encoded));
         }
         files.push((mesh_path, mesh));
         parts.push(part);
@@ -518,43 +472,24 @@ fn prepare(
     for (bytes, path) in textures {
         files.push((path, bytes));
     }
-    if let Some(banks) = scene_banks {
+    if !scene_banks.is_empty() {
         field_scene_banks::append_shared_scenery_clips(
-            extracted, library, id, &archive, &mut parts, &banks,
+            extracted,
+            library,
+            exe,
+            archive,
+            &mut parts,
+            scene_banks,
         )
         .with_context(|| format!("field {id} shared scenery clips"))?;
     }
-    field_scene_banks::append_local_scenery_clips(&archive, &root, &mut parts)?;
-    // The field archive's trailing animation members are reusable across
-    // actors. Their script resource ID is based on the member slot.
-    let section_count = dol::u32(&archive, 0)? as usize;
-    for section in 16..section_count {
-        let Some(motion) = field_core::optional_section(&archive, section)? else {
-            continue;
-        };
-        if motion.len() < 36 || dol::u32(motion, 0)? != 0x007b_7960 {
-            continue;
-        }
-        let names = world_motion::indexed_track_names(motion)?;
-        let glb = world_motion::encode_named_indexed(motion, &names)
-            .with_context(|| format!("field {id} local animation section {section}"))?;
-        files.push((
-            format!("{root}/animations/local-motion-{}.glb", section - 16),
-            glb,
-        ));
-    }
-    let mut scene = json!({"parts":parts,"settings":"fields/settings.json"});
-    if let Some(environment) = environment {
-        scene["environment"] = environment;
-    }
+    field_scene_banks::append_local_scenery_clips(archive, &root, id, &mut parts, &mut files)?;
+    scene["parts"] = json!(parts);
     if let Some(water) = water {
         scene["water"] = water;
     }
     if let Some((bindings, _)) = unbound {
         scene["unbound_geometry"] = bindings;
-    }
-    if let Some(animation) = texture_animations {
-        scene["texture_animations"] = animation;
     }
     if !cameras.is_empty() {
         scene["camera_tracks"] = json!(cameras);
@@ -565,7 +500,7 @@ fn prepare(
     if matches!(id, 184 | 475)
         && overlays
             .values()
-            .any(|path| path == "effects/overlays/radial-burst.json")
+            .any(|path| path == "effects/overlays/radial-burst.jsonc")
     {
         let native = field_actors::read_shared_resource(extracted, 68611)?;
         files.extend(crate::field_overlays::overlay_files(
@@ -584,28 +519,22 @@ fn prepare(
         scene["overlays"] = json!(overlays);
     }
     files.push((
-        format!("{root}/scene.json"),
+        format!("{root}/scene.jsonc"),
         resonance_asset_writer::json::encode(&scene)?,
     ));
     Ok(files)
 }
 
-fn publish(library: &Path, files: Vec<(String, Vec<u8>)>) -> Result<()> {
-    for (path, bytes) in files {
-        crate::output::write(&library.join(&path), &bytes)?;
-    }
-    Ok(())
-}
-
 /// Convert field sources/scenery in parallel, then publish and finalize actors in order.
 /// Only one CPU-sized batch is retained; each actor reuses its opened native archive.
-pub fn cook_fields(extracted: &Path, library: &Path, fields: &[u32]) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, fields: &[u32]) -> Result<()> {
     // Field 141 owns the idle scenery motion reused by six later fields. Finish
     // its batch before preparing those consumers, retaining the original alias.
     let boundary = fields
         .iter()
         .position(|&id| id == 141)
         .map_or(fields.len(), |i| i + 1);
+    let mappings = shared_animations::BankMappings::default();
     let mut completed = 0;
     for section in [&fields[..boundary], &fields[boundary..]] {
         for batch in section.chunks(crate::parallel::workers()) {
@@ -617,18 +546,24 @@ pub fn cook_fields(extracted: &Path, library: &Path, fields: &[u32]) -> Result<(
                     field_core::field_name(id as usize)
                 );
                 let (exe, archive) = field_core::read(extracted, id)?;
-                let files = prepare(extracted, library, id, &exe, &archive)
-                    .with_context(|| format!("field {id} scene"))?;
-                Ok((id, exe, archive, files))
+                let resources =
+                    field_actors::Resources::read(&archive, debug_scene_bank_ids(id).is_some())?;
+                let files = prepare(
+                    extracted, library, id, &exe, &archive, &resources, &mappings,
+                )
+                .with_context(|| format!("field {id} scene"))?;
+                Ok((id, exe, archive, resources, files))
             })?;
-            for (id, exe, archive, files) in prepared {
-                publish(library, files)?;
+            for (id, exe, archive, resources, files) in prepared {
+                output::write_files(library, files)?;
                 eprintln!(
                     "    Finalizing actors: {} ({id})",
                     field_core::field_name(id as usize)
                 );
-                field_actors::cook_from_source(extracted, library, id, &exe, &archive)
-                    .with_context(|| format!("field {id} actors"))?;
+                field_actors::cook_from_source(
+                    extracted, library, id, &exe, &archive, &resources, &mappings,
+                )
+                .with_context(|| format!("field {id} actors"))?;
             }
             completed += batch.len();
         }

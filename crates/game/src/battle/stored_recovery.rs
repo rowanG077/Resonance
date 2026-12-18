@@ -7,19 +7,16 @@ use resonance_battle::{
     conditions::{Buff, Condition, Cure},
 };
 use resonance_content::battle_scene::Scene;
-
-pub const HEAL: u16 = 100;
-pub const CURE: u16 = 119;
-pub const ACID_RAIN: u16 = 226;
+use symphonia_constants::TechniqueId;
 
 pub(super) fn prepare(
-    catalogue: u16,
+    catalogue: TechniqueId,
     scene: &Scene,
     bank: &EffectResource,
     techniques: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    if catalogue == ACID_RAIN {
+    if catalogue == TechniqueId::AcidRain {
         return acid_rain(scene, bank, resources);
     }
     use RecoveryTargets::{Area, LivingAllies, SceneTarget, Target};
@@ -29,9 +26,9 @@ pub(super) fn prepare(
         duration: 1800,
     };
     let (active_ticks, age, benefit, targets, secondary_member) = match catalogue {
-        HEAL => (165, 0, SpellBenefit::Hp(60), Target, None),
-        CURE => (165, 0, SpellBenefit::Hp(100), Target, None),
-        102 => (
+        TechniqueId::Heal => (165, 0, SpellBenefit::Hp(60), Target, None),
+        TechniqueId::Cure => (165, 0, SpellBenefit::Hp(100), Target, None),
+        TechniqueId::Purify => (
             180,
             21,
             SpellBenefit::Cure(Cure::Physical),
@@ -41,23 +38,27 @@ pub(super) fn prepare(
             },
             None,
         ),
-        103 => (195, 0, SpellBenefit::Cure(Cure::Physical), Target, None),
-        105 => (
+        TechniqueId::Restore => (195, 0, SpellBenefit::Cure(Cure::Physical), Target, None),
+        TechniqueId::Nullify => (
             195,
             31,
             SpellBenefit::Cure(Cure::AntiMagic),
             LivingAllies,
             None,
         ),
-        106 => (195, 0, SpellBenefit::Cure(Cure::AntiMagic), Target, None),
-        108 => (195, 31, stat(Condition::AttackUp, 10), LivingAllies, None),
-        109 => (165, 0, stat(Condition::AttackUp, 15), Target, None),
-        111 => (195, 31, stat(Condition::DefenseUp, 10), LivingAllies, None),
-        112 => (195, 0, stat(Condition::DefenseUp, 15), Target, None),
-        117 | 118 => (
+        TechniqueId::AntiMagic => (195, 0, SpellBenefit::Cure(Cure::AntiMagic), Target, None),
+        TechniqueId::Acuteness => (195, 31, stat(Condition::AttackUp, 10), LivingAllies, None),
+        TechniqueId::Keenness => (165, 0, stat(Condition::AttackUp, 15), Target, None),
+        TechniqueId::FieldBarrier => (195, 31, stat(Condition::DefenseUp, 10), LivingAllies, None),
+        TechniqueId::Permaguard => (195, 0, stat(Condition::DefenseUp, 15), Target, None),
+        TechniqueId::HealingStream | TechniqueId::HealingWind => (
             215,
             31,
-            SpellBenefit::Hp(if catalogue == 117 { 9 } else { 10 }),
+            SpellBenefit::Hp(if catalogue == TechniqueId::HealingStream {
+                9
+            } else {
+                10
+            }),
             Area {
                 radius: scene
                     .recovery_radius
@@ -66,7 +67,7 @@ pub(super) fn prepare(
             },
             None,
         ),
-        120 => (
+        TechniqueId::HealingCircle => (
             210,
             31,
             SpellBenefit::Hp(15),
@@ -78,9 +79,9 @@ pub(super) fn prepare(
             },
             None,
         ),
-        121 => (225, 91, SpellBenefit::Resurrect(30), SceneTarget, None),
-        122 => (235, 81, SpellBenefit::Hp(70), LivingAllies, Some(2)),
-        123 => (225, 0, SpellBenefit::Buff(Buff::Revive), Target, None),
+        TechniqueId::Resurrection => (225, 91, SpellBenefit::Resurrect(30), SceneTarget, None),
+        TechniqueId::Revitalize => (235, 81, SpellBenefit::Hp(70), LivingAllies, Some(2)),
+        TechniqueId::Revive => (225, 0, SpellBenefit::Buff(Buff::Revive), Target, None),
         _ => anyhow::bail!("unknown stored recovery spell {catalogue}"),
     };
     let effect = EffectAppearance {
@@ -94,10 +95,10 @@ pub(super) fn prepare(
     }
     resources.effect(artwork)?;
     let recipient_member = match catalogue {
-        102 => Some(37),
-        105 => Some(42),
-        108 => Some(41),
-        111 => Some(22),
+        TechniqueId::Purify => Some(37),
+        TechniqueId::Nullify => Some(42),
+        TechniqueId::Acuteness => Some(41),
+        TechniqueId::FieldBarrier => Some(22),
         _ => None,
     };
     let recipient_effect = if let Some(member) = recipient_member {
@@ -108,12 +109,21 @@ pub(super) fn prepare(
             .or_else(|| (age == 0).then_some(effect))
     };
     let mut recovery = vec![SpellRecovery {
-        duration: if catalogue == 102 { 141 } else { 1 },
+        duration: if catalogue == TechniqueId::Purify {
+            141
+        } else {
+            1
+        },
         effect_placement: match catalogue {
-            102 | 103 | 105 | 108 | 109 | 111 | 112 | 123 => {
-                RecoveryEffectPlacement::RecipientFacingCenter
-            }
-            106 => RecoveryEffectPlacement::RecipientFacingCenterUnscaled,
+            TechniqueId::Purify
+            | TechniqueId::Restore
+            | TechniqueId::Nullify
+            | TechniqueId::Acuteness
+            | TechniqueId::Keenness
+            | TechniqueId::FieldBarrier
+            | TechniqueId::Permaguard
+            | TechniqueId::Revive => RecoveryEffectPlacement::RecipientFacingCenter,
+            TechniqueId::AntiMagic => RecoveryEffectPlacement::RecipientFacingCenterUnscaled,
             _ => Default::default(),
         },
         flash: None,
@@ -123,8 +133,8 @@ pub(super) fn prepare(
         effect: recipient_effect.map(|effect| (effect, Default::default())),
     }];
     let immunity = match catalogue {
-        103 => Some(Buff::PhysicalBarrier { persistent: false }),
-        106 => Some(Buff::MagicalBarrier { persistent: false }),
+        TechniqueId::Restore => Some(Buff::PhysicalBarrier { persistent: false }),
+        TechniqueId::AntiMagic => Some(Buff::MagicalBarrier { persistent: false }),
         _ => None,
     };
     if let Some(buff) = immunity {
@@ -135,9 +145,9 @@ pub(super) fn prepare(
         });
     }
     let repeats: &[u16] = match catalogue {
-        117 => &[25, 50, 75, 100],
-        118 => &[35, 70],
-        120 => &[30, 60, 90],
+        TechniqueId::HealingStream => &[25, 50, 75, 100],
+        TechniqueId::HealingWind => &[35, 70],
+        TechniqueId::HealingCircle => &[30, 60, 90],
         _ => &[],
     };
     if !repeats.is_empty() {
@@ -156,8 +166,10 @@ pub(super) fn prepare(
         ..stored_spells::scene_spell(
             scene, // Ground circles and their upper layers must share the same floor origin.
             match catalogue {
-                121 => SpellOrigin::SceneGround { toward_caster: 0. },
-                117 | 118 | 120 => SpellOrigin::TargetGround,
+                TechniqueId::Resurrection => SpellOrigin::SceneGround { toward_caster: 0. },
+                TechniqueId::HealingStream
+                | TechniqueId::HealingWind
+                | TechniqueId::HealingCircle => SpellOrigin::TargetGround,
                 _ => SpellOrigin::Target,
             },
             active_ticks,

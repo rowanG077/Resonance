@@ -3,6 +3,9 @@ use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, bail};
 use resonance_battle::{AttackEvent, AttackOrigin, AttackPose, EffectAppearance, ModelDefinition};
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_eagle(
@@ -11,16 +14,14 @@ impl Technique {
         model: Option<&ModelDefinition>,
     ) -> Result<PreparedAttack> {
         let timeline = self.authored_timeline(resources.voices.party_table())?;
-        let landing_ring = if self.catalogue == 187 {
+        let landing_ring = if self.catalogue == TechniqueId::EagleFall {
             let hit = timeline
                 .callback_hits
                 .get(&1)
                 .context("missing Eagle Fall landing hit")?;
             let row = resources
                 .projectiles
-                .records
-                .get(16)
-                .context("missing Eagle Fall landing projectile")?
+                .resident(ResidentProjectile::EagleFallLanding)?
                 .clone();
             let recoil = resources.recoil;
             Some(super::sword::projectile(
@@ -29,11 +30,7 @@ impl Technique {
         } else {
             None
         };
-        resources.effect(true, &[92])?;
-        let landing_effect = EffectAppearance {
-            resource: resources.techniques.resource,
-            member: 92,
-        };
+        let landing_effect = resources.technique_effect(TechniqueEffect::EagleLanding)?;
         let mut action = self.prepare_authored_attack(resources, model, timeline)?;
         prepare_eagle_landing(&mut action, model, landing_effect, landing_ring)?;
         Ok(action)
@@ -51,23 +48,21 @@ impl Technique {
             .context("missing Destruction rock hit")?;
         let mut rock = resources
             .projectiles
-            .records
-            .get(9)
-            .context("missing Destruction rock projectile")?
+            .resident(ResidentProjectile::Rock)?
             .clone();
         // Each sweep releases its rocks ahead of the ordinary projectile origin.
         const AXE_RELEASE_FORWARD: f32 = 25.;
         const RELEASE_INTERVAL: u16 = 3;
         let volleys: &[(u16, u16)] = match self.catalogue {
-            154 => &[(36, 5)],
-            155 => &[(36, 5), (59, 4)],
-            156 => &[(36, 5), (62, 4), (104, 4)],
-            157 => &[(36, 3)],
-            170 => &[(36, 2), (45, 2)],
-            171 => &[(36, 2), (45, 3)],
+            TechniqueId::Destruction => &[(36, 5)],
+            TechniqueId::DeadlyDestruction => &[(36, 5), (59, 4)],
+            TechniqueId::InfiniteDestruction => &[(36, 5), (62, 4), (104, 4)],
+            TechniqueId::FieryDestruction => &[(36, 3)],
+            TechniqueId::FieryInfliction => &[(36, 2), (45, 2)],
+            TechniqueId::EternalDamnation => &[(36, 2), (45, 3)],
             _ => bail!("missing Destruction volley schedule"),
         };
-        rock.spawn_offset[2] += AXE_RELEASE_FORWARD;
+        rock.bindings.spawn_offset[2] += AXE_RELEASE_FORWARD;
         let recoil = resources.recoil;
         let projectile = super::sword::projectile(resources, &rock, hit, None, recoil)?;
         let mut action = self.prepare_authored_attack(resources, model, timeline)?;

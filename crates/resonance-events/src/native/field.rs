@@ -2,18 +2,38 @@
 use super::{NativeHost, NativeResult, Wait, require};
 use crate::{
     Actor, Animation, ResourceKind,
-    ambient::sound_volume,
     animation::slot,
     camera::CameraRig,
-    world::{Attachment, AudioCommand, BoneAdjustment, Emote, EventRecord, Face, Trigger},
+    world::{
+        ActorModel, Attachment, AudioCommand, BoneAdjustment, CostumeOverride, Emote, EventRecord,
+        Face, Trigger, TriggerKind,
+    },
 };
-use symphonia_constants::FieldSystemCommand;
+use symphonia_constants::ItemCategory;
+use symphonia_constants::{
+    AnimationFlag, AnimationProperty, CameraProperty, CameraSelector, EmitterRecipe,
+    FieldSystemCommand, GeometryQuery, HeadingOperation, ParticleRecipe, SceneryAnimationChannel,
+    SceneryLayer, VoiceBankSlot, WorldTransferId,
+};
 use symphonia_script::NativeCall;
-use symphonia_script_vm::Memory;
+use symphonia_script_vm::{Memory, NativeValue};
 
-const MAIN_SCENERY: i32 = 999_996;
-const SECOND_SCENERY: i32 = 999_997;
-const THIRD_SCENERY: i32 = 999_998;
+fn scenery_actor(selector: i32) -> i32 {
+    use SceneryLayer::*;
+    match SceneryLayer::try_from(selector) {
+        Ok(Second | SecondActor) => SecondActor.raw(),
+        Ok(Third | ThirdActor) => ThirdActor.raw(),
+        Ok(Fourth | FourthActor) => FourthActor.raw(),
+        _ => MainActor.raw(),
+    }
+}
+
+fn treasure_kind(value: i32) -> Result<crate::TreasureKind, &'static str> {
+    u8::try_from(value)
+        .ok()
+        .and_then(|id| crate::TreasureKind::try_from(id).ok())
+        .ok_or("invalid treasure kind")
+}
 
 impl NativeHost<'_> {
     fn bone_start_tick(&self) -> u32 {
@@ -23,33 +43,772 @@ impl NativeHost<'_> {
             .saturating_add(u32::from(self.world.current_field.is_some()))
     }
 
+    pub(super) fn resource_values(
+        &mut self,
+        _op: NativeCall,
+        args: &[NativeValue],
+        _memory: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        use resonance_content::field::document::{Actors, Model, ResourceSelection};
+        let handle = (0..128)
+            .map(|index| (0xffff0000u32 | index) as i32)
+            .find(|handle| {
+                !self.world.loaded_resources.contains_key(handle)
+                    && !self
+                        .world
+                        .resource_requests
+                        .iter()
+                        .any(|request| matches!(request.action, crate::ResourceAction::Load {handle: id} if id == *handle))
+            })
+            .ok_or("resource handle pool exhausted")?;
+        let selection = match &args[0] {
+            NativeValue::Asset(asset) if asset.family != "field_model" => {
+                let binding = self.scene_binding(&args[0])?;
+                self.world.loaded_resources.insert(handle, binding);
+                return Ok(NativeResult::Continue(Some(handle)));
+            }
+            NativeValue::Asset(_) => ResourceSelection::Model {
+                model: self.resources.key::<Model>(&args[0])?,
+                binding: None,
+            },
+            NativeValue::Scalar(original) => {
+                if let Some(binding) = self.resources.binding(*original) {
+                    self.world.loaded_resources.insert(handle, binding);
+                    return Ok(NativeResult::Continue(Some(handle)));
+                }
+                Actors::select_native(
+                    self.resources.namespace()?,
+                    self.world
+                        .current_field
+                        .as_ref()
+                        .ok_or("dynamic native resource needs a field context")?,
+                    *original as u32,
+                )
+                .map_err(|e| e.to_string())?
+            }
+        };
+        if let Some(binding) = self.resources.selection(&selection)? {
+            self.world.loaded_resources.insert(handle, binding);
+            return Ok(NativeResult::Continue(Some(handle)));
+        }
+        require(
+            self.resources.dynamic_resources,
+            "selected resource is not prepared for this scene",
+        )?;
+        let operation = self
+            .world
+            .request_resource(selection, crate::ResourceAction::Load { handle })?;
+        *self.wait = Some(Wait::Result(operation));
+        Ok(NativeResult::Suspend)
+    }
+
+    pub(super) fn field_values(
+        &mut self,
+        op: NativeCall,
+        a: &[NativeValue],
+        _: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        use resonance_content::field::document::Definition as Field;
+        let scalar = |index: usize| a[index].as_scalar();
+        match op {
+            NativeCall::GetCurrentField => {
+                return Ok(NativeResult::Resource(
+                    self.world.current_field.as_ref().map_or(
+                        NativeValue::Scalar(WorldTransferId::Standard.into()),
+                        crate::ResourceLibrary::asset,
+                    ),
+                ));
+            }
+            NativeCall::PreloadField => {
+                self.world.preload_field = if a[0] == NativeValue::Scalar(-1)
+                    || a[0]
+                        .as_scalar()
+                        .is_ok_and(|id| id >= i32::from(WorldTransferId::Standard))
+                {
+                    None
+                } else {
+                    Some(self.resources.key::<Field>(&a[0])?)
+                };
+            }
+            NativeCall::SelectPartyMember => {
+                let previous = self
+                    .world
+                    .actors
+                    .get(&self.world.controlled_actor)
+                    .and_then(|actor| actor.character.as_ref())
+                    .map_or(
+                        NativeValue::Scalar(self.world.controlled_actor),
+                        crate::ResourceLibrary::asset,
+                    );
+                if a[0] != NativeValue::Scalar(-1) {
+                    let restore = a[0] == NativeValue::Scalar(crate::CONTROLLED_ACTOR);
+                    let owner = if restore {
+                        self.world
+                            .party
+                            .as_ref()
+                            .ok_or("party is not initialized")?
+                            .field_leader
+                            .clone()
+                            .ok_or("party has no field leader")?
+                    } else {
+                        self.character(&a[0])?
+                    };
+                    if restore {
+                        self.world.select_party_member(self.resources, &owner)
+                    } else {
+                        self.world.replace_party_member(self.resources, &owner)
+                    }
+                    .map_err(|e| e.to_string())?;
+                }
+                return Ok(NativeResult::Resource(previous));
+            }
+            NativeCall::FieldSystem => return self.field_system(scalar(0)?, &a[1]),
+            NativeCall::PlayWorldCinematic => {
+                let following = if a[1]
+                    .as_scalar()
+                    .is_ok_and(|map| map >= i32::from(WorldTransferId::Standard))
+                {
+                    if a[2] == NativeValue::Scalar(0) {
+                        crate::SceneDestination::ResumeWorld
+                    } else {
+                        crate::SceneDestination::Landmark {
+                            key: self.resources.key(&a[2])?,
+                            direction: i16::try_from(scalar(5)?)
+                                .map_err(|_| "invalid exit direction")?,
+                        }
+                    }
+                } else {
+                    crate::SceneDestination::Field {
+                        field: self.resources.key(&a[1])?,
+                        position: [scalar(2)? as f32, scalar(3)? as f32, scalar(4)? as f32],
+                        heading: scalar(5)? as f32,
+                    }
+                };
+                let operation = match &a[0] {
+                    NativeValue::Scalar(id) => {
+                        require((513..=526).contains(id), "invalid world cinematic")?;
+                        self.world
+                            .request_world(*id as u16, 0, Some(following), self.resources)?
+                    }
+                    value => self.world.request_world_target(
+                        crate::WorldTarget::Cinematic {
+                            key: self.resources.key(value)?,
+                            original: None,
+                            following,
+                        },
+                        self.resources,
+                    )?,
+                };
+                *self.wait = Some(crate::operation::Wait::Complete(operation));
+                return Ok(NativeResult::Suspend);
+            }
+            NativeCall::ChangeField => {
+                self.world.check_transition()?;
+                if a[0]
+                    .as_scalar()
+                    .is_ok_and(|id| id >= i32::from(WorldTransferId::Standard))
+                {
+                    let direction =
+                        i16::try_from(scalar(4)?).map_err(|_| "invalid world exit direction")?;
+                    let operation = match &a[1] {
+                        NativeValue::Asset(_) => self.world.request_world_target(
+                            crate::WorldTarget::Landmark {
+                                key: self
+                                    .resources
+                                    .key::<resonance_content::overworld::landmarks::Landmark>(
+                                    &a[1],
+                                )?,
+                                direction,
+                            },
+                            self.resources,
+                        )?,
+                        NativeValue::Scalar(location) => self.world.request_world(
+                            u16::try_from(*location).map_err(|_| "invalid world landmark")?,
+                            direction,
+                            None,
+                            self.resources,
+                        )?,
+                    };
+                    *self.wait = Some(crate::operation::Wait::Complete(operation));
+                } else {
+                    let map = self.resources.key::<Field>(&a[0])?;
+                    let operation = self.world.operations.begin()?;
+                    let request = crate::FieldTransition {
+                        map,
+                        position: [scalar(1)? as f32, scalar(2)? as f32, scalar(3)? as f32],
+                        heading: (scalar(4)? as f32).rem_euclid(360.),
+                        camera: self
+                            .world
+                            .field_camera
+                            .as_ref()
+                            .and_then(|rig| rig.entry.clone()),
+                        operation: operation.clone(),
+                    };
+                    self.world.begin_field_exit(request, self.resources)?;
+                    *self.wait = Some(crate::operation::Wait::Complete(operation));
+                    self.world.input_enabled = false;
+                }
+                return Ok(NativeResult::Suspend);
+            }
+            _ => return Err("unknown resource-aware field operation".into()),
+        }
+        Ok(NativeResult::Continue(None))
+    }
+
+    fn field_system(
+        &mut self,
+        selector: i32,
+        argument: &NativeValue,
+    ) -> Result<NativeResult, String> {
+        use FieldSystemCommand::*;
+        let command = u16::try_from(selector)
+            .ok()
+            .and_then(|id| FieldSystemCommand::try_from(id).ok())
+            .ok_or("field system command is not implemented")?;
+        match command {
+            FieldLeader | SetFieldLeader => {
+                let new = if command == SetFieldLeader {
+                    Some(self.resources.key(argument)?)
+                } else {
+                    None
+                };
+                let party = self
+                    .world
+                    .party
+                    .as_mut()
+                    .ok_or("party is not initialized")?;
+                let previous = party.field_leader.clone();
+                if let Some(new) = new {
+                    party.member_index(&new)?;
+                    party.field_leader = Some(new);
+                }
+                Ok(NativeResult::Resource(previous.as_ref().map_or(
+                    NativeValue::Scalar(0),
+                    crate::ResourceLibrary::asset,
+                )))
+            }
+            BattleCount => {
+                let owner = if argument == &NativeValue::Scalar(0) {
+                    None
+                } else {
+                    Some(self.character(argument)?)
+                };
+                let party = self
+                    .world
+                    .party
+                    .as_ref()
+                    .ok_or("party is not initialized")?;
+                if let Some(owner) = &owner {
+                    party.member_index(owner)?;
+                }
+                Ok(NativeResult::Continue(Some(i32::from(
+                    party.battles.count(owner.as_ref()),
+                ))))
+            }
+            _ => self.scalar_field_system(command, argument.as_scalar()?),
+        }
+    }
+
+    fn scalar_field_system(
+        &mut self,
+        command: FieldSystemCommand,
+        value: i32,
+    ) -> Result<NativeResult, String> {
+        use FieldSystemCommand::*;
+        let party = self.world.party.as_mut().ok_or("party is not initialized");
+        let result = match command {
+            FrameFeedback => i32::from(std::mem::replace(
+                &mut self.world.frame_feedback,
+                value as u8,
+            )),
+            PlayTime => self.world.played_ticks as i32,
+            LastBattleDuration => party?.battles.combat_ticks as i32,
+            LastBattleFormationCount => i32::try_from(party?.battles.formation_count.max(1))
+                .map_err(|_| "invalid battle formation count")?,
+            SetSkitPrompts => {
+                let previous =
+                    std::mem::replace(&mut party?.travel.skit_prompts_disabled, value & 1 == 0);
+                -i32::from(!previous)
+            }
+            UndiscoveredMonsters => {
+                let party = party?;
+                let monsters = self
+                    .resources
+                    .namespace()?
+                    .catalogue::<resonance_content::monster::Monster>()
+                    .map_err(|error| error.to_string())?;
+                monsters
+                    .iter()
+                    .filter(|(key, monster)| {
+                        monster.unseen_count_group == value as u8
+                            && party
+                                .monsters
+                                .get(*key)
+                                .is_none_or(|knowledge| knowledge.script_flags() == 0)
+                    })
+                    .count() as i32
+            }
+            CheckCollectorsBook | CheckMonsterBook | CheckFigurineBook => {
+                let party = party?;
+                let (complete, flag) = match command {
+                    CheckCollectorsBook => {
+                        let menu = self
+                            .resources
+                            .menu_data
+                            .as_ref()
+                            .ok_or("item catalogue is missing")?;
+                        (
+                            menu.items
+                                .iter()
+                                .filter(|(_, item)| item.category != ItemCategory::Unclassified)
+                                .all(|(key, _)| party.found_items.contains(key)),
+                            &mut party.collectors_book_complete,
+                        )
+                    }
+                    CheckMonsterBook => {
+                        let monsters = self
+                            .resources
+                            .namespace()?
+                            .catalogue::<resonance_content::monster::Monster>()
+                            .map_err(|error| error.to_string())?;
+                        (
+                            monsters.iter().all(|(id, _)| {
+                                party
+                                    .monsters
+                                    .get(id)
+                                    .is_some_and(|knowledge| knowledge.script_flags() != 0)
+                            }),
+                            &mut party.monster_book_complete,
+                        )
+                    }
+                    _ => {
+                        let figurines = self
+                            .resources
+                            .namespace()?
+                            .catalogue::<resonance_content::figurine::Figurine>()
+                            .map_err(|error| error.to_string())?;
+                        (
+                            figurines.iter().all(|(id, _)| party.figurines.contains(id)),
+                            &mut party.figurine_book_complete,
+                        )
+                    }
+                };
+                *flag |= complete;
+                i32::from(complete)
+            }
+            CollectorsBookComplete => i32::from(party?.collectors_book_complete),
+            MonsterBookComplete => i32::from(party?.monster_book_complete),
+            FigurineBookComplete => i32::from(party?.figurine_book_complete),
+            // Book completion setters have no specified result. Return the
+            // previous flag to satisfy the shared field_system signature.
+            SetCollectorsBookComplete => i32::from(std::mem::replace(
+                &mut party?.collectors_book_complete,
+                value & 1 != 0,
+            )),
+            SetMonsterBookComplete => i32::from(std::mem::replace(
+                &mut party?.monster_book_complete,
+                value & 1 != 0,
+            )),
+            SetFigurineBookComplete => i32::from(std::mem::replace(
+                &mut party?.figurine_book_complete,
+                value & 1 != 0,
+            )),
+            // Explicit script fades own the rendered pose until scene entry is ready.
+            SuppressTransitionFade => 0,
+            SetDoorInteractionRadius => {
+                require(value >= 0, "negative door interaction range")?;
+                self.world
+                    .door_interaction_radius
+                    .replace(value as f32)
+                    .unwrap_or(250.) as i32
+            }
+            SelectExitDoor => {
+                let name = self
+                    .program
+                    .string(value as u16)
+                    .ok_or("door name is missing")?;
+                let model = self
+                    .world
+                    .actors
+                    .get(&SceneryLayer::MainActor.raw())
+                    .and_then(|actor| self.resources.actor_model(actor))
+                    .ok_or("door scenery is missing")?;
+                let bone = model
+                    .names
+                    .iter()
+                    .position(|n| n == name.as_ref())
+                    .ok_or("named door is missing")? as u16;
+                require(
+                    self.resources.doors.iter().any(|door| door.bone == bone),
+                    "named door is not cooked",
+                )?;
+                self.world.exit_door = Some(bone);
+                0
+            }
+            FieldLeader | SetFieldLeader | BattleCount => {
+                return Err("field command requires resource operands".into());
+            }
+        };
+        Ok(NativeResult::Continue(Some(result)))
+    }
+
+    pub(super) fn create_trigger(
+        &mut self,
+        kind: TriggerKind,
+        args: &[i32],
+    ) -> Result<NativeResult, String> {
+        use crate::TriggerShape;
+        if self.world.triggers.len() >= 200 {
+            return Ok(NativeResult::Continue(None));
+        }
+        let key = args[0];
+        let (height, payload) = args[1..].split_last().ok_or("missing trigger height")?;
+        let (transition, geometry) = if kind == TriggerKind::Confirmed {
+            let (metadata, geometry) = payload.split_at(3);
+            (Some(trigger_metadata(metadata)), geometry)
+        } else {
+            (None, payload)
+        };
+        // After the optional destination header, the ABI stores either a center and
+        // radius or two, three, or four XYZ points. All coordinates are signed words.
+        let point = |i| std::array::from_fn(|axis| geometry[i * 3 + axis] as i16 as f32);
+        let shape = match geometry.len() {
+            4 => TriggerShape::Circle {
+                center: point(0),
+                radius: geometry[3] as i16 as f32,
+            },
+            6 => TriggerShape::Line(std::array::from_fn(point)),
+            9 => TriggerShape::Triangle(std::array::from_fn(point)),
+            12 => TriggerShape::Quad(std::array::from_fn(point)),
+            _ => return Err("invalid native trigger geometry".into()),
+        };
+        self.world.triggers.push(Trigger {
+            ring_barrier: kind == TriggerKind::Touch && (0..100).contains(&key),
+            activations: 0,
+            key: key as u32,
+            automatic_event: kind == TriggerKind::Automatic,
+            shape,
+            height: *height as i16 as f32,
+            transition,
+            touch_metadata: [0; 3],
+        });
+        Ok(NativeResult::Continue(None))
+    }
+
+    fn actor_model_argument(&self, value: &NativeValue) -> Result<ActorModel, String> {
+        Ok(ActorModel {
+            resource: self.model_argument(value)?,
+            explicit: matches!(value, NativeValue::Asset(_)),
+        })
+    }
+
+    fn instantiate(&self, model: ActorModel, position: [f32; 3]) -> Result<Actor, String> {
+        let party = self.world.party.as_ref().filter(|_| !model.explicit);
+        let mut actor = self.resources.actor(model.resource, position, party)?;
+        if model.explicit {
+            actor.costume_override = Some(CostumeOverride::Explicit);
+        }
+        Ok(actor)
+    }
+
+    /// Only ordinary spawns use model 1 for selector zero. A locator wins
+    /// before this remapping, and a prepared model handle of zero is valid.
+    pub(super) fn spawn_body(
+        &self,
+        value: &NativeValue,
+        position: [f32; 3],
+        zero_model: i32,
+    ) -> Result<Actor, String> {
+        use resonance_content::{characters, resources::Resource};
+        let mut actor = match value {
+            NativeValue::Scalar(id) if self.resources.locators.contains(id) => {
+                return Ok(Actor::empty(position));
+            }
+            NativeValue::Asset(reference) if reference.family == characters::Entry::FAMILY => {
+                let key = self.character(value)?;
+                let costume = match self
+                    .world
+                    .party
+                    .as_ref()
+                    .and_then(|party| party.member(&key))
+                {
+                    Some(member) => &member.costume,
+                    None => {
+                        &self
+                            .resources
+                            .entry(&key)?
+                            .initial
+                            .as_ref()
+                            .ok_or_else(|| format!("character {key} has no initial costume"))?
+                            .costume
+                    }
+                };
+                // This selector has already chosen the member's wardrobe.
+                self.resources
+                    .actor(self.resources.costume_model(costume)?, position, None)?
+            }
+            _ => {
+                let value = match value {
+                    NativeValue::Scalar(0) => &NativeValue::Scalar(zero_model),
+                    _ => value,
+                };
+                self.instantiate(self.actor_model_argument(value)?, position)?
+            }
+        };
+        if let Some(resource) = actor.resource
+            && let Some(clip) = self
+                .resources
+                .actor_model(&actor)
+                .and_then(|model| model.clips.get(&slot::IDLE))
+        {
+            actor.animation = Some(Animation::new(
+                resource,
+                slot::IDLE,
+                clip.duration_ticks,
+                self.world.tick,
+            ));
+        }
+        Ok(actor)
+    }
+
+    /// Actor slots and model selectors are independent, even when a retail
+    /// script passes the same character query result for both.
+    pub(super) fn spawn_actor(
+        &mut self,
+        op: NativeCall,
+        a: &[NativeValue],
+        _: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        let (slot, owner) = match &a[0] {
+            NativeValue::Scalar(slot) => (*slot, None),
+            NativeValue::Asset(_) => {
+                let owner = self.character(&a[0])?;
+                (
+                    self.world.party_actor_slot(self.resources, &owner)?,
+                    Some(owner),
+                )
+            }
+        };
+        let position = [
+            a[1].as_scalar()? as f32,
+            a[2].as_scalar()? as f32,
+            a[3].as_scalar()? as f32,
+        ];
+        let yaw = a[4].as_scalar()?;
+        let behavior = a[6].as_scalar()?;
+        let speed = a[7].as_scalar()?;
+        if slot < 0 {
+            let target = self.actor_value(&a[5])?;
+            if crate::emote::SCRIPT_IDS.contains(&slot) && self.world.actors.contains_key(&target) {
+                // Give each reaction its own lifetime when a script reuses an ID.
+                let Some(instance) = (0..200).find(|index| !self.world.emotes.contains_key(index))
+                else {
+                    return Ok(NativeResult::Continue(None));
+                };
+                let kind = crate::emote::Kind::try_from(yaw)?;
+                let phase = kind.phase(self.world.effect_tick, self.world.random());
+                self.world.emotes.insert(
+                    instance,
+                    Emote {
+                        id: slot,
+                        phase,
+                        actor: target,
+                        kind,
+                        offset: position,
+                        start_tick: self.world.tick,
+                        duration: (speed != -1).then_some(speed.max(0) as u32),
+                    },
+                );
+            }
+            return Ok(NativeResult::Continue(None));
+        }
+        if slot == crate::CONTROLLED_ACTOR {
+            return Ok(NativeResult::Continue(None));
+        }
+        require(self.world.actors.len() < 4096, "actor limit exceeded")?;
+        let mut actor = self.spawn_body(&a[5], position, 1)?;
+        let locator = actor.resource.is_none();
+        if self.world.field_camera.is_some() {
+            let behavior = crate::Behavior::from(behavior as u8);
+            require(speed >= 0, "negative ambient movement speed")?;
+            require(
+                locator
+                    || matches!(
+                        behavior,
+                        crate::Behavior::Stationary
+                            | crate::Behavior::WatchPlayer
+                            | crate::Behavior::Player
+                            | crate::Behavior::ScriptOnly(_)
+                    )
+                    || self
+                        .resources
+                        .actor_model(&actor)
+                        .is_some_and(|m| m.clips.contains_key(&crate::animation::slot::WALK)),
+                "ambient actor walk animation is not cooked",
+            )?;
+            actor.autonomy = Some(crate::Autonomy::new(behavior, speed as f32, actor.position));
+        }
+        actor.face(yaw as f32);
+        actor.visible = !locator;
+        actor.interaction_anchor = locator;
+        actor.interaction_label = if locator { 0 } else { 2 };
+        if locator && op == NativeCall::SpawnActor {
+            actor.ring_contact_disabled = true;
+        }
+        if op != NativeCall::SpawnActor {
+            // Scenery carries its own collision
+            // mesh and bypasses character grounding, shadows and culling.
+            actor.grounded = false;
+            actor.collidable = false;
+            actor.casts_shadow = false;
+            actor.cull_outside_view = false;
+            actor.culling_flags = [None, Some(true)];
+            actor.appearance.model_hidden = op == NativeCall::SpawnCollisionActor;
+            if op == NativeCall::SpawnSceneryActor {
+                const BLOCK_RADIUS: f32 = 50.;
+                const GRAB_HINT: i32 = 20;
+                actor.pushable = true;
+                actor.radius = BLOCK_RADIUS;
+                actor.interaction_label = GRAB_HINT;
+            }
+            let model = self
+                .resources
+                .actor_model(&actor)
+                .ok_or("collision model is missing")?;
+            actor.model_collision = Some(model.collision.clone());
+            actor.model_bounds = model.attachments.mesh_bounds;
+        }
+        // Authored wing slots select the profile once, at the script boundary.
+        match slot {
+            crate::wings::AUTOMATIC_WINGS | 90023..=90025 => {
+                actor.set_wings(crate::WingStyle::Layered)
+            }
+            90022 => actor.set_wings(crate::WingStyle::Feathered),
+            90026 => actor.set_wings(crate::WingStyle::Echo),
+            90027 | 90028 => {
+                actor.grounded = false;
+                actor.collidable = false;
+                actor.casts_shadow = false;
+                actor.scripted_animation = true;
+                if let Some(animation) = &mut actor.animation {
+                    animation.start_frame = 1.;
+                }
+            }
+            _ => {}
+        }
+        let id = if slot == 0 {
+            self.world.unaddressable_actor_key()?
+        } else {
+            let key = self.world.scene_actor_key(slot)?;
+            if key != slot {
+                self.world.duplicate_actors.insert(key, slot);
+            }
+            key
+        };
+        if id == slot {
+            if let Some(owner) = owner {
+                actor.character = Some(owner);
+                actor.party_member = true;
+            } else if let Some(owner) = &actor.character
+                && self.resources.library.is_some()
+                && self.resources.entry(owner)?.native_actor_slot == Some(id)
+                && self.world.party_actor(owner)?.is_none()
+            {
+                // Literal retail spawns can establish the same addressable actor.
+                actor.party_member = true;
+            }
+        }
+        self.world.insert_actor(id, actor);
+        Ok(NativeResult::Continue(None))
+    }
+
+    pub(super) fn attach_actor_to_member(
+        &mut self,
+        _: NativeCall,
+        args: &[NativeValue],
+        _: &mut Memory,
+    ) -> Result<NativeResult, String> {
+        let bone_index = args[2].as_scalar()?;
+        let Some(child) = self.optional_actor(&args[0])? else {
+            return Ok(NativeResult::Continue(None));
+        };
+        if bone_index == -1 {
+            self.world.retain_field_model(child);
+            if let Some(actor) = self.world.actors.get_mut(&child) {
+                actor.attachment = None;
+            }
+            return Ok(NativeResult::Continue(None));
+        }
+        let Some(parent) = self.optional_actor(&args[1])? else {
+            return Ok(NativeResult::Continue(None));
+        };
+        let Some(owner) = self.world.actors.get(&parent) else {
+            return Ok(NativeResult::Continue(None));
+        };
+        let bone = self
+            .resources
+            .actor_model(owner)
+            .and_then(|model| model.names.get(usize::try_from(bone_index).ok()?))
+            .ok_or("attachment bone is not cooked")?
+            .clone();
+        let recipe_role = match &owner.character {
+            Some(key) => self
+                .resources
+                .entry(key)?
+                .native_role
+                .map(|role| role as u32),
+            None => None,
+        }
+        .or(owner.native_resource);
+        let weapon = self.world.actors.get(&child).and_then(|actor| {
+            actor
+                .native_resource
+                .zip(recipe_role)
+                .and_then(|(resource, role)| {
+                    crate::FieldWeapon::from_attachment(resource, role, &bone)
+                })
+        });
+        let weapon_owner = owner.character.clone();
+        let mut ancestor = Some(parent);
+        for _ in 0..=self.world.actors.len() {
+            let Some(id) = ancestor else {
+                break;
+            };
+            require(id != child, "actor attachment cycle")?;
+            ancestor = self
+                .world
+                .actors
+                .get(&id)
+                .and_then(|actor| actor.attachment.as_ref())
+                .map(|a| a.actor);
+        }
+        self.world.retain_field_model(child);
+        if let Some(actor) = self.world.actors.get_mut(&child) {
+            // Record at the script boundary: a prop can be attached
+            // and thrown again before a render frame observes it.
+            if actor.field_weapon.is_none()
+                && let Some(weapon) = weapon
+            {
+                actor.field_weapon = Some(weapon);
+                actor.field_weapon_owner = weapon_owner;
+            }
+            actor.attachment = Some(Attachment {
+                actor: parent,
+                bone,
+            });
+        }
+        Ok(NativeResult::Continue(None))
+    }
+
     pub(super) fn field(
         &mut self,
         op: NativeCall,
         a: &[i32],
         _memory: &mut Memory,
+        args: &[NativeValue],
     ) -> Result<NativeResult, String> {
         let mut value = None;
         match op {
-            NativeCall::PlayActorSound => {
-                require(
-                    self.world.audio_commands.len() < 512,
-                    "audio command queue is not being consumed",
-                )?;
-                let actor = if a[0] == crate::CONTROLLED_ACTOR {
-                    self.world.controlled_actor
-                } else {
-                    a[0]
-                };
-                self.world.actor_sound(
-                    actor,
-                    crate::AmbientSound {
-                        id: a[1] as i16,
-                        volume: if a[2] as u8 == 255 { 127 } else { a[2] as u8 },
-                        radius: a[3] as f32,
-                    },
-                );
-            }
             NativeCall::ReadMappedInput => {
                 value = Some(
                     self.world
@@ -72,9 +831,6 @@ impl NativeHost<'_> {
                     self.world.tick,
                 )?);
             }
-            NativeCall::GetCurrentField => {
-                value = Some(self.world.current_field.ok_or("field owner is missing")? as i32);
-            }
             NativeCall::SetActorPathPoint => {
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
                     require(
@@ -92,27 +848,35 @@ impl NativeHost<'_> {
             NativeCall::SetTreasureModel => {
                 if (3..=4).contains(&a[0]) {
                     self.world.treasure_models[(a[0] - 3) as usize] =
-                        Some(self.resolve(a[1], ResourceKind::Model)?);
+                        Some(self.actor_model_argument(&args[1])?);
                 }
             }
             NativeCall::CreateTreasureChest => {
-                if !(0..1024).contains(&a[0]) {
+                let Ok(flag) = crate::TreasureId::from_argument(&args[0]) else {
                     return Ok(NativeResult::Continue(None));
-                }
+                };
                 require(
                     self.world.treasures.len() < 1024,
                     "field treasure limit exceeded",
                 )?;
                 use crate::TreasureKind;
-                let kind = TreasureKind::try_from(a[2]).unwrap_or(TreasureKind::Chest);
-                let resource = match kind {
+                let kind = treasure_kind(a[2]).unwrap_or(TreasureKind::Chest);
+                let native_model = |kind: TreasureKind| {
+                    let id =
+                        resonance_content::field::TREASURE_RESOURCE_BASE + u32::from(kind as u8);
+                    self.actor_model_argument(&NativeValue::Scalar(id as i32))
+                };
+                let selection = match kind {
                     TreasureKind::CustomModel0 | TreasureKind::CustomModel1 => {
                         let index = usize::from(kind as u8 - TreasureKind::CustomModel0 as u8);
-                        self.world.treasure_models[index]
-                            .unwrap_or(resonance_content::field::TREASURE_RESOURCE_BASE)
+                        match self.world.treasure_models[index] {
+                            Some(model) => model,
+                            None => native_model(TreasureKind::Chest)?,
+                        }
                     }
-                    _ => resonance_content::field::TREASURE_RESOURCE_BASE + u32::from(kind as u8),
+                    _ => native_model(kind)?,
                 };
+                let resource = selection.resource;
                 let model = self
                     .resources
                     .model(resource)
@@ -122,7 +886,8 @@ impl NativeHost<'_> {
                     .get(&slot::IDLE)
                     .ok_or("treasure opening animation is not cooked")?;
                 let id = i32::MIN + 1024 + self.world.treasures.len() as i32;
-                let mut actor = Actor::new(resource, [a[3] as f32, a[4] as f32, a[5] as f32]);
+                let mut actor =
+                    self.instantiate(selection, [a[3] as f32, a[4] as f32, a[5] as f32])?;
                 actor.radius = 50.;
                 actor.face(a[6] as f32);
                 actor.grounded = false;
@@ -136,7 +901,7 @@ impl NativeHost<'_> {
                     .world
                     .party
                     .as_ref()
-                    .is_some_and(|party| party.travel.opened_treasures.contains(&(a[0] as u16)))
+                    .is_some_and(|party| flag.is_opened(&party.travel))
                 {
                     animation.start_frame = clip.duration_ticks as f32;
                 }
@@ -144,8 +909,13 @@ impl NativeHost<'_> {
                 self.world.insert_actor(id, actor);
                 self.world.treasures.push(crate::TreasureChest {
                     actor: id,
-                    flag: a[0] as u16,
-                    reward: crate::TreasureReward::from_source(a[1] as u16),
+                    flag,
+                    reward: match &args[1] {
+                        NativeValue::Scalar(id) => {
+                            crate::TreasureReward::from_source(*id as u16, self.resources)?
+                        }
+                        value => crate::TreasureReward::Item(self.resources.item(value)?),
+                    },
                     kind,
                 });
             }
@@ -154,7 +924,8 @@ impl NativeHost<'_> {
                 if bank != 0 {
                     // Select one of two CRI voice archives. Field
                     // preparation has decoded all referenced lines before entry.
-                    self.world.voice_banks[usize::from(a[1] != 0)] = Some(bank);
+                    self.world.voice_banks
+                        [usize::from(a[1] != i32::from(VoiceBankSlot::Primary))] = Some(bank);
                 }
             }
             NativeCall::SetSoundReverb => {
@@ -167,43 +938,19 @@ impl NativeHost<'_> {
                     }));
             }
             NativeCall::ConfigureSceneryAnimation => {
-                let id = match a[0] {
-                    2 | SECOND_SCENERY => SECOND_SCENERY,
-                    3 | THIRD_SCENERY => THIRD_SCENERY,
-                    4 | 0xF422C => 0xF422C,
-                    _ => MAIN_SCENERY,
-                };
-                require((-1..4).contains(&a[1]), "invalid scenery motion channel")?;
-                let (kind, resource) = self
-                    .world
-                    .loaded_resources
-                    .get(&a[2])
-                    .copied()
-                    .or_else(|| self.resources.binding(a[2]))
-                    .ok_or("scenery motion is not cooked")?;
+                let id = scenery_actor(a[0]);
+                let channel = SceneryAnimationChannel::try_from(a[1])
+                    .map_err(|_| "invalid scenery motion channel")?;
+                let (kind, resource) = self.scene_binding(&args[2])?;
                 require(
                     kind == ResourceKind::Animation,
                     "scenery motion has the wrong resource type",
                 )?;
-                let clip = self
-                    .resources
-                    .animations
-                    .get(&resource)
-                    .and_then(|clips| clips.get(&slot::IDLE))
-                    .ok_or("scenery motion clip is not cooked")?;
-                require(a[5] & !11 == 0, "unknown scenery motion flags")?;
-                let mut animation =
-                    Animation::new(resource, slot::IDLE, clip.duration_ticks, self.world.tick);
-                animation.source = crate::animation::AnimationSource::Resource;
-                animation.start_frame = (a[3] as f32 * 2.).min(clip.duration_ticks as f32);
-                animation.rate = if a[5] & 2 != 0 {
-                    0.
-                } else {
-                    a[4] as f32 / 100.
-                };
-                animation.paused_rate = (a[5] & 2 != 0).then_some(a[4] as f32 / 100.);
-                animation.repeat = a[5] & 8 == 0;
-                if a[1] != -1 {
+                require(
+                    a[5] & !AnimationFlag::PLAYBACK_MASK == 0,
+                    "unknown scenery motion flags",
+                )?;
+                if channel != SceneryAnimationChannel::Base {
                     self.world.retain_field_model(id);
                 }
                 let actor = self
@@ -211,7 +958,23 @@ impl NativeHost<'_> {
                     .actors
                     .get_mut(&id)
                     .ok_or("scenery layer is missing")?;
-                if a[1] == -1 {
+                let source = crate::animation::AnimationSource::Resource;
+                let duration = self
+                    .resources
+                    .clip_duration(actor, resource, source, slot::IDLE)
+                    .ok_or("scenery motion clip is not cooked")?;
+                let mut animation = Animation::new(resource, slot::IDLE, duration, self.world.tick);
+                animation.source = source;
+                animation.start_frame = (a[3] as f32 * 2.).min(duration as f32);
+                animation.rate = if a[5] & i32::from(AnimationFlag::Paused) != 0 {
+                    0.
+                } else {
+                    a[4] as f32 / 100.
+                };
+                animation.paused_rate =
+                    (a[5] & i32::from(AnimationFlag::Paused) != 0).then_some(a[4] as f32 / 100.);
+                animation.repeat = a[5] & i32::from(AnimationFlag::Once) == 0;
+                if channel == SceneryAnimationChannel::Base {
                     actor.animation = Some(animation);
                 } else {
                     actor.scenery_animations.insert(a[1] as i8, animation);
@@ -220,19 +983,15 @@ impl NativeHost<'_> {
             NativeCall::ClearSceneryAnimation
             | NativeCall::SeekSceneryAnimation
             | NativeCall::SetSceneryAnimationRate => {
-                let id = match a[0] {
-                    2 | SECOND_SCENERY => SECOND_SCENERY,
-                    3 | THIRD_SCENERY => THIRD_SCENERY,
-                    4 | 0xF422C => 0xF422C,
-                    _ => MAIN_SCENERY,
-                };
-                require((-1..4).contains(&a[1]), "invalid scenery motion channel")?;
-                if a[1] != -1 {
+                let id = scenery_actor(a[0]);
+                let channel = SceneryAnimationChannel::try_from(a[1])
+                    .map_err(|_| "invalid scenery motion channel")?;
+                if channel != SceneryAnimationChannel::Base {
                     self.world.retain_field_model(id);
                 }
                 if let Some(actor) = self.world.actors.get_mut(&id) {
                     if op != NativeCall::ClearSceneryAnimation {
-                        let animation = if a[1] == -1 {
+                        let animation = if channel == SceneryAnimationChannel::Base {
                             actor.animation.as_mut()
                         } else {
                             actor.scenery_animations.get_mut(&(a[1] as i8))
@@ -247,26 +1006,19 @@ impl NativeHost<'_> {
                                 );
                             }
                         }
-                    } else if a[1] == -1 {
+                    } else if channel == SceneryAnimationChannel::Base {
                         actor.animation = None;
                     } else {
                         actor.scenery_animations.remove(&(a[1] as i8));
                     }
                 }
             }
-            NativeCall::SetActorAmbientSound => {
-                if let Some(actor) = self.world.actors.get_mut(&a[0]) {
-                    actor.ambient_sound = (a[1] != -1).then_some(crate::AmbientSound {
-                        id: a[1] as i16,
-                        volume: if a[2] as u8 == 255 { 127 } else { a[2] as u8 },
-                        radius: a[3] as f32,
-                    });
-                }
-            }
             NativeCall::CreateRingStation => {
-                let resource = self.resolve(a[5], ResourceKind::Model)?;
                 require(self.world.actors.len() < 4096, "actor limit exceeded")?;
-                let mut actor = Actor::new(resource, [a[1] as f32, a[2] as f32, a[3] as f32]);
+                let mut actor = self.instantiate(
+                    self.actor_model_argument(&args[5])?,
+                    [a[1] as f32, a[2] as f32, a[3] as f32],
+                )?;
                 actor.ring_station = true;
                 actor.visible = false;
                 actor.radius = 65.;
@@ -283,7 +1035,10 @@ impl NativeHost<'_> {
                 let unlock_flag = (op == NativeCall::CreateSealedSavePoint).then_some(a[3] as u16);
                 let sealed =
                     unlock_flag.is_some_and(|flag| !self.world.event_flags.contains(&flag));
-                let resource = resonance_content::field::SAVE_POINT_RESOURCE;
+                let resource = self.resolve(
+                    resonance_content::field::SAVE_POINT_RESOURCE as i32,
+                    ResourceKind::Model,
+                )?;
                 let model = self
                     .resources
                     .model(resource)
@@ -303,7 +1058,11 @@ impl NativeHost<'_> {
                     "save-point actor ID is occupied",
                 )?;
                 let position = [a[0] as f32, a[1] as f32, a[2] as f32];
-                let mut actor = Actor::new(resource, [position[0], position[1], position[2] + 10.]);
+                let mut actor = self.resources.actor(
+                    resource,
+                    [position[0], position[1], position[2] + 10.],
+                    self.world.party.as_ref(),
+                )?;
                 actor.contact = crate::ActorContact::None;
                 actor.grounded = false;
                 actor.collidable = false;
@@ -331,322 +1090,6 @@ impl NativeHost<'_> {
                     unlock_flag,
                     glow_scale: 0.08,
                 });
-            }
-            NativeCall::FieldSystem => {
-                match u16::try_from(a[0])
-                    .ok()
-                    .and_then(|id| FieldSystemCommand::try_from(id).ok())
-                    .ok_or("field system command is not implemented")?
-                {
-                    FieldSystemCommand::FrameFeedback => {
-                        value = Some(i32::from(std::mem::replace(
-                            &mut self.world.frame_feedback,
-                            a[1] as u8,
-                        )));
-                    }
-                    FieldSystemCommand::PlayTime => value = Some(self.world.played_ticks as i32),
-                    FieldSystemCommand::LastBattleDuration => {
-                        value = Some(
-                            self.world
-                                .party
-                                .as_ref()
-                                .ok_or("party is not initialized")?
-                                .battles
-                                .combat_ticks as i32,
-                        );
-                    }
-                    FieldSystemCommand::LastBattleFormationCount => {
-                        let count = self
-                            .world
-                            .party
-                            .as_ref()
-                            .ok_or("party is not initialized")?
-                            .battles
-                            .formation_count;
-                        value = Some(
-                            i32::try_from(count.max(1))
-                                .map_err(|_| "invalid battle formation count")?,
-                        );
-                    }
-                    FieldSystemCommand::SetSkitPrompts => {
-                        let party = self
-                            .world
-                            .party
-                            .as_mut()
-                            .ok_or("party is not initialized")?;
-                        value = Some(-i32::from(!party.travel.skit_prompts_disabled));
-                        party.travel.skit_prompts_disabled = a[1] & 1 == 0;
-                    }
-                    FieldSystemCommand::UndiscoveredMonsters => {
-                        let party = self
-                            .world
-                            .party
-                            .as_ref()
-                            .ok_or("party is not initialized")?;
-                        let menu = self
-                            .resources
-                            .menu_data
-                            .as_ref()
-                            .ok_or("monster catalogue is missing")?;
-                        value = Some(
-                            menu.monsters()
-                                .map_err(|error| error.to_string())?
-                                .records
-                                .iter()
-                                .filter(|monster| {
-                                    monster.unseen_count_group == a[1] as u8
-                                        && party
-                                            .monsters
-                                            .get(&monster.id)
-                                            .is_none_or(|knowledge| knowledge.script_flags() == 0)
-                                })
-                                .count() as i32,
-                        );
-                    }
-                    command @ (FieldSystemCommand::CheckCollectorsBook
-                    | FieldSystemCommand::CollectorsBookComplete
-                    | FieldSystemCommand::SetCollectorsBookComplete) => {
-                        let party = self
-                            .world
-                            .party
-                            .as_mut()
-                            .ok_or("party is not initialized")?;
-                        match command {
-                            FieldSystemCommand::CheckCollectorsBook => {
-                                let menu = self
-                                    .resources
-                                    .menu_data
-                                    .as_ref()
-                                    .ok_or("item catalogue is missing")?;
-                                let complete = menu
-                                    .items
-                                    .iter()
-                                    .enumerate()
-                                    .skip(1)
-                                    .filter(|(_, item)| item.category != 0)
-                                    .all(|(id, _)| party.found_items.contains(&(id as u16)));
-                                party.collectors_book_complete |= complete;
-                                value = Some(i32::from(complete));
-                            }
-                            FieldSystemCommand::CollectorsBookComplete => {
-                                value = Some(i32::from(party.collectors_book_complete))
-                            }
-                            _ => party.collectors_book_complete = a[1] & 1 != 0,
-                        }
-                    }
-                    command @ (FieldSystemCommand::CheckMonsterBook
-                    | FieldSystemCommand::CheckFigurineBook) => {
-                        let party = self
-                            .world
-                            .party
-                            .as_mut()
-                            .ok_or("party is not initialized")?;
-                        let (complete, flag) = match command {
-                            FieldSystemCommand::CheckMonsterBook => (
-                                (0..resonance_content::monster::MONSTER_COUNT as u8).all(|id| {
-                                    party
-                                        .monsters
-                                        .get(&id)
-                                        .is_some_and(|knowledge| knowledge.script_flags() != 0)
-                                }),
-                                &mut party.monster_book_complete,
-                            ),
-                            _ => (
-                                (0..resonance_content::figurine::FIGURINE_COUNT as u16)
-                                    .all(|id| party.figurines.contains(&id)),
-                                &mut party.figurine_book_complete,
-                            ),
-                        };
-                        *flag |= complete;
-                        value = Some(i32::from(complete));
-                    }
-                    command @ (FieldSystemCommand::MonsterBookComplete
-                    | FieldSystemCommand::FigurineBookComplete
-                    | FieldSystemCommand::SetMonsterBookComplete
-                    | FieldSystemCommand::SetFigurineBookComplete) => {
-                        let party = self
-                            .world
-                            .party
-                            .as_mut()
-                            .ok_or("party is not initialized")?;
-                        let flag = match command {
-                            FieldSystemCommand::MonsterBookComplete
-                            | FieldSystemCommand::SetMonsterBookComplete => {
-                                &mut party.monster_book_complete
-                            }
-                            _ => &mut party.figurine_book_complete,
-                        };
-                        value = Some(i32::from(*flag));
-                        if matches!(
-                            command,
-                            FieldSystemCommand::SetMonsterBookComplete
-                                | FieldSystemCommand::SetFigurineBookComplete
-                        ) {
-                            *flag = a[1] & 1 != 0;
-                        }
-                    }
-                    FieldSystemCommand::FieldLeader => {
-                        value = Some(i32::from(
-                            self.world
-                                .party
-                                .as_ref()
-                                .ok_or("party is not initialized")?
-                                .field_leader,
-                        ));
-                    }
-                    FieldSystemCommand::SetFieldLeader => {
-                        require((1..=9).contains(&a[1]), "invalid field leader")?;
-                        let party = self
-                            .world
-                            .party
-                            .as_mut()
-                            .ok_or("party is not initialized")?;
-                        value = Some(i32::from(party.field_leader));
-                        party.field_leader = a[1] as u8;
-                    }
-                    FieldSystemCommand::SuppressTransitionFade => {
-                        // Suppress the implicit native
-                        // transition fade. Our scene loader already leaves fades
-                        // to the script and holds its rendered pose until ready.
-                        value = Some(0);
-                    }
-                    FieldSystemCommand::SetDoorInteractionRadius => {
-                        require(a[1] >= 0, "negative door interaction range")?;
-                        value = Some(self.world.door_interaction_radius.unwrap_or(250.) as i32);
-                        self.world.door_interaction_radius = Some(a[1] as f32);
-                    }
-                    FieldSystemCommand::SelectExitDoor => {
-                        let name = self
-                            .program
-                            .string(a[1] as u16)
-                            .ok_or("door name is missing")?;
-                        let model = self
-                            .world
-                            .actors
-                            .get(&MAIN_SCENERY)
-                            .and_then(|actor| self.resources.model(actor.model_resource()))
-                            .ok_or("door scenery is missing")?;
-                        let bone = model
-                            .names
-                            .iter()
-                            .position(|n| n == name.as_ref())
-                            .ok_or("named door is missing")?
-                            as u16;
-                        require(
-                            self.resources.doors.iter().any(|door| door.bone == bone),
-                            "named door is not cooked",
-                        )?;
-                        self.world.exit_door = Some(bone);
-                        value = Some(0);
-                    }
-                    FieldSystemCommand::BattleCount => {
-                        let party = self
-                            .world
-                            .party
-                            .as_ref()
-                            .ok_or("party is not initialized")?;
-                        value = Some(i32::from(party.battles.count(a[1])?));
-                    }
-                }
-            }
-            NativeCall::PreloadField => {
-                self.world.preload_field = if a[0] == -1 {
-                    None
-                } else {
-                    let map = u32::try_from(a[0]).map_err(|_| "invalid map")?;
-                    // Advisory only: destination preparation owns missing-file
-                    // errors, retaining the source scene so the player can retry.
-                    Some(map)
-                };
-            }
-            NativeCall::PlayWorldCinematic => {
-                let location = u16::try_from(a[0]).map_err(|_| "invalid world cinematic")?;
-                require((513..=526).contains(&location), "invalid world cinematic")?;
-                let map = u32::try_from(a[1]).map_err(|_| "invalid cinematic destination")?;
-                require(
-                    self.resources.fields.contains(&3000),
-                    "world is not available",
-                )?;
-                require(
-                    self.resources.fields.contains(&map.min(3000)),
-                    "cinematic destination is not available",
-                )?;
-                if map >= 3000 {
-                    require(
-                        a[2] == 0 || (1..=98).contains(&a[2]) || (257..=337).contains(&a[2]),
-                        "invalid world landmark",
-                    )?;
-                    require(i16::try_from(a[5]).is_ok(), "invalid world exit direction")?;
-                }
-                let operation = self.world.request_world(
-                    location,
-                    0,
-                    Some(crate::SceneDestination {
-                        map,
-                        position: [a[2] as f32, a[3] as f32, a[4] as f32],
-                        heading: a[5] as f32,
-                    }),
-                )?;
-                *self.wait = Some(crate::operation::Wait::Complete(operation));
-                return Ok(NativeResult::Suspend);
-            }
-            NativeCall::ChangeField => {
-                let map = u32::try_from(a[0]).map_err(|_| "invalid map")?;
-                if map >= 3000 {
-                    require(
-                        self.resources.fields.contains(&3000),
-                        "world is not available",
-                    )?;
-                    require(
-                        self.world.world_transition.is_none()
-                            && self.world.field_transition.is_none()
-                            && self.world.field_exit.is_none(),
-                        "scene transition is already pending",
-                    )?;
-                    let location = u16::try_from(a[1]).map_err(|_| "invalid world landmark")?;
-                    require(
-                        location == 0
-                            || (1..=98).contains(&location)
-                            || (257..=337).contains(&location),
-                        "invalid world landmark",
-                    )?;
-                    let direction =
-                        i16::try_from(a[4]).map_err(|_| "invalid world exit direction")?;
-                    let operation = self.world.operations.begin()?;
-                    *self.wait = Some(crate::operation::Wait::Complete(operation.clone()));
-                    self.world.world_transition = Some(crate::WorldTransition {
-                        location,
-                        direction,
-                        following: None,
-                        operation,
-                    });
-                    self.world.input_enabled = false;
-                    return Ok(NativeResult::Suspend);
-                }
-                // A partial cooked library must produce a recoverable loader
-                // error, not terminate the running event VM.
-                require(
-                    self.world.field_transition.is_none()
-                        && self.world.world_transition.is_none()
-                        && self.world.field_exit.is_none(),
-                    "field transition is already pending",
-                )?;
-                let operation = self.world.operations.begin()?;
-                *self.wait = Some(crate::operation::Wait::Complete(operation.clone()));
-                let request = crate::world::FieldTransition {
-                    map,
-                    position: [a[1] as f32, a[2] as f32, a[3] as f32],
-                    heading: (a[4] as f32).rem_euclid(360.),
-                    camera: self
-                        .world
-                        .field_camera
-                        .as_ref()
-                        .and_then(|rig| rig.entry.clone()),
-                    operation,
-                };
-                self.world.begin_field_exit(request, self.resources)?;
-                self.world.input_enabled = false;
-                return Ok(NativeResult::Suspend);
             }
             NativeCall::ReturnFieldControl => {
                 self.world.mapped_input_disabled = false;
@@ -681,61 +1124,6 @@ impl NativeHost<'_> {
                     self.world.tick.checked_add(10).ok_or("clock overflow")?,
                 ));
                 return Ok(NativeResult::Suspend);
-            }
-            NativeCall::ConfigureSound
-            | NativeCall::SelectAudioBank
-            | NativeCall::AudioCommand
-            | NativeCall::SetAudioFade
-            | NativeCall::PlaySoundSimple
-            | NativeCall::PlaySound => {
-                require(
-                    self.world.audio_commands.len() < 512,
-                    "audio command queue is not being consumed",
-                )?;
-                let command = match op {
-                    NativeCall::ConfigureSound => {
-                        let slot = a[0] as u16;
-                        match a[1] {
-                            100 => AudioCommand::SoundVolume {
-                                slot,
-                                volume: sound_volume(a[2] as u8),
-                            },
-                            101 => AudioCommand::SoundPan {
-                                slot,
-                                pan: sound_pan(a[2]),
-                            },
-                            102 => AudioCommand::StopSound(slot),
-                            // Unrecognized slot operations leave playback unchanged.
-                            _ => return Ok(NativeResult::Continue(None)),
-                        }
-                    }
-                    NativeCall::SelectAudioBank => AudioCommand::SelectBank((a[0] & 7) as u8),
-                    NativeCall::AudioCommand => {
-                        AudioCommand::Music(crate::MusicCommand::try_from(a[0] as i16)?)
-                    }
-                    NativeCall::SetAudioFade => AudioCommand::MusicVolume {
-                        volume: a[1].clamp(0, 127) as u8,
-                        duration_ticks: a[2].max(0) as u32,
-                    },
-                    NativeCall::PlaySound if a[0] == -1 && a[3] != 255 => AudioCommand::StopSound(
-                        u16::try_from(a[3]).map_err(|_| "invalid sound slot")?,
-                    ),
-                    _ => AudioCommand::Sound {
-                        id: a[0] as i16,
-                        volume: if op == NativeCall::PlaySound {
-                            sound_volume(a[2] as u8)
-                        } else {
-                            127
-                        },
-                        slot: if op == NativeCall::PlaySound && a[3] != 255 {
-                            Some(u8::try_from(a[3]).map_err(|_| "invalid sound slot")?)
-                        } else {
-                            None
-                        },
-                        pan: sound_pan(a[1]),
-                    },
-                };
-                self.world.audio_commands.push(command);
             }
             NativeCall::IsMappedInputDisabled => {
                 value = Some(i32::from(self.world.mapped_input_disabled))
@@ -777,18 +1165,24 @@ impl NativeHost<'_> {
                 }
             }
             NativeCall::SetActorOrientation => {
-                require((0..=4).contains(&a[1]), "unknown heading operation")?;
+                let operation =
+                    HeadingOperation::try_from(a[1]).map_err(|_| "unknown heading operation")?;
                 if let Some(actor) = self.world.actors.get_mut(&a[0]) {
-                    match a[1] {
-                        0 => actor.target_heading = (a[2] as f32).rem_euclid(360.),
-                        1 => {
+                    match operation {
+                        HeadingOperation::SetTarget => {
+                            actor.target_heading = (a[2] as f32).rem_euclid(360.)
+                        }
+                        HeadingOperation::AddTarget => {
                             actor.target_heading =
                                 (actor.target_heading + a[2] as f32).rem_euclid(360.)
                         }
-                        2 => actor.set_script_heading(a[2] as f32),
-                        3 => actor.set_script_heading(actor.target_heading + a[2] as f32),
-                        4 => actor.turn_speed = (a[2] as f32 / 100.).abs(),
-                        _ => unreachable!(),
+                        HeadingOperation::SetImmediate => actor.set_script_heading(a[2] as f32),
+                        HeadingOperation::AddImmediate => {
+                            actor.set_script_heading(actor.target_heading + a[2] as f32)
+                        }
+                        HeadingOperation::SetTurnSpeed => {
+                            actor.turn_speed = (a[2] as f32 / 100.).abs()
+                        }
                     }
                 }
             }
@@ -797,7 +1191,7 @@ impl NativeHost<'_> {
                 value = Some(self.world.random() as i32 % a[0]);
             }
             NativeCall::CreateModelParticle => {
-                let resource = self.resolve(a[0], ResourceKind::Model)?;
+                let resource = self.model_argument(&args[0])?;
                 value = Some(self.world.emit_model_particle(
                     crate::model_particle::ModelParticle::from_native(resource, a),
                     self.world.tick + 1,
@@ -817,12 +1211,16 @@ impl NativeHost<'_> {
                         rising_light_destination: self.resources.rising_light_destination,
                     },
                 )?;
-                let resource = if a[4] == 0 || !matches!(a[5], 46 | 50) {
-                    0
+                let position = [a[1] as f32, a[2] as f32, a[3] as f32];
+                let mut actor = if args[4] == NativeValue::Scalar(0)
+                    || !matches!(
+                        EmitterRecipe::try_from(a[5]),
+                        Ok(EmitterRecipe::TravelWithAfterimages | EmitterRecipe::ModelTrail)
+                    ) {
+                    Actor::empty(position)
                 } else {
-                    self.resolve(a[4], ResourceKind::Model)?
+                    self.instantiate(self.actor_model_argument(&args[4])?, position)?
                 };
-                let mut actor = Actor::new(resource, [a[1] as f32, a[2] as f32, a[3] as f32]);
                 // Emitters draw through their particles; model resources supply copies only.
                 actor.visible = false;
                 actor.contact = crate::ActorContact::None;
@@ -838,7 +1236,7 @@ impl NativeHost<'_> {
                     (0..8).contains(&a[0]) && (0..256).contains(&a[2]),
                     "invalid effect texture binding",
                 )?;
-                let resource = self.resolve(a[1], ResourceKind::Overlay)?;
+                let resource = self.scene_resource(&args[1], ResourceKind::Overlay)?;
                 self.world
                     .effect_textures
                     .insert(a[0] as u8, (resource, a[2] as u8));
@@ -857,16 +1255,36 @@ impl NativeHost<'_> {
                         SPARKLE_CLUSTER_SPRITE, STATION_HALO_SPRITE, STREAK_SPRITE,
                     },
                 };
-                const IMPACT_GLOW: u16 = 2;
-                const AIR_REFRACTION: u16 = 9;
-                const CAMERA_RIPPLE: u16 = 27;
-                const WORLD_RIPPLE: u16 = 28;
-                const BOUND_SPRITES: std::ops::Range<u16> = 32..40;
-                const CAMERA_RING: u16 = 40;
-                const FALLING_SPARK: u16 = 43;
-                const IMPACT_FLARE: u16 = 49;
+                const IMPACT_GLOW: u16 = ParticleRecipe::RedGlow.raw();
+                const AIR_REFRACTION: u16 = ParticleRecipe::AirRefraction.raw();
+                const CAMERA_RIPPLE: u16 = ParticleRecipe::CameraRipple.raw();
+                const WORLD_RIPPLE: u16 = ParticleRecipe::WorldRipple.raw();
+                const BOUND_SPRITES: std::ops::RangeInclusive<u16> =
+                    ParticleRecipe::TextureSlot0.raw()..=ParticleRecipe::TextureSlot7.raw();
+                const CAMERA_RING: u16 = ParticleRecipe::CameraRing.raw();
+                const FALLING_SPARK: u16 = ParticleRecipe::FallingSpark.raw();
+                const IMPACT_FLARE: u16 = ParticleRecipe::ImpactFlare.raw();
                 let directed = op == NativeCall::CreateEffectObject;
-                let kind = u16::try_from(a[0]).map_err(|_| "invalid effect recipe")?;
+                use resonance_content::effect::Particle;
+                let (kind, recipe) = match &args[0] {
+                    NativeValue::Scalar(id) => (
+                        u16::try_from(*id).map_err(|_| "invalid effect recipe")?,
+                        None,
+                    ),
+                    value => {
+                        let key = self.resources.key::<Particle>(value)?;
+                        let catalogue = self
+                            .resources
+                            .namespace()?
+                            .catalogue::<Particle>()
+                            .map_err(|e| e.to_string())?;
+                        let handle = catalogue
+                            .resolve(&key)
+                            .and_then(Particle::handle)
+                            .map_err(|e| e.to_string())?;
+                        (handle, Some(self.resources.entry(&key)?))
+                    }
+                };
                 let [size, alpha, fade, palette, parameter] =
                     a[8 + usize::from(directed)..].try_into().unwrap();
                 require(
@@ -918,6 +1336,14 @@ impl NativeHost<'_> {
                 } else {
                     3.
                 };
+                if let Some(recipe) = recipe {
+                    particle.gravity = recipe.gravity;
+                    particle.angular_velocity[2] = recipe.spin;
+                    particle.size_delta = recipe.growth;
+                    return Ok(NativeResult::Continue(Some(
+                        self.world.emit_billboard(particle)?,
+                    )));
+                }
                 match kind {
                     GLOW_SPRITE => particle.angular_velocity[2] = spin,
                     IMPACT_GLOW if directed => {
@@ -937,7 +1363,7 @@ impl NativeHost<'_> {
                     }
                     _ if directed && BOUND_SPRITES.contains(&kind) => {
                         particle.recipe = ORB_SPRITE;
-                        let slot = (kind - BOUND_SPRITES.start) as u8;
+                        let slot = (kind - ParticleRecipe::TextureSlot0.raw()) as u8;
                         particle.texture = Some(
                             *self
                                 .world
@@ -979,8 +1405,10 @@ impl NativeHost<'_> {
                         particle.angular_velocity[2] = parameter as f32;
                     }
                     FALLING_SPARK if directed => {
-                        let Some(crate::ParticleKind::Flutter(recipe)) =
-                            self.resources.particles.get(&25)
+                        let Some(crate::ParticleKind::Flutter(recipe)) = self
+                            .resources
+                            .particles
+                            .get(&i32::from(ParticleRecipe::FallingLeaf))
                         else {
                             return Err("falling spark motion recipe is not cooked".into());
                         };
@@ -1048,7 +1476,8 @@ impl NativeHost<'_> {
                 value = Some(0);
             }
             NativeCall::SetActorAnimationProperty => {
-                require((0..=6).contains(&a[1]), "unknown animation property")?;
+                let property =
+                    AnimationProperty::try_from(a[1]).map_err(|_| "unknown animation property")?;
                 // Battle scenes use hundredths of a tick; field scenes use 30-Hz frames.
                 let position_units_per_tick = if self.world.battle_event.is_some() {
                     100.
@@ -1062,42 +1491,43 @@ impl NativeHost<'_> {
                     .get_mut(&a[0])
                     .and_then(|actor| actor.animation.as_mut())
                 {
-                    let duration = self
-                        .resources
-                        .animation(animation)
-                        .ok_or("animation clip is not cooked")?
-                        .duration_ticks as f32;
+                    let duration = animation.duration_ticks as f32;
                     let position = animation.sample(self.world.tick, 0, duration);
-                    match a[1] {
-                        0 | 1 => {
+                    match property {
+                        AnimationProperty::RatePercent | AnimationProperty::DurationFrames => {
                             // Cooked animation ticks are twice the script’s frame unit;
                             // a script rate of 100 advances one cooked tick per update.
                             previous = animation.script_rate() * 100.;
-                            let rate = if a[1] == 0 {
+                            let rate = if property == AnimationProperty::RatePercent {
                                 a[2] as f32 / 100.
                             } else {
                                 duration / 2. / if a[2] == 0 { 1. } else { a[2] as f32 }
                             };
                             animation.set_script_rate(rate, self.world.tick);
                         }
-                        2 => {
+                        AnimationProperty::SeekFrame => {
                             previous = position * position_units_per_tick;
                             let position = a[2] as f32 / position_units_per_tick;
                             if (0. ..=duration).contains(&position) {
                                 animation.seek(position, self.world.tick);
                             }
                         }
-                        3 => previous = animation.script_rate() * 100.,
-                        4 => previous = position * position_units_per_tick,
-                        5 => previous = duration * position_units_per_tick,
-                        6 => {
+                        AnimationProperty::ReadRatePercent => {
+                            previous = animation.script_rate() * 100.
+                        }
+                        AnimationProperty::ReadFrame => {
+                            previous = position * position_units_per_tick
+                        }
+                        AnimationProperty::ReadDuration => {
+                            previous = duration * position_units_per_tick
+                        }
+                        AnimationProperty::LoopStartFrame => {
                             previous = animation.loop_start * position_units_per_tick;
                             let position = a[2] as f32 / position_units_per_tick;
                             if (0. ..=duration).contains(&position) {
                                 animation.loop_start = position;
                             }
                         }
-                        _ => unreachable!(),
                     }
                 }
                 value = Some(previous as i32);
@@ -1139,6 +1569,7 @@ impl NativeHost<'_> {
                     NativeCall::ConfigureActorAttachment,
                     &[a[0], a[1], a[2], a[3], a[4], a[5], 30],
                     _memory,
+                    args,
                 );
             }
             NativeCall::ConfigureActorAttachment
@@ -1151,7 +1582,7 @@ impl NativeHost<'_> {
                     require(a[6] >= 0, "negative bone adjustment duration")?;
                     let bone = self
                         .resources
-                        .model(actor.model_resource())
+                        .actor_model(actor)
                         .and_then(|m| m.names.get(usize::try_from(a[2]).ok()?))
                         .ok_or("bone adjustment target is not cooked")?
                         .clone();
@@ -1206,60 +1637,11 @@ impl NativeHost<'_> {
                     }
                 }
             }
-            NativeCall::MotionCommand => self.camera_path(a)?,
-            NativeCall::AttachActorToMember => {
-                let resolve = |id| {
-                    if id == crate::CONTROLLED_ACTOR {
-                        self.world.controlled_actor
-                    } else {
-                        id
-                    }
-                };
-                let child = resolve(a[0]);
-                let parent = resolve(a[1]);
-                if a[2] == -1 {
-                    self.world.retain_field_model(child);
-                    if let Some(actor) = self.world.actors.get_mut(&child) {
-                        actor.attachment = None;
-                    }
-                } else if let Some(owner) = self.world.actors.get(&parent) {
-                    let bone = self
-                        .resources
-                        .model(owner.model_resource())
-                        .and_then(|model| model.names.get(usize::try_from(a[2]).ok()?))
-                        .ok_or("attachment bone is not cooked")?
-                        .clone();
-                    let weapon = self.world.actors.get(&child).and_then(|actor| {
-                        crate::FieldWeapon::from_attachment(actor.resource, owner.resource, &bone)
-                    });
-                    let mut ancestor = Some(parent);
-                    for _ in 0..=self.world.actors.len() {
-                        let Some(id) = ancestor else {
-                            break;
-                        };
-                        require(id != child, "actor attachment cycle")?;
-                        ancestor = self
-                            .world
-                            .actors
-                            .get(&id)
-                            .and_then(|actor| actor.attachment.as_ref())
-                            .map(|a| a.actor);
-                    }
-                    self.world.retain_field_model(child);
-                    if let Some(actor) = self.world.actors.get_mut(&child) {
-                        // Record at the script boundary: a prop can be attached
-                        // and thrown again before a render frame observes it.
-                        actor.field_weapon = actor.field_weapon.or(weapon);
-                        actor.attachment = Some(Attachment {
-                            actor: parent,
-                            bone,
-                        });
-                    }
-                }
-            }
+            NativeCall::CameraPathCommand => self.camera_path(a)?,
             NativeCall::MeasureActorGeometry => {
                 // Arguments are operation, first actor, second actor.
-                require((0..=3).contains(&a[0]), "unknown actor geometry query")?;
+                let query =
+                    GeometryQuery::try_from(a[0]).map_err(|_| "unknown actor geometry query")?;
                 let position = |id| -> Result<Option<[f32; 3]>, String> {
                     let id = match id {
                         crate::CONTROLLED_ACTOR => self.world.controlled_actor,
@@ -1285,14 +1667,16 @@ impl NativeHost<'_> {
                 value = Some(match (position(a[1])?, position(a[2])?) {
                     (Some(first), Some(second)) => {
                         let d: [f32; 3] = std::array::from_fn(|i| second[i] - first[i]);
-                        match a[0] {
+                        match query {
                             // Coincident points have no direction; signed zero
                             // must not turn this into a half-turn.
-                            0 if d[0] == 0. && d[1] == 0. => 0,
-                            0 => d[0].atan2(-d[1]).to_degrees().rem_euclid(360.) as i32,
-                            1 => d[0].hypot(d[1]) as i32,
-                            2 => d[2] as i32,
-                            _ => d[0].hypot(d[1]).hypot(d[2]) as i32,
+                            GeometryQuery::Bearing if d[0] == 0. && d[1] == 0. => 0,
+                            GeometryQuery::Bearing => {
+                                d[0].atan2(-d[1]).to_degrees().rem_euclid(360.) as i32
+                            }
+                            GeometryQuery::DistanceXY => d[0].hypot(d[1]) as i32,
+                            GeometryQuery::HeightDifference => d[2] as i32,
+                            GeometryQuery::DistanceXYZ => d[0].hypot(d[1]).hypot(d[2]) as i32,
                         }
                     }
                     _ => 0,
@@ -1331,7 +1715,7 @@ impl NativeHost<'_> {
                 if let Some(actor) = self.world.actors.get(&a[0]) {
                     let names = &self
                         .resources
-                        .model(actor.model_resource())
+                        .actor_model(actor)
                         .ok_or("actor model missing")?
                         .names;
                     if ["neck", "head"]
@@ -1357,14 +1741,14 @@ impl NativeHost<'_> {
                     }
                 }
             }
-            NativeCall::SetActorAnimation => {
+            NativeCall::SetActorNodeVisibility => {
                 if a[1] != -1
                     && let Some(actor) = self.world.actors.get(&a[0])
                 {
                     let index = u16::try_from(a[1]).map_err(|_| "invalid node index")?;
                     require(
                         self.resources
-                            .model(actor.model_resource())
+                            .actor_model(actor)
                             .is_some_and(|m| (index as usize) < m.names.len()),
                         "node is not cooked",
                     )?;
@@ -1384,15 +1768,18 @@ impl NativeHost<'_> {
                 if a[0] == crate::CONTROLLED_ACTOR {
                     return Ok(NativeResult::Continue(None));
                 }
-                let actor = self.enemy_actor(a)?;
+                let actor = self.enemy_actor(a, args)?;
                 self.world.insert_actor(a[0], actor);
             }
             NativeCall::CreateEnemySource => {
                 if a[1] == crate::CONTROLLED_ACTOR {
                     return Ok(NativeResult::Continue(None));
                 }
-                let enemy = self.enemy_actor(&a[1..17])?;
-                let mut source = Actor::new(enemy.resource, enemy.position);
+                let enemy = self.enemy_actor(&a[1..17], &args[1..17])?;
+                let mut source = match enemy.resource {
+                    Some(resource) => Actor::new(resource, enemy.position),
+                    None => Actor::empty(enemy.position),
+                };
                 source.contact = crate::ActorContact::None;
                 source.face(enemy.heading);
                 source.animation = enemy.animation.clone();
@@ -1406,151 +1793,6 @@ impl NativeHost<'_> {
                 )?);
                 self.world.insert_actor(a[0], source);
             }
-            NativeCall::SpawnActor
-            | NativeCall::SpawnCollisionActor
-            | NativeCall::SpawnSceneryActor => {
-                if a[0] < 0 {
-                    let target = if a[5] == crate::CONTROLLED_ACTOR {
-                        self.world.controlled_actor
-                    } else {
-                        a[5]
-                    };
-                    if crate::emote::SCRIPT_IDS.contains(&a[0])
-                        && self.world.actors.contains_key(&target)
-                    {
-                        // Give each reaction its own lifetime when a script reuses an ID.
-                        let Some(instance) =
-                            (0..200).find(|slot| !self.world.emotes.contains_key(slot))
-                        else {
-                            return Ok(NativeResult::Continue(None));
-                        };
-                        let kind = crate::emote::Kind::try_from(a[4])?;
-                        let phase = kind.phase(self.world.effect_tick, self.world.random());
-                        self.world.emotes.insert(
-                            instance,
-                            Emote {
-                                id: a[0],
-                                phase,
-                                actor: target,
-                                kind,
-                                offset: [a[1] as f32, a[2] as f32, a[3] as f32],
-                                start_tick: self.world.tick,
-                                duration: (a[7] != -1).then_some(a[7].max(0) as u32),
-                            },
-                        );
-                    }
-                    return Ok(NativeResult::Continue(None));
-                }
-                if a[0] == 0xF423F {
-                    return Ok(NativeResult::Continue(None));
-                }
-                require(self.world.actors.len() < 4096, "actor limit exceeded")?;
-                let locator = self.resources.locators.contains(&a[5]);
-                let resource = if locator {
-                    a[5] as u32
-                } else {
-                    self.resolve(if a[5] == 0 { 1 } else { a[5] }, ResourceKind::Model)?
-                };
-                let mut actor = Actor::new(resource, [a[1] as f32, a[2] as f32, a[3] as f32]);
-                if self.world.field_camera.is_some() {
-                    let behavior = crate::Behavior::from(a[6] as u8);
-                    require(a[7] >= 0, "negative ambient movement speed")?;
-                    require(
-                        locator
-                            || matches!(
-                                behavior,
-                                crate::Behavior::Stationary
-                                    | crate::Behavior::WatchPlayer
-                                    | crate::Behavior::Player
-                                    | crate::Behavior::ScriptOnly(_)
-                            )
-                            || self.resources.model(resource).is_some_and(|m| {
-                                m.clips.contains_key(&crate::animation::slot::WALK)
-                            }),
-                        "ambient actor walk animation is not cooked",
-                    )?;
-                    actor.autonomy =
-                        Some(crate::Autonomy::new(behavior, a[7] as f32, actor.position));
-                }
-                if let Some(model) = self.resources.model(resource) {
-                    actor
-                        .appearance
-                        .hidden_nodes
-                        .clone_from(&model.hidden_nodes);
-                }
-                actor.face(a[4] as f32);
-                actor.visible = !locator;
-                actor.interaction_anchor = locator;
-                actor.interaction_label = if locator { 0 } else { 2 };
-                if locator && op == NativeCall::SpawnActor {
-                    actor.ring_contact_disabled = true;
-                }
-                if op != NativeCall::SpawnActor {
-                    // Scenery carries its own collision
-                    // mesh and bypasses character grounding, shadows and culling.
-                    actor.grounded = false;
-                    actor.collidable = false;
-                    actor.casts_shadow = false;
-                    actor.cull_outside_view = false;
-                    actor.culling_flags = [None, Some(true)];
-                    actor.appearance.model_hidden = op == NativeCall::SpawnCollisionActor;
-                    if op == NativeCall::SpawnSceneryActor {
-                        const BLOCK_RADIUS: f32 = 50.;
-                        const GRAB_HINT: i32 = 20;
-                        actor.pushable = true;
-                        actor.radius = BLOCK_RADIUS;
-                        actor.interaction_label = GRAB_HINT;
-                    }
-                    let model = self
-                        .resources
-                        .model(resource)
-                        .ok_or("collision model is missing")?;
-                    actor.model_collision = Some(model.collision.clone());
-                    actor.model_bounds = model.attachments.mesh_bounds;
-                }
-                if let Some(clip) = self
-                    .resources
-                    .model(resource)
-                    .and_then(|m| m.clips.get(&crate::animation::slot::IDLE))
-                {
-                    actor.animation = Some(Animation {
-                        ..Animation::new(
-                            resource,
-                            crate::animation::slot::IDLE,
-                            clip.duration_ticks,
-                            self.world.tick,
-                        )
-                    });
-                }
-                // Authored wing slots select the profile once, at the script boundary.
-                match a[0] {
-                    crate::wings::AUTOMATIC_WINGS | 90023..=90025 => {
-                        actor.set_wings(crate::WingStyle::Layered)
-                    }
-                    90022 => actor.set_wings(crate::WingStyle::Feathered),
-                    90026 => actor.set_wings(crate::WingStyle::Echo),
-                    90027 | 90028 => {
-                        actor.grounded = false;
-                        actor.collidable = false;
-                        actor.casts_shadow = false;
-                        actor.scripted_animation = true;
-                        if let Some(animation) = &mut actor.animation {
-                            animation.start_frame = 1.;
-                        }
-                    }
-                    _ => {}
-                }
-                let id = if a[0] == 0 {
-                    self.world.unaddressable_actor_key()?
-                } else {
-                    let key = self.world.scene_actor_key(a[0])?;
-                    if key != a[0] {
-                        self.world.duplicate_actors.insert(key, a[0]);
-                    }
-                    key
-                };
-                self.world.insert_actor(id, actor);
-            }
             NativeCall::DespawnActor => {
                 self.world.despawn_scene_actors(a[0], self.resources);
             }
@@ -1560,36 +1802,16 @@ impl NativeHost<'_> {
                     actor.target_heading = (a[1] as f32).rem_euclid(360.);
                 }
             }
-            NativeCall::SelectPartyMember => {
-                value = Some(self.world.controlled_actor);
-                if a[0] != -1 {
-                    // Restore the selected party leader as the controlled actor.
-                    let id = if a[0] == crate::CONTROLLED_ACTOR {
-                        self.world
-                            .party
-                            .as_ref()
-                            .map(|p| p.field_leader)
-                            .map_or(1, i32::from)
-                    } else if a[0] > 9 {
-                        1
-                    } else {
-                        a[0]
-                    };
-                    if a[0] == crate::CONTROLLED_ACTOR {
-                        self.world.select_party_member(self.resources, id)
-                    } else {
-                        // An explicit member reloads the controlled actor, even
-                        // when that member is already selected.
-                        self.world.replace_party_member(self.resources, id)
-                    }
-                    .map_err(|e| e.to_string())?;
-                }
-            }
             NativeCall::SetPlayerModel => {
-                let resource = self.resolve(a[0], ResourceKind::Model)?;
+                let resource = self.model_argument(&args[0])?;
                 self.world
                     .replace_controlled_model(self.resources, self.world.controlled_actor, resource)
                     .map_err(|e| e.to_string())?;
+                self.world
+                    .actors
+                    .get_mut(&self.world.controlled_actor)
+                    .ok_or("replaced player is missing")?
+                    .costume_override = Some(CostumeOverride::Temporary);
             }
             NativeCall::TriggerExists => {
                 value = Some(i32::from(self.world.triggers.iter().any(|trigger| {
@@ -1608,88 +1830,16 @@ impl NativeHost<'_> {
                         }
                 });
             }
-            NativeCall::CreateScriptRecord
-            | NativeCall::CreateAutomaticEventTrigger
-            | NativeCall::CreateCircleTrigger
-            | NativeCall::CreateAutomaticCircleTrigger
-            | NativeCall::CreateConfirmedCircleTrigger
-            | NativeCall::CreateTriangleTrigger
-            | NativeCall::CreateScriptRecordVariant
-            | NativeCall::CreateAreaTrigger
-            | NativeCall::CreateConfirmedTriangleTrigger
-            | NativeCall::CreateConfirmedAreaTrigger => {
-                // Keep existing triggers active until the script removes them.
-                if self.world.triggers.len() >= 200 {
-                    return Ok(NativeResult::Continue(None));
-                }
-                let confirmed = matches!(
-                    op,
-                    NativeCall::CreateScriptRecordVariant
-                        | NativeCall::CreateConfirmedCircleTrigger
-                        | NativeCall::CreateConfirmedTriangleTrigger
-                        | NativeCall::CreateConfirmedAreaTrigger
-                );
-                let offset = if confirmed { 4 } else { 1 };
-                let point = |i| std::array::from_fn(|axis| a[offset + i * 3 + axis] as i16 as f32);
-                let shape = match op {
-                    NativeCall::CreateCircleTrigger
-                    | NativeCall::CreateAutomaticCircleTrigger
-                    | NativeCall::CreateConfirmedCircleTrigger => crate::TriggerShape::Circle {
-                        center: point(0),
-                        radius: a[offset + 3] as i16 as f32,
-                    },
-                    NativeCall::CreateAreaTrigger | NativeCall::CreateConfirmedAreaTrigger => {
-                        crate::TriggerShape::Quad(std::array::from_fn(point))
-                    }
-                    NativeCall::CreateConfirmedTriangleTrigger
-                    | NativeCall::CreateTriangleTrigger => {
-                        crate::TriggerShape::Triangle(std::array::from_fn(point))
-                    }
-                    _ => crate::TriggerShape::Line(std::array::from_fn(point)),
-                };
-                const RING_BARRIER_KEYS: std::ops::Range<i32> = 0..100;
-                self.world.triggers.push(Trigger {
-                    activations: 0,
-                    ring_barrier: !confirmed
-                        && RING_BARRIER_KEYS.contains(&a[0])
-                        && !matches!(
-                            op,
-                            NativeCall::CreateAutomaticEventTrigger
-                                | NativeCall::CreateAutomaticCircleTrigger
-                        ),
-                    key: a[0] as u32,
-                    automatic_event: matches!(
-                        op,
-                        NativeCall::CreateAutomaticEventTrigger
-                            | NativeCall::CreateAutomaticCircleTrigger
-                    ),
-                    shape,
-                    height: a[a.len() - 1] as i16 as f32,
-                    transition: confirmed
-                        .then(|| [a[1] as u16 as u32, a[2] as u16 as u32, a[3] as u32]),
-                    touch_metadata: [0; 3],
-                });
-            }
-            NativeCall::SetTouchTriggerMetadata => {
-                if let Some(trigger) = self
-                    .world
-                    .triggers
-                    .iter_mut()
-                    .find(|trigger| trigger.key == a[0] as u32 && trigger.transition.is_none())
-                {
-                    trigger.touch_metadata = [a[1] as u16 as u32, a[2] as u16 as u32, a[3] as u32];
-                }
-            }
-            NativeCall::SetTriggerMetadata => {
-                // Only confirmed-interaction records carry this metadata.
-                if let Some(values) = self
-                    .world
-                    .triggers
-                    .iter_mut()
-                    .filter(|trigger| trigger.key == a[0] as u32)
-                    .find_map(|trigger| trigger.transition.as_mut())
-                {
-                    *values = [u32::from(a[1] as u16), u32::from(a[2] as u16), a[3] as u32];
+            NativeCall::SetTouchTriggerMetadata | NativeCall::SetTriggerMetadata => {
+                let confirmed = op == NativeCall::SetTriggerMetadata;
+                if let Some(trigger) = self.world.triggers.iter_mut().find(|trigger| {
+                    trigger.key == a[0] as u32 && trigger.transition.is_some() == confirmed
+                }) {
+                    let metadata = trigger
+                        .transition
+                        .as_mut()
+                        .unwrap_or(&mut trigger.touch_metadata);
+                    *metadata = trigger_metadata(&a[1..]);
                 }
             }
             NativeCall::DisableMappedInput => {
@@ -1706,10 +1856,37 @@ impl NativeHost<'_> {
                 self.world.input_enabled = true;
             }
             NativeCall::SetEventBit | NativeCall::ClearEventBit | NativeCall::TestEventBit => {
-                require(
-                    (0..2048).contains(&a[0]),
-                    "event flag is outside the session",
-                )?;
+                if let NativeValue::Asset(flag) = &args[0] {
+                    let flags = &mut self
+                        .world
+                        .party
+                        .as_mut()
+                        .ok_or("party is missing")?
+                        .travel
+                        .named_flags;
+                    match op {
+                        NativeCall::SetEventBit => {
+                            flags.insert(flag.key.clone());
+                        }
+                        NativeCall::ClearEventBit => {
+                            flags.remove(&flag.key);
+                        }
+                        _ => {
+                            return Ok(NativeResult::Continue(Some(i32::from(
+                                flags.contains(&flag.key),
+                            ))));
+                        }
+                    }
+                    return Ok(NativeResult::Continue(None));
+                }
+                require(a[0] >= 0, "event flag is outside the session")?;
+                if a[0] >= 2048 {
+                    return Ok(if op == NativeCall::TestEventBit {
+                        NativeResult::NoStackValue
+                    } else {
+                        NativeResult::Continue(None)
+                    });
+                }
                 let flag = a[0] as u16;
                 match op {
                     NativeCall::SetEventBit => {
@@ -1721,22 +1898,37 @@ impl NativeHost<'_> {
                     _ => value = Some(i32::from(self.world.event_flags.contains(&flag))),
                 }
             }
-            NativeCall::SetScenarioTimer => {
+            NativeCall::SetSynopsisRecord => {
                 require(
                     (0..=200).contains(&a[0]),
                     "event record is outside the session",
                 )?;
+                let original_leader = if self.resources.library.is_some() {
+                    self.resources
+                        .key_if_bound::<resonance_content::characters::Entry>(
+                            &NativeValue::Scalar(1),
+                        )?
+                } else {
+                    None
+                };
                 self.world.event_records.insert(
                     a[0] as u8,
                     EventRecord {
                         value: a[1] as u8,
                         extra: a[2] as u8,
-                        tick: self.world.tick,
+                        tick: self
+                            .world
+                            .skit
+                            .as_ref()
+                            .map_or(self.world.tick, |skit| skit.story_tick),
                         level: self
                             .world
                             .party
                             .as_ref()
-                            .map(|party| party.members[0].level),
+                            .and_then(|party| {
+                                original_leader.as_ref().and_then(|key| party.member(key))
+                            })
+                            .map(|member| member.level),
                         recorded_at: self.world.calendar_time.or_else(|| {
                             std::time::SystemTime::now()
                                 .duration_since(std::time::UNIX_EPOCH)
@@ -1746,7 +1938,7 @@ impl NativeHost<'_> {
                     },
                 );
             }
-            NativeCall::GetScenarioTimerValue => {
+            NativeCall::GetSynopsisStatus => {
                 require(
                     (0..=200).contains(&a[0]),
                     "event record is outside the session",
@@ -1757,28 +1949,6 @@ impl NativeHost<'_> {
                         .get(&(a[0] as u8))
                         .map_or(0, |e| i32::from(e.value)),
                 );
-            }
-            NativeCall::ResolveScriptResource => {
-                let handle = (0..128)
-                    .map(|i| (0xffff0000u32 | i) as i32)
-                    .find(|h| {
-                        !self.world.loaded_resources.contains_key(h)
-                            && !self.world.resource_requests.iter().any(|r| r.handle == *h)
-                    })
-                    .ok_or("resource handle pool exhausted")?;
-                if self.resources.binding(a[0]).is_none() && self.resources.dynamic_resources {
-                    let operation = self.world.operations.begin()?;
-                    self.world.resource_requests.push(crate::ResourceRequest {
-                        id: a[0] as u32,
-                        handle,
-                        operation: operation.clone(),
-                    });
-                    *self.wait = Some(Wait::Result(operation));
-                    return Ok(NativeResult::Suspend);
-                }
-                let binding = self.resources.request(a[0])?;
-                self.world.loaded_resources.insert(handle, binding);
-                value = Some(handle);
             }
             NativeCall::ReleaseScriptResource => {
                 self.world.loaded_resources.remove(&a[0]);
@@ -1792,20 +1962,24 @@ impl NativeHost<'_> {
                     .configure(a[0] as f32, a[1] as u16, a[2]);
             }
             NativeCall::SelectCamera => {
+                let selected = usize::from(a[0] as u8);
                 require(
-                    (-2..4).contains(&a[0]),
-                    "camera selector is not implemented",
+                    matches!(
+                        CameraSelector::try_from(a[0]),
+                        Ok(CameraSelector::ScriptPath | CameraSelector::NextFieldEntry)
+                    ) || selected < crate::camera::TEMPLATE_COUNT,
+                    "camera selector addresses outside the native camera bank",
                 )?;
                 let rig = self.world.field_camera.get_or_insert_default();
                 value = Some(rig.selected as i32);
-                if a[0] == -2 {
+                if a[0] == CameraSelector::ScriptPath.raw() {
                     rig.start_path();
-                } else if a[0] == -1 {
+                } else if a[0] == CameraSelector::NextFieldEntry.raw() {
                     rig.entry = Some(crate::camera::EntryCamera::following(
                         crate::CONTROLLED_ACTOR,
                     ));
                 } else {
-                    rig.selected = a[0] as usize;
+                    rig.selected = selected;
                     rig.motion = None;
                     rig.position_settled = false;
                     rig.target_settled = false;
@@ -1817,15 +1991,19 @@ impl NativeHost<'_> {
                     .entry
                     .as_ref()
                     .map_or(rig.current(), |entry| &entry.camera);
-                value = Some(match a[0] {
-                    0 => i32::from(camera.follow),
-                    1 => i32::from(camera.anchor_to_actor),
-                    2 => (camera.fov_degrees * 100.) as i32,
-                    3 => rig.position_rate as i32,
-                    4 => rig.target_rate as i32,
-                    5..=7 => i32::from(camera.axes[(a[0] - 5) as usize]),
-                    20..=22 => rig.angles[(a[0] - 20) as usize] as i32,
-                    23 => camera.distance as i32,
+                value = Some(match CameraProperty::try_from(a[0]) {
+                    Ok(CameraProperty::Follow) => i32::from(camera.follow),
+                    Ok(CameraProperty::AnchorToActor) => i32::from(camera.anchor_to_actor),
+                    Ok(CameraProperty::FovHundredths) => (camera.fov_degrees * 100.) as i32,
+                    Ok(CameraProperty::PositionRate) => rig.position_rate as i32,
+                    Ok(CameraProperty::TargetRate) => rig.target_rate as i32,
+                    Ok(CameraProperty::AxisX | CameraProperty::AxisY | CameraProperty::AxisZ) => {
+                        i32::from(camera.axes[(a[0] - i32::from(CameraProperty::AxisX)) as usize])
+                    }
+                    Ok(
+                        CameraProperty::AngleX | CameraProperty::AngleY | CameraProperty::AngleZ,
+                    ) => rig.angles[(a[0] - i32::from(CameraProperty::AngleX)) as usize] as i32,
+                    Ok(CameraProperty::Distance) => camera.distance as i32,
                     _ => return Err("camera property query is not implemented".into()),
                 });
             }
@@ -1833,7 +2011,7 @@ impl NativeHost<'_> {
                 let rig = self.world.field_camera.get_or_insert_default();
                 value = Some(camera_property(rig, a[0], a[1])?);
             }
-            NativeCall::SetCameraTransitionValues => {
+            NativeCall::SetCameraOrbit => {
                 let rig = self.world.field_camera.get_or_insert_default();
                 rig.position_settled = false;
                 if !rig.command_camera().follow {
@@ -1852,7 +2030,7 @@ impl NativeHost<'_> {
                     self.world.controlled_actor,
                 );
             }
-            NativeCall::SelectActor => {
+            NativeCall::SetCameraTargetActor => {
                 // Keep the player selector in the entry camera until the destination is known.
                 let editing_entry = self
                     .world
@@ -1875,7 +2053,7 @@ impl NativeHost<'_> {
                     camera.follow = true;
                 }
             }
-            NativeCall::SetCameraPosition => {
+            NativeCall::SetCameraTargetOffset => {
                 let rig = self.world.field_camera.get_or_insert_default();
                 let offset = [a[0] as f32, a[1] as f32, a[2] as f32];
                 if rig.command_camera().offset != offset {
@@ -1915,7 +2093,7 @@ impl NativeHost<'_> {
                 rig.position_settled = false;
                 rig.target_settled = false;
             }
-            NativeCall::ConfigureCameraAuxiliary => {
+            NativeCall::ConfigureCameraFog => {
                 // Configure GX fog: mode 1 selects exponential-squared
                 // perspective fog (GX type 5), all other modes disable it.
                 let rig = self.world.field_camera.get_or_insert_default();
@@ -1931,7 +2109,15 @@ impl NativeHost<'_> {
     }
 }
 
-fn sound_pan(value: i32) -> u8 {
+fn trigger_metadata(words: &[i32]) -> [u32; 3] {
+    [
+        u32::from(words[0] as u16),
+        u32::from(words[1] as u16),
+        words[2] as u32,
+    ]
+}
+
+pub(super) fn sound_pan(value: i32) -> u8 {
     let pan = value / 2 + 64;
     if (0..128).contains(&pan) {
         pan as u8
@@ -1969,23 +2155,39 @@ fn adjust_bone(
 }
 
 fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String> {
+    let prop = CameraProperty::try_from(prop).map_err(|_| "camera property is not implemented")?;
     match prop {
-        0 | 1 | 15..=19 => rig.target_settled = false,
-        5..=14 => rig.position_settled = false,
+        CameraProperty::Follow
+        | CameraProperty::AnchorToActor
+        | CameraProperty::TargetMaxX
+        | CameraProperty::TargetMinY
+        | CameraProperty::TargetMaxY
+        | CameraProperty::TargetMinZ
+        | CameraProperty::TargetMaxZ => rig.target_settled = false,
+        CameraProperty::AxisX
+        | CameraProperty::AxisY
+        | CameraProperty::AxisZ
+        | CameraProperty::PositionMinX
+        | CameraProperty::PositionMaxX
+        | CameraProperty::PositionMinY
+        | CameraProperty::PositionMaxY
+        | CameraProperty::PositionMinZ
+        | CameraProperty::PositionMaxZ
+        | CameraProperty::TargetMinX => rig.position_settled = false,
         _ => {}
     }
     Ok(match prop {
-        3 | 4 => {
+        CameraProperty::PositionRate | CameraProperty::TargetRate => {
             // Interpolation rates are global even while editing an entry camera;
             // the native return value still comes from the selected template.
             let old = rig.entry.as_ref().map(|entry| {
-                if prop == 3 {
+                if prop == CameraProperty::PositionRate {
                     entry.position_rate
                 } else {
                     entry.target_rate
                 }
             });
-            let rate = if prop == 3 {
+            let rate = if prop == CameraProperty::PositionRate {
                 &mut rig.position_rate
             } else {
                 &mut rig.target_rate
@@ -1996,25 +2198,46 @@ fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String
         prop => {
             let camera = rig.command_camera();
             match prop {
-                0 | 1 | 5..=7 => {
+                CameraProperty::Follow
+                | CameraProperty::AnchorToActor
+                | CameraProperty::AxisX
+                | CameraProperty::AxisY
+                | CameraProperty::AxisZ => {
                     let flag = match prop {
-                        0 => &mut camera.follow,
-                        1 => &mut camera.anchor_to_actor,
-                        _ => &mut camera.axes[(prop - 5) as usize],
+                        CameraProperty::Follow => &mut camera.follow,
+                        CameraProperty::AnchorToActor => &mut camera.anchor_to_actor,
+                        _ => &mut camera.axes[(prop.raw() - CameraProperty::AxisX.raw()) as usize],
                     };
                     i32::from(std::mem::replace(flag, v & 1 != 0))
                 }
-                2 => {
+                CameraProperty::FovHundredths => {
                     let old = camera.fov_degrees as i32 * 100;
                     require((100..17900).contains(&v), "invalid camera field of view")?;
                     camera.fov_degrees = v as f32 / 100.;
                     old
                 }
-                8..=19 => {
-                    let (bounds, index) = if prop < 14 {
-                        (&mut camera.position_bounds, (prop - 8) as usize)
+                CameraProperty::PositionMinX
+                | CameraProperty::PositionMaxX
+                | CameraProperty::PositionMinY
+                | CameraProperty::PositionMaxY
+                | CameraProperty::PositionMinZ
+                | CameraProperty::PositionMaxZ
+                | CameraProperty::TargetMinX
+                | CameraProperty::TargetMaxX
+                | CameraProperty::TargetMinY
+                | CameraProperty::TargetMaxY
+                | CameraProperty::TargetMinZ
+                | CameraProperty::TargetMaxZ => {
+                    let (bounds, index) = if prop < CameraProperty::TargetMinX {
+                        (
+                            &mut camera.position_bounds,
+                            (prop.raw() - CameraProperty::PositionMinX.raw()) as usize,
+                        )
                     } else {
-                        (&mut camera.target_bounds, (prop - 14) as usize)
+                        (
+                            &mut camera.target_bounds,
+                            (prop.raw() - CameraProperty::TargetMinX.raw()) as usize,
+                        )
                     };
                     let old = bounds[index / 2][index % 2];
                     bounds[index / 2][index % 2] = v as f32;
@@ -2027,17 +2250,12 @@ fn camera_property(rig: &mut CameraRig, prop: i32, v: i32) -> Result<i32, String
 }
 
 impl NativeHost<'_> {
-    fn enemy_actor(&self, a: &[i32]) -> Result<Actor, String> {
+    fn enemy_actor(&self, a: &[i32], args: &[NativeValue]) -> Result<Actor, String> {
         require(self.world.actors.len() < 4096, "actor limit exceeded")?;
-        let locator = self.resources.locators.contains(&a[10]);
-        let resource = if locator {
-            a[10] as u32
-        } else {
-            self.resolve(a[10], ResourceKind::Model)?
-        };
-        let mut actor = Actor::new(resource, [a[3] as f32, a[4] as f32, a[5] as f32]);
+        let position = [a[3] as f32, a[4] as f32, a[5] as f32];
+        let mut actor = self.spawn_body(&args[10], position, 0)?;
         actor.face(a[6] as f32);
-        actor.visible = !locator;
+        actor.visible = actor.resource.is_some();
         actor.radius = 32.;
         // Enemy contact bypasses ordinary action targeting, so leave
         // the action label at zero.
@@ -2058,26 +2276,31 @@ impl NativeHost<'_> {
             sight_angle: 90.,
             sight_distance: 600.,
             alerted: false,
-            event_parameters: [a[1] as i16, a[2] as i16],
+            event_parameters: std::array::from_fn(|i| match &args[i + 1] {
+                NativeValue::Scalar(n) => NativeValue::Scalar(i32::from(*n as i16)),
+                asset => asset.clone(),
+            }),
             pause_ticks: 0,
             pause_outside_view: false,
             script_flag: false,
             reaction: crate::effect::StunEffect::None,
         });
-        if let Some(model) = self.resources.model(resource) {
-            actor
-                .appearance
-                .hidden_nodes
-                .clone_from(&model.hidden_nodes);
-            if let Some(clip) = model.clips.get(&slot::IDLE) {
-                actor.animation = Some(Animation::new(
-                    resource,
-                    slot::IDLE,
-                    clip.duration_ticks,
-                    self.world.tick,
-                ));
-            }
-        }
         Ok(actor)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::treasure_kind;
+    use crate::TreasureKind;
+
+    #[test]
+    fn treasure_model_selectors_reject_values_outside_the_native_byte_domain() {
+        assert_eq!(treasure_kind(0_i32), Ok(TreasureKind::Chest));
+        assert_eq!(treasure_kind(1_i32), Ok(TreasureKind::ReinforcedChest));
+        assert_eq!(treasure_kind(2_i32), Ok(TreasureKind::Bag));
+        assert!(treasure_kind(256_i32).is_err());
+        assert!(treasure_kind(-1_i32).is_err());
+        assert_eq!(treasure_kind(5), Err("invalid treasure kind"));
     }
 }

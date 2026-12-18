@@ -3,7 +3,7 @@ use anyhow::Result;
 use resonance_content::library::{self, Descriptor};
 use std::path::Path;
 
-pub fn cook_descriptor(library: &Path) -> Result<()> {
+pub fn cook(library: &Path) -> Result<()> {
     let descriptor = Descriptor {
         game: library::GAME.into(),
         version: library::VERSION,

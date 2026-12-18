@@ -342,6 +342,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "asset-schema-derive"
+version = "0.7.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2273,6 +2282,15 @@ dependencies = [
  "rustc_version",
  "syn 2.0.119",
  "unicode-xid",
+]
+
+[[package]]
+name = "diffy"
+version = "0.5.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3e3dc2f773b6aaa63b1a7684b8589f670a8a0146a510b74d23a401c882364b49"
+dependencies = [
+ "hashbrown 0.17.1",
 ]
 
 [[package]]
@@ -4674,6 +4692,8 @@ dependencies = [
  "self_cell",
  "serde",
  "serde_json",
+ "symphonia",
+ "symphonia-script",
 ]
 
 [[package]]
@@ -4713,13 +4733,18 @@ name = "resonance-content"
 version = "0.7.0"
 dependencies = [
  "anyhow",
+ "diffy",
  "glam 0.34.1",
  "gltf",
+ "indexmap",
  "resonance-asset-writer",
+ "resonance-audio",
  "serde",
  "serde_json",
- "symphonia",
  "symphonia-constants",
+ "symphonia-script",
+ "symphonia-script-compiler",
+ "symphonia-script-vm",
  "tempfile",
  "tracing",
  "windows-sys 0.61.2",
@@ -4738,6 +4763,7 @@ dependencies = [
  "symphonia-script",
  "symphonia-script-compiler",
  "symphonia-script-vm",
+ "tempfile",
  "tracing",
 ]
 
@@ -4758,7 +4784,6 @@ dependencies = [
  "symphonia-constants",
  "symphonia-script",
  "symphonia-script-compiler",
- "symphonia-script-tools",
  "symphonia-script-vm",
  "tempfile",
 ]
@@ -4771,9 +4796,15 @@ dependencies = [
  "clap",
  "nod",
  "resonance-content",
+ "resonance-game",
  "resonance-importer",
+ "resonance-persistence",
+ "serde",
  "serde_json",
+ "sha2",
+ "symphonia-constants",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -4791,11 +4822,13 @@ dependencies = [
  "resonance-audio-cook",
  "resonance-content",
  "resonance-script-content",
+ "same-file",
  "serde",
  "serde_json",
  "sha2",
  "symphonia-constants",
  "symphonia-script",
+ "symphonia-script-compiler",
  "tempfile",
 ]
 
@@ -4819,6 +4852,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "resonance-media-tools"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "resonance-asset-writer",
+ "resonance-content",
+ "resonance-importer",
+ "same-file",
+ "serde",
+ "serde_json",
+ "xxhash-rust",
+]
+
+[[package]]
 name = "resonance-model-behavior"
 version = "0.7.0"
 dependencies = [
@@ -4826,7 +4874,6 @@ dependencies = [
  "resonance-content",
  "symphonia-script",
  "symphonia-script-compiler",
- "symphonia-script-tools",
  "symphonia-script-vm",
 ]
 
@@ -4842,9 +4889,14 @@ dependencies = [
  "libloading 0.9.0",
  "matroska-demuxer",
  "resonance-content",
+ "resonance-events",
+ "resonance-game",
+ "resonance-persistence",
  "serde",
  "serde_json",
  "sha2",
+ "symphonia-script",
+ "tempfile",
 ]
 
 [[package]]
@@ -4893,7 +4945,6 @@ dependencies = [
  "sha2",
  "symphonia-constants",
  "symphonia-script",
- "symphonia-script-tools",
  "tempfile",
  "time",
  "toml",
@@ -5380,7 +5431,9 @@ dependencies = [
 name = "symphonia-constants"
 version = "0.7.0"
 dependencies = [
+ "asset-schema-derive",
  "serde",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -5414,6 +5467,7 @@ dependencies = [
 name = "symphonia-script"
 version = "0.7.0"
 dependencies = [
+ "asset-schema-derive",
  "encoding_rs",
  "serde",
  "serde_json",
@@ -5425,6 +5479,11 @@ dependencies = [
 name = "symphonia-script-compiler"
 version = "0.7.0"
 dependencies = [
+ "encoding_rs",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia-constants",
  "symphonia-script",
  "symphonia-script-vm",
  "thiserror 2.0.21",
@@ -5434,6 +5493,8 @@ dependencies = [
 name = "symphonia-script-tools"
 version = "0.7.0"
 dependencies = [
+ "resonance-script-content",
+ "symphonia-constants",
  "symphonia-script",
  "symphonia-script-compiler",
  "tempfile",

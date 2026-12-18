@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Resource)]
 pub(crate) struct FieldPrefetch {
-    pub map: u32,
+    pub map: resonance_content::field::document::Key,
     pub models: BTreeMap<u32, Vec<crate::field_view::Part>>,
     pub toon_ramp: Handle<Image>,
     pub _loads: LoadTasks,
@@ -31,31 +31,15 @@ impl FieldPrefetch {
             spec.validate(|_| true)?;
             Ok(crate::field_view::Part::load(spec, server, &loads))
         };
-        let models = field
-            .actors
-            .iter()
-            .filter(|actor| {
-                !crate::field_view::is_costume(actor.resource) || selected.contains(&actor.resource)
-            })
-            .map(|actor| (actor.resource, actor.parts.iter().collect::<Vec<_>>()))
-            .chain(field.parts.iter().map(|part| {
-                (
-                    resonance_content::field::SCENERY_RESOURCE_BASE + u32::from(part.resource),
-                    vec![part],
-                )
-            }))
-            .map(|(id, parts)| Ok((id, parts.into_iter().map(&geometry).collect::<Result<_>>()?)))
-            .collect::<Result<_>>()?;
-        let toon_ramp = server
-            .load_builder()
-            .with_guard(loads.ticket())
-            .with_settings(|settings: &mut bevy::image::ImageLoaderSettings| {
-                settings.is_srgb = false;
-                settings.sampler = bevy::image::ImageSampler::linear();
-            })
-            .load(field.toon_ramp.clone());
+        let deferred = crate::field_view::deferred_costumes(snapshot.library())?;
+        let models = crate::field_view::model_parts(field, |resource| {
+            !deferred.contains(&resource) || selected.contains(&resource)
+        })
+        .map(|(id, parts)| Ok((id, parts.iter().map(&geometry).collect::<Result<_>>()?)))
+        .collect::<Result<_>>()?;
+        let toon_ramp = crate::field_view::load_toon_ramp(field, server, &loads);
         Ok(Self {
-            map: field.map_id,
+            map: field.key.clone(),
             models,
             toon_ramp,
             _loads: loads,
@@ -67,7 +51,7 @@ impl FieldPrefetch {
 
 #[derive(Resource)]
 pub(crate) struct FieldPending {
-    pub map: u32,
+    pub map: resonance_content::field::document::Key,
     task: Task<Arc<crate::new_game::FieldPackage>>,
     graphics: Arc<Mutex<Option<FieldPrefetch>>>,
 }
@@ -75,31 +59,43 @@ impl FieldPending {
     #[cfg(test)]
     pub fn field(
         root: PathBuf,
-        script_root: Option<PathBuf>,
-        map: u32,
+        map: resonance_content::field::document::Key,
         resident: &Resident,
     ) -> Result<Self> {
-        Self::prefetch(root, script_root, map, resident, None, BTreeSet::new())
+        Self::prefetch(root, map, resident, None, None, Vec::new())
     }
     pub fn prefetch(
         root: PathBuf,
-        script_root: Option<PathBuf>,
-        map: u32,
+        map: resonance_content::field::document::Key,
         resident: &Resident,
         server: Option<AssetServer>,
-        selected: BTreeSet<u32>,
+        party: Option<resonance_events::party::Party>,
+        assets: Vec<symphonia_script::authored::AssetReference>,
     ) -> Result<Self> {
         let library = resident.library(&root)?;
         let cache = resident.cache.clone();
         let resident = resident.clone();
         let graphics = Arc::new(Mutex::new(None));
         let published = graphics.clone();
+        let selected_field = map.clone();
         let task = Task::spawn(format!("field {map}"), move |stop| {
             let mut cache = cache.lock().unwrap();
-            cache.configure_scripts(script_root);
+            let selected = match &party {
+                Some(party) => crate::field_view::party_costume_keys(party, &library)?
+                    .iter()
+                    .map(|key| {
+                        Ok(u32::try_from(
+                            library
+                                .catalogue::<resonance_content::field::document::Model>()?
+                                .resolve(key)?,
+                        )?)
+                    })
+                    .collect::<Result<BTreeSet<_>>>()?,
+                None => BTreeSet::new(),
+            };
             crate::new_game::FieldPackage::capture_publishing(
                 &library,
-                map,
+                &selected_field,
                 &mut cache,
                 || stop.load(Ordering::Relaxed),
                 resident.diagnostics.clone(),
@@ -110,6 +106,10 @@ impl FieldPending {
                         )?);
                     }
                     Ok(())
+                },
+                crate::new_game::FieldState {
+                    assets: &assets,
+                    party: party.as_ref(),
                 },
             )
             .map(Arc::new)
@@ -158,7 +158,7 @@ fn retire(world: &mut World) {
         .is_some_and(|pending| pending.map == graphics.map)
         || world
             .get_resource::<crate::new_game::Session>()
-            .is_some_and(|session| session.is_field() && session.map_id() == graphics.map)
+            .is_some_and(|session| session.field_key() == Some(&graphics.map))
     {
         return;
     }

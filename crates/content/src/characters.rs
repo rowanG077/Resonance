@@ -1,7 +1,5 @@
 //! Character names and fresh-game defaults, independent of source storage layouts.
 use crate::{
-    diagnostics::Diagnostics,
-    library::Mappings,
     menu_data,
     session::{CharacterDefinition, StatGrowth},
     titles::{Slot, Statistic},
@@ -12,27 +10,190 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 mod initial;
 pub use initial::*;
+use symphonia_constants::PartyCharacterId;
+
+/// Native portrait, HUD and victory tables follow this published roster order.
+pub const NATIVE_PARTY_NAMES: &[&str] = &{
+    let party = PartyCharacterId::ALL;
+    let mut names = [""; PartyCharacterId::ALL.len()];
+    let mut i = 0;
+    while i < party.len() {
+        names[i] = party[i].resource_name().unwrap();
+        i += 1;
+    }
+    names
+};
+
+/// Optional status captions stay independent of required gameplay names.
+pub fn full_names(files: &crate::prepared::Files) -> Result<Option<BTreeMap<Key, String>>> {
+    files.diagnostics().attempt(
+        "character full names",
+        files
+            .catalogue::<Entry>()?
+            .iter()
+            .filter(|(_, entry)| entry.initial.is_some())
+            .map(|(key, entry)| {
+                Ok((
+                    key.clone(),
+                    if entry.full_name.is_null() {
+                        "{name}".into()
+                    } else {
+                        serde_json::from_value(entry.full_name.clone())?
+                    },
+                ))
+            })
+            .collect::<Result<_>>(),
+    )
+}
+
 #[cfg(test)]
 mod tests;
 
-pub const PATH: &str = "game/characters.json";
-pub type GrowthTable = BTreeMap<Statistic, Gain>;
+pub type Key = crate::resources::Key<Entry>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Document {
-    pub mappings: Mappings,
-    pub characters: BTreeMap<String, Entry>,
-    /// Total experience required at each level. Level zero is not playable.
-    pub experience: BTreeMap<u8, u32>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub growth_profiles: BTreeMap<String, GrowthTable>,
+/// Original selectors in these tables are local to one character.
+pub trait CharacterBound: crate::resources::Resource {
+    const BINDINGS: &'static str;
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+impl Key {
+    pub fn bindings<'a, T: CharacterBound>(
+        &self,
+        library: &'a crate::library::Library,
+    ) -> Result<Option<&'a crate::resources::NativeBindings<T>>> {
+        Ok(library
+            .document::<BTreeMap<Key, crate::resources::NativeBindings<T>>>(T::BINDINGS)?
+            .get(self))
+    }
+}
+
+/// Check the declared owner, without assuming that directory names or native
+/// selectors identify the character. Point to both documents on a mismatch.
+pub(crate) fn require_owner<T: crate::resources::Resource>(
+    library: &crate::library::Library,
+    owner: &Key,
+    key: &crate::resources::Key<T>,
+    character: fn(&T) -> &Key,
+) -> Result<()> {
+    let actual = character(library.catalogue::<T>()?.get(key)?);
+    if actual != owner {
+        return crate::resources::property(
+            r#"$["character"]"#,
+            Err(anyhow::anyhow!(
+                "{} {key} belongs to {actual}, expected {owner}",
+                T::FAMILY
+            )),
+        )
+        .map_err(|error| library.attribute(&key.entry_path(), error));
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_bindings<T: crate::resources::Resource>(
+    bindings: &BTreeMap<Key, crate::resources::NativeBindings<T>>,
+    validate: impl Fn(&Key, &crate::resources::Key<T>) -> Result<()>,
+) -> Result<()> {
+    for (owner, rows) in bindings {
+        for (selector, key) in rows.iter() {
+            if let Err(error) = validate(owner, key) {
+                return crate::resources::property(
+                    format!(r#"$[{:?}]["{selector}"]"#, owner.as_str()),
+                    Err(error),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+impl crate::resources::Resource for Entry {
+    const FAMILY: &'static str = "character";
+    const ROOT: &'static str = "characters";
+    const ENTRY: &'static str = "character.jsonc";
+    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Some(initial) = &self.initial {
+            for title in std::iter::once(&initial.title).chain(&initial.titles) {
+                if let Err(error) = require_owner(library, owner, title, |row| &row.character) {
+                    let paths =
+                        library.reference_properties(&owner.entry_path(), title, r#"$["initial"]"#);
+                    return crate::resources::property(
+                        paths.first().copied().unwrap_or("$"),
+                        Err(error),
+                    );
+                }
+            }
+            crate::resources::property(
+                r#"$["initial"]["costume"]"#,
+                require_owner(library, owner, &initial.costume, |row| &row.character),
+            )?;
+        }
+        if let Some(costume) = &self.title_carry_reset_costume {
+            crate::resources::property(
+                r#"$["title_carry_reset_costume"]"#,
+                require_owner(library, owner, costume, |row| &row.character),
+            )?;
+        }
+        if let Some(role) = self.native_role {
+            ensure!(
+                library.native_key::<Self>(role as u32)? == *owner,
+                "native character role belongs to another owner"
+            );
+        }
+        if let Some(slot) = self.native_actor_slot {
+            ensure!(
+                PartyCharacterId::try_from(slot).is_ok(),
+                "invalid native party actor slot {slot}"
+            );
+            ensure!(
+                library.native_key::<Self>(u32::try_from(slot)?)? == *owner,
+                "native party actor slot {slot} belongs to another character"
+            );
+        }
+        Ok(())
+    }
+}
+pub type GrowthTable = BTreeMap<Statistic, Gain>;
+
+pub type GrowthKey = crate::resources::Key<GrowthTable>;
+impl crate::resources::Resource for GrowthTable {
+    const FAMILY: &'static str = "growth";
+    const ROOT: &'static str = "growth-profiles";
+    const ENTRY: &'static str = "growth.jsonc";
+}
+
+pub type Learning = BTreeMap<crate::arte::document::Key, i32>;
+impl crate::resources::Resource for Learning {
+    const FAMILY: &'static str = "learning";
+    const ROOT: &'static str = "characters";
+    const ENTRY: &'static str = "learning.jsonc";
+    fn validate_links(
+        &self,
+        sheet: &crate::resources::Key<Self>,
+        library: &crate::library::Library,
+    ) -> Result<()> {
+        // A character may exist before it becomes playable.
+        library
+            .catalogue::<Entry>()?
+            .get(&Key::new(sheet.as_str())?)?;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub world: Option<crate::overworld::document::ModelKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub battle: Option<crate::battle_rules::ProfileKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_role: Option<crate::overworld::PartyCharacter>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_actor_slot: Option<i32>,
+    /// Story outfit for a new run. The initial costume remains the base field and battle model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_carry_reset_costume: Option<crate::costumes::Key>,
     /// Optional status-page format. The current saved name replaces {name}.
     #[serde(default, skip_serializing_if = "Value::is_null")]
     pub full_name: Value,
@@ -40,17 +201,19 @@ pub struct Entry {
     pub initial: Option<Initial>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub growth: Option<Growth>,
+    #[serde(default)]
+    pub ex: Option<crate::ex_skills::Character>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum Growth {
-    Shared(String),
+    Shared(GrowthKey),
     Inline(GrowthTable),
 }
 
 /// Inclusive gain, in stat points. A number is a fixed gain; a pair is min/max.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum Gain {
     Fixed(f64),
@@ -58,7 +221,8 @@ pub enum Gain {
 }
 
 impl Gain {
-    fn from_parts(stat: Statistic, base: u8, random: u8) -> Self {
+    /// Convert the fixed gain and the inclusive random addition into stat points.
+    pub fn from_parts(stat: Statistic, base: u8, random: u8) -> Self {
         let maximum = f64::from(u16::from(base) + u16::from(random)) / stat.scale();
         let base = f64::from(base) / stat.scale();
         if random == 0 {
@@ -96,210 +260,63 @@ fn units(stat: Statistic, points: f64, maximum: u16) -> Result<u16> {
     Ok(value.round() as u16)
 }
 
-impl Document {
-    fn entry(&self, id: u32) -> Result<&Entry> {
-        let name = self.mappings.target(id)?;
-        self.characters
-            .get(name)
-            .with_context(|| format!("missing character {name}"))
-    }
-    pub fn names(&self) -> Result<BTreeMap<i32, String>> {
-        self.mappings
-            .iter()
-            .map(|(id, _)| {
-                let name = &self.entry(id)?.name;
-                ensure!(
-                    !name.is_empty() && !name.chars().any(char::is_control),
-                    "invalid character name"
-                );
-                Ok((i32::try_from(id)?, name.clone()))
+/// Prepare playable owners from the same admitted metadata namespace as menus.
+pub(crate) fn prepare(
+    files: &crate::prepared::Files,
+    menus: &menu_data::MenuData,
+    learning: BTreeMap<Key, Vec<crate::arte::document::Key>>,
+) -> Result<BTreeMap<Key, CharacterDefinition>> {
+    let mut prepared = BTreeMap::new();
+    let characters = files.catalogue::<Entry>()?;
+    let artes = files.catalogue::<crate::arte::document::Entry>()?;
+    for (owner, allowed_techniques) in learning {
+        let entry = characters.get(&owner)?;
+        let initial = entry
+            .initial
+            .as_ref()
+            .context("learning owner is not playable")?;
+        let mut character = initial.prepare()?;
+        let title = menus
+            .titles
+            .get(&initial.title)
+            .with_context(|| format!("missing initial title {}", initial.title))?;
+        let growth = match entry
+            .growth
+            .as_ref()
+            .context("playable character needs growth")?
+        {
+            Growth::Inline(table) => table,
+            Growth::Shared(key) => files.catalogue::<GrowthTable>()?.get(key)?,
+        };
+        character.growth = Statistic::ALL
+            .into_iter()
+            .enumerate()
+            .map(|(index, stat)| {
+                growth
+                    .get(&stat)
+                    .unwrap_or(&Gain::Fixed(0.))
+                    .prepare(stat, title.growth[index])
             })
-            .collect()
-    }
-    pub fn initial_names(&self) -> Result<[String; 9]> {
-        let mut names: [String; 9] = Default::default();
-        for (index, name) in names.iter_mut().enumerate() {
-            *name = self.entry(index as u32 + 1)?.name.clone();
-        }
-        Ok(names)
-    }
-    pub fn full_names(&self, diagnostics: &Diagnostics) -> Result<Option<Vec<String>>> {
-        diagnostics.attempt(
-            "character full names",
-            (1..=9)
-                .map(|id| {
-                    let value = &self.entry(id)?.full_name;
-                    if value.is_null() {
-                        Ok("{name}".into())
-                    } else {
-                        serde_json::from_value(value.clone()).map_err(Into::into)
-                    }
-                })
-                .collect(),
-        )
-    }
-    pub fn experience_curve(&self) -> Result<Vec<u32>> {
-        let mut curve = vec![0];
-        for (&level, &amount) in &self.experience {
-            ensure!(
-                usize::from(level) == curve.len(),
-                "experience levels must cover one through the last level"
-            );
-            ensure!(
-                amount >= *curve.last().unwrap(),
-                "experience curve decreases"
-            );
-            curve.push(amount);
-        }
-        ensure!(curve.len() >= 2, "experience curve is empty");
-        Ok(curve)
-    }
-    pub fn prepare(
-        &self,
-        items: &Mappings,
-        techniques: &crate::arte::document::Prepared,
-        titles: &[Vec<menu_data::Title>],
-        recipes: &Mappings,
-        ex: &crate::ex_skills::Document,
-    ) -> Result<Vec<CharacterDefinition>> {
-        let items: BTreeMap<_, _> = items.iter().map(|(id, name)| (name, id)).collect();
-        let tech_ids: BTreeMap<_, _> = techniques
-            .mappings
-            .iter()
-            .map(|(id, name)| (name, id))
-            .collect();
-        let recipe_ids = recipes.iter().map(|(id, name)| (name, id)).collect();
-        let mut result = Vec::new();
-        let mut names = std::collections::BTreeSet::new();
-        for (id, name) in self.mappings.iter() {
-            ensure!(
-                id > 0 && names.insert(name),
-                "character mappings need unique nonzero identities"
-            );
-            let entry = self.entry(id)?;
-            if id > 9 {
-                ensure!(
-                    entry.initial.is_none() && entry.growth.is_none(),
-                    "only party characters have starting state"
-                );
-            }
-        }
-        for index in 0..9 {
-            let entry = self.entry(index as u32 + 1)?;
-            let initial = entry
-                .initial
-                .as_ref()
-                .context("party character needs initial state")?;
-            let growth = match entry
-                .growth
-                .as_ref()
-                .context("party character needs growth")?
+            .collect::<Result<Vec<_>>>()?
+            .try_into()
+            .unwrap();
+        character.allowed_techniques = allowed_techniques;
+        for key in &character.allowed_techniques {
+            let arte = artes.get(key)?;
+            if (1..=250).contains(&arte.rules.required_level)
+                && arte.rules.learning.route.is_none()
+                && !arte.menu.event_only
+                && arte.rules.learning.parent.is_none()
+                && arte.rules.learning.prerequisites.is_empty()
             {
-                Growth::Inline(table) => table,
-                Growth::Shared(name) => self
-                    .growth_profiles
-                    .get(name)
-                    .with_context(|| format!("missing growth profile {name}"))?,
-            };
-            let bonus = titles
-                .get(index)
-                .and_then(|t| t.first())
-                .context("missing initial title")?
-                .growth;
-            let mut gains = Vec::new();
-            for (i, stat) in Statistic::ALL.into_iter().enumerate() {
-                gains.push(
-                    growth
-                        .get(&stat)
-                        .unwrap_or(&Gain::Fixed(0.))
-                        .prepare(stat, bonus[i])?,
-                );
+                character
+                    .level_techniques
+                    .entry(arte.rules.required_level as u8)
+                    .or_default()
+                    .push(key.clone());
             }
-            let mut character = initial.prepare(
-                &items,
-                &tech_ids,
-                &recipe_ids,
-                ex,
-                crate::overworld::PartyCharacter::try_from(index as u8 + 1)?,
-            )?;
-            character.growth = gains.try_into().unwrap();
-            character.allowed_techniques =
-                techniques.catalogue.learned_by(index as u8 + 1)?.to_vec();
-            character.level_techniques = techniques.level_techniques(index as u8 + 1)?;
-            result.push(character);
         }
-        Ok(result)
+        prepared.insert(owner, character);
     }
-
-    pub fn from_parts(
-        data: &crate::session::SessionData,
-        names: &BTreeMap<i32, String>,
-        full_names: &[String],
-        mappings: Mappings,
-        items: &Mappings,
-        techniques: &Mappings,
-        recipes: &Mappings,
-        ex: &crate::ex_skills::Document,
-    ) -> Result<Self> {
-        ensure!(
-            data.characters.len() == 9
-                && full_names.len() == 9
-                && data.experience.first() == Some(&0),
-            "invalid character source shape"
-        );
-        let mut characters = BTreeMap::new();
-        for (id, key) in mappings.iter() {
-            let name = names
-                .get(&i32::try_from(id)?)
-                .context("missing character caption")?
-                .clone();
-            let character = if (1..=9).contains(&id) {
-                let i = id as usize - 1;
-                let source = &data.characters[i];
-                Entry {
-                    name,
-                    full_name: full_names[i].clone().into(),
-                    initial: Some(Initial::from_parts(
-                        source,
-                        items,
-                        techniques,
-                        recipes,
-                        ex,
-                        crate::overworld::PartyCharacter::try_from(id as u8)?,
-                    )?),
-                    growth: Some(Growth::Inline(
-                        Statistic::ALL
-                            .into_iter()
-                            .zip(&source.growth)
-                            .filter(|(_, g)| g.base != 0 || g.random != 0)
-                            .map(|(stat, g)| (stat, Gain::from_parts(stat, g.base, g.random)))
-                            .collect(),
-                    )),
-                }
-            } else {
-                Entry {
-                    name,
-                    full_name: Value::Null,
-                    initial: None,
-                    growth: None,
-                }
-            };
-            ensure!(
-                characters.insert(key.into(), character).is_none(),
-                "duplicate character name"
-            );
-        }
-        Ok(Self {
-            mappings,
-            characters,
-            experience: data
-                .experience
-                .iter()
-                .enumerate()
-                .skip(1)
-                .map(|(level, &xp)| Ok((u8::try_from(level)?, xp)))
-                .collect::<Result<_>>()?,
-            growth_profiles: Default::default(),
-        })
-    }
+    Ok(prepared)
 }

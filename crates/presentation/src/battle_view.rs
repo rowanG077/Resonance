@@ -6,6 +6,7 @@ use resonance_game::battle::encounter::{RenderEffect, RenderInstances, RenderMod
 mod effects;
 pub(super) mod interpolation;
 mod model_particles;
+pub(super) mod preview;
 pub(super) use model_particles::Stats as ModelParticleStats;
 mod accessories;
 mod resident_models;
@@ -520,9 +521,10 @@ impl View {
         let scenery = stage
             .layers
             .iter()
+            .enumerate()
             .filter(|_| stage_valid)
-            .map(|(&slot, part)| (slot, Part::load(part.clone(), server)))
-            .collect();
+            .map(|(slot, layer)| Ok((u8::try_from(slot)?, Part::load(layer.model.clone(), server))))
+            .collect::<Result<_>>()?;
         let mut prepared = BTreeMap::new();
         let mut model_particles = model_particles::Pool::default();
         for model in models {
@@ -811,8 +813,7 @@ impl View {
         self.effects.prepare(
             commands,
             &assets.geometry_mesh.0,
-            &mut assets.surfaces,
-            &mut assets.images,
+            (&mut assets.surfaces, &mut assets.images),
             &mut self.sampled,
             assets.effect_bindings.as_deref(),
             &mut warmup.0.lock().unwrap().draws,
@@ -852,15 +853,17 @@ impl View {
             battle_projection(),
             -4,
         );
+        let mut foreground_order = 0;
         for (slot, part) in &self.scenery {
             part.visible(commands, true);
 
-            let layer = self
-                .stage
-                .foreground_layers
-                .iter()
-                .position(|entry| entry == slot)
-                .map_or(Layer::Scene(0), |order| Layer::Foreground(order as u8));
+            let layer = if self.stage.layers[usize::from(*slot)].foreground {
+                let order = foreground_order;
+                foreground_order += 1;
+                Layer::Foreground(order)
+            } else {
+                Layer::Scene(0)
+            };
             for &(draw, index) in &part.draws {
                 commands.entity(draw).insert(DrawOrder(
                     layer,
@@ -987,8 +990,9 @@ impl View {
         let order = ActorOrder::new(frame, &sampling.independent)?;
         for (slot, part) in &self.scenery {
             let result = (|| -> Result<()> {
-                let attachment = match self.stage.scenery_bones.get(slot) {
-                    Some(&bone) => Mat4::from_cols_array_2d(&scenery_poses[&0][usize::from(bone)]),
+                let layer = &self.stage.layers[usize::from(*slot)];
+                let attachment = match layer.joint {
+                    Some(bone) => Mat4::from_cols_array_2d(&scenery_poses[&0][usize::from(bone)]),
                     None => Mat4::IDENTITY,
                 };
                 let world = stage_world
@@ -1012,10 +1016,7 @@ impl View {
                     surfaces,
                 )?;
                 part.stage_materials(
-                    self.stage
-                        .texture_animations
-                        .get(slot)
-                        .map_or(&[], Vec::as_slice),
+                    &layer.texture_animations,
                     (
                         self.scenery_tick,
                         (sampling.next_tick, sampling_input.alpha),
@@ -1149,35 +1150,14 @@ impl View {
                 surfaces,
             )?;
         }
-        self.model_particles.retain(particles, commands, surfaces);
-        self.model_particles.clear_pose();
-        for (index, particle) in particles.iter().enumerate() {
-            if particle.model.is_none() {
-                continue;
-            }
-            let result = (|| {
-                let (style, pass) = self.effects.model_pass(particle, &order)?;
-                self.model_particles.apply(
-                    particle,
-                    style,
-                    pass,
-                    index,
-                    self.stage.light_position,
-                    commands,
-                    surfaces,
-                )
-            })();
-            if result.is_err() {
-                self.model_particles.hide(particle.id, commands);
-            }
-            self.diagnostics.attempt(
-                &format!(
-                    "battle model particle {}:{}",
-                    particle.resource, particle.member
-                ),
-                result,
-            )?;
-        }
+        self.effects.apply_models(
+            &mut self.model_particles,
+            particles,
+            &order,
+            self.stage.light_position,
+            commands,
+            surfaces,
+        )?;
         let mut actor_shadows = Vec::new();
         for model in frame
             .models
@@ -1539,7 +1519,6 @@ impl Part {
                 server
                     .load_builder()
                     .with_settings(|s: &mut ImageLoaderSettings| {
-                        s.is_srgb = false;
                         s.sampler = ImageSampler::linear();
                     })
                     .load(path.clone())
@@ -2180,7 +2159,10 @@ fn placeholder_image() -> Image {
 }
 
 fn check_load(server: &AssetServer, id: bevy::asset::UntypedAssetId) -> Result<()> {
-    if let Some(bevy::asset::LoadState::Failed(error)) = server.get_load_state(id) {
+    if let Some((bevy::asset::LoadState::Failed(error), _, _))
+    | Some((_, _, bevy::asset::RecursiveDependencyLoadState::Failed(error))) =
+        server.get_load_states(id)
+    {
         anyhow::bail!("battle asset failed: {error}");
     }
     Ok(())
@@ -2295,7 +2277,7 @@ mod tests {
     fn failed_image_recovery_keeps_source_ids_unavailable_to_other_owners() -> Result<()> {
         let root = tempfile::tempdir()?;
         let mut app = App::new();
-        crate::texture::decoded_files(&mut app, &root.path());
+        crate::texture::decoded_files(&mut app, root.path());
         app.add_plugins((
             MinimalPlugins,
             AssetPlugin {
@@ -2304,7 +2286,7 @@ mod tests {
             },
         ))
         .init_asset::<Image>()
-        .register_asset_loader(bevy::image::ImageLoader::new(
+        .register_asset_loader(crate::texture::Loader(
             bevy::image::CompressedImageFormats::NONE,
         ));
         let server = app.world().resource::<AssetServer>().clone();

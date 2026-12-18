@@ -27,36 +27,40 @@ fn picture(size: u32) -> Result<Vec<u8>> {
         &vec![255; (size * size * 4) as usize],
     )?)
 }
-fn script(expression: &str) -> Result<Vec<u8>> {
-    Ok(symphonia_script::scenario::assemble(&format!(
-        ".scenario\n.code_base 4\n.word 4\n.word 0\n.word 0\n.word 0\n{expression}\ncalc 0\narg\npush.s8 0\ncalc 0\narg\nproc 0x6d\nend\n"
-    ))?)
+fn script(body: &str) -> Result<Vec<u8>> {
+    Ok(format!(
+        "script scenario; use std::scenario;
+        events {{ entry entry; }}
+        task entry() {{ {body} end; }}"
+    )
+    .into_bytes())
 }
 fn fixture() -> Result<tempfile::TempDir> {
     let root = tempfile::tempdir()?;
     let p = root.path();
     write(
         p,
-        "content.json",
+        resonance_content::library::DESCRIPTOR,
         &serde_json::to_vec(&resonance_content::library::Descriptor {
             version: resonance_content::library::VERSION,
             game: resonance_content::library::GAME.into(),
         })?,
     )?;
+    resonance_importer::cook_scripts(p)?;
     let characters: String = (32u8..=126).map(char::from).collect();
     json(
         p,
-        "fonts/dialogue.json",
+        "fonts/dialogue/font.jsonc",
         serde_json::json!({"texture":"fonts/dialogue.ktx2",
         "width":1,"height":1,"line_height":1,"glyph_size":[1,1],"advance":1,
         "glyphs":[{"characters":characters,"position":[0,0]}]}),
     )?;
-    write(p, "fonts/dialogue.ktx2", b"opaque atlas bytes")?;
+    write(p, "fonts/dialogue.ktx2", &picture(1)?)?;
     let texture = serde_json::json!({"image":"ui/unused.ktx2","size":[16,16]});
     json(
         p,
-        "ui/dialogue.json",
-        serde_json::json!({"font":"fonts/dialogue.json",
+        "ui/dialogue.jsonc",
+        serde_json::json!({"font":"fonts/dialogue/font.jsonc",
         "symbols":texture,"shading":texture,"patterns":vec![texture.clone();5],
         "lined_fill":texture,"plain_fill":texture,"cursor":texture,"default_style":"plain",
         "selection":{"color":[255,255,255,255],"row_offsets":vec![0;9],"bob_amplitude":0,"bob_radians_per_tick":0}}),
@@ -66,7 +70,7 @@ fn fixture() -> Result<tempfile::TempDir> {
         game_over::document::PATH,
         serde_json::json!({
         "background":{"image":"ui/game-over/background.ktx2","size":[640,480]},
-        "font":"fonts/dialogue.json","caption":"Try again", "choices":{"load":"Load","title":"Quit"}}),
+        "font":"fonts/dialogue/font.jsonc","caption":"Try again", "choices":{"load":"Load","title":"Quit"}}),
     )?;
     write(
         p,
@@ -84,14 +88,18 @@ fn fixture() -> Result<tempfile::TempDir> {
     )?;
     write(p, "ui/credits/team.ktx2", &picture(16)?)?;
     write(p, "audio/music/credits.flac", &wave(32000, 320)?)?;
-    write(p, "fields/ending/scenario.ssb", &script("push.s8 18")?)?;
+    write(
+        p,
+        "fields/ending/scenario.sym",
+        &script("native::configure_session(scenario::SessionCommand::Credits, 0);")?,
+    )?;
     Ok(root)
 }
 fn prepare(library: &Library, diagnostics: Diagnostics) -> Result<Files> {
     let mut snapshot = library.snapshot();
-    resonance_game::screen_resources::capture(
+    resonance_game::screen_resources::capture_program(
         &mut snapshot,
-        ["fields/ending/scenario.ssb"],
+        "fields/ending/scenario.sym",
         &diagnostics,
         &|| false,
     )?;
@@ -179,7 +187,7 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
             .iter()
             .any(|op| matches!(op, Operation::Text { text } if text=="Mod author"))
     );
-    let font: BitmapFont = second.json("fonts/dialogue.json")?;
+    let font: BitmapFont = second.json("fonts/dialogue/font.jsonc")?;
     let batches = layout(&changed, &font)?;
     assert_eq!(batches[2].positions[0][1], 240. - 56.);
     assert!(
@@ -204,56 +212,65 @@ fn named_screens_capture_mod_text_art_and_current_recording_clocks() -> Result<(
 }
 
 #[test]
-fn prepared_programs_reuse_only_the_captured_script_bytes() -> Result<()> {
+fn reentry_rechecks_screen_dependencies_with_the_edited_program() -> Result<()> {
     let root = fixture()?;
     let library = Library::open(root.path(), &[])?;
-    let path = "fields/ending/scenario.ssb";
+    let path = "fields/ending/scenario.sym";
     let diagnostics = Diagnostics::new(true);
+    let load = |snapshot: &mut resonance_content::library::Snapshot| {
+        resonance_game::screen_resources::capture_program(snapshot, path, &diagnostics, &|| false)
+    };
     let mut snapshot = library.snapshot();
-    let programs =
-        resonance_game::screen_resources::capture(&mut snapshot, [path], &diagnostics, &|| false)?;
-    let original = Files::from_snapshot(snapshot, || false, diagnostics)?;
-    let program = programs.program(&original, path)?;
-    assert!(Arc::ptr_eq(&program, &programs.program(&original, path)?));
-    // A new capture can share code by byte identity, but edits must take effect.
-    let same = prepare(&library, Diagnostics::new(true))?;
-    assert!(Arc::ptr_eq(&program, &programs.program(&same, path)?));
-    let edited = script("push.s8 17")?;
-    write(root.path(), path, &edited)?;
-    let changed = prepare(&library, Diagnostics::new(true))?;
-    let replacement = programs.program(&changed, path)?;
-    let expected = symphonia_script::Program::decode(&edited)?;
-    assert!(!Arc::ptr_eq(&program, &replacement));
-    assert_eq!(
-        replacement.instruction(replacement.entry()),
-        expected.instruction(expected.entry())
-    );
+    let original = load(&mut snapshot)?;
+    let files = Arc::new(Files::from_snapshot(
+        snapshot,
+        || false,
+        diagnostics.clone(),
+    )?);
+    assert!(Manifest::captured(&files));
+    write(
+        root.path(),
+        path,
+        &script("native::configure_session(scenario::SessionCommand::ReturnToTitle, 0);")?,
+    )?;
+    let mut next = library.snapshot();
+    next.reuse(files.clone())?;
+    let replacement = load(&mut next)?;
+    let changed = Files::from_snapshot(next, || false, diagnostics.clone())?;
+    assert!(!Manifest::captured(&changed));
     assert_ne!(
         replacement.instruction(replacement.entry()),
-        program.instruction(program.entry())
+        original.instruction(original.entry())
     );
-    write(root.path(), path, b"invalid bytecode")?;
-    let mut snapshot = library.snapshot();
-    snapshot.read(path, 1024)?;
-    let invalid = Files::from_snapshot(snapshot, || false, Diagnostics::new(true))?;
-    assert!(programs.program(&invalid, path).is_err());
+    write(root.path(), path, b"invalid scenario source")?;
+    let mut invalid = library.snapshot();
+    invalid.reuse(files)?;
+    assert!(load(&mut invalid).is_err());
     Ok(())
 }
 
 #[test]
 fn screen_discovery_follows_edited_branches_and_retains_dynamic_choices() -> Result<()> {
     let root = fixture()?;
-    let library = Library::open(root.path(), &[])?;
-    let path = "fields/ending/scenario.ssb";
-    write(root.path(), path, &script("push.s8 17")?)?;
+    let path = "fields/ending/scenario.sym";
+    write(
+        root.path(),
+        path,
+        &script("native::configure_session(scenario::SessionCommand::ReturnToTitle, 0);")?,
+    )?;
     fs::remove_file(root.path().join(document::PATH))?;
+    let library = Library::open(root.path(), &[])?;
     assert!(!Manifest::captured(&prepare(
         &library,
         Diagnostics::new(true)
     )?));
     // Even a currently unselected branch must prepare its valid screen choice.
-    let branched = script("push.s8 1\ncalc 0\nbranch_false credits\nend\ncredits:\npush.s8 18")?;
-    for bytes in [script("load.s32 0x800")?, branched] {
+    let branched =
+        script("if (1) { end; } native::configure_session(scenario::SessionCommand::Credits, 0);")?;
+    for bytes in [
+        script("native::configure_session(memory::i32[0x800], 0);")?,
+        branched,
+    ] {
         write(root.path(), path, &bytes)?;
         let error = prepare(&library, Diagnostics::new(false))
             .err()
@@ -293,9 +310,9 @@ fn screen_capture_rejects_invalid_media_and_preserves_optional_background_policy
     assert!(resonance_game::game_over::Assets::from_prepared(tolerant).is_ok());
     let calls = std::cell::Cell::new(0);
     assert!(
-        resonance_game::screen_resources::capture(
+        resonance_game::screen_resources::capture_program(
             &mut library.snapshot(),
-            ["fields/ending/scenario.ssb"],
+            "fields/ending/scenario.sym",
             &Diagnostics::new(false),
             &|| {
                 calls.set(calls.get() + 1);
@@ -319,9 +336,9 @@ fn original_ending_route_captures_credits_and_game_over_content() -> Result<()> 
     let ending: resonance_content::field::document::Definition =
         snapshot.json(&entry, 1024 * 1024)?;
     let diagnostics = Diagnostics::new(true);
-    resonance_game::screen_resources::capture(
+    resonance_game::screen_resources::capture_program(
         &mut snapshot,
-        [ending.script.as_str()],
+        &ending.script,
         &diagnostics,
         &|| false,
     )?;
@@ -331,7 +348,7 @@ fn original_ending_route_captures_credits_and_game_over_content() -> Result<()> 
     assert_eq!(credits.program.scroll.height_pixels, 20325);
     assert_eq!(credits.final_hold_ticks, 180);
     assert!(credits.music.frames > 0);
-    let font: BitmapFont = files.json("fonts/dialogue.json")?;
+    let font: BitmapFont = files.json("fonts/dialogue/font.jsonc")?;
     let meshes = layout(&credits, &font)?;
     assert!(!meshes.is_empty());
     for mesh in &meshes {

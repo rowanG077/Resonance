@@ -3,11 +3,16 @@ use super::*;
 use resonance_events::party::Party;
 use resonance_game::battle::encounter::{Common, CommonBody, CommonEquipment};
 use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::EquipmentClass;
+use symphonia_constants::EquipmentSlot;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Key {
-    Costume(u8, u8),
-    Equipment(u16),
+    Costume(
+        resonance_content::characters::Key,
+        resonance_content::costumes::Key,
+    ),
+    Equipment(resonance_content::items::Key),
 }
 
 #[derive(Resource, Default)]
@@ -34,7 +39,7 @@ enum Prepared {
 }
 
 impl Key {
-    fn prepare(self, common: &Common, cancelled: &impl Fn() -> bool) -> Result<Prepared> {
+    fn prepare(&self, common: &Common, cancelled: &impl Fn() -> bool) -> Result<Prepared> {
         match self {
             Self::Costume(character, costume) => common
                 .prepare_costume(character, costume, cancelled)
@@ -45,7 +50,7 @@ impl Key {
         }
     }
 
-    fn retire(self, common: &Common) {
+    fn retire(&self, common: &Common) {
         match self {
             Self::Costume(character, _) => common.retire_costume(character),
             Self::Equipment(item) => common.retire_equipment(item),
@@ -79,42 +84,51 @@ impl Prepared {
     }
 }
 
-fn selected(
+fn selected<'a>(
     party: &Party,
     data: &resonance_content::session::SessionData,
-    characters: impl Iterator<Item = usize>,
-) -> BTreeSet<Key> {
+    characters: impl Iterator<Item = &'a resonance_content::characters::Key>,
+) -> Result<BTreeSet<Key>> {
     let mut selected = BTreeSet::new();
-    for index in characters {
-        let Some(member) = party.members.get(index) else {
-            continue;
-        };
-        if member.costume != 0 {
-            selected.insert(Key::Costume(index as u8 + 1, member.costume));
+    for key in characters {
+        let member = party
+            .member(key)
+            .with_context(|| format!("selected party member {key} is missing"))?;
+        let defaults = data
+            .characters
+            .get(key)
+            .with_context(|| format!("character {key} is unavailable"))?;
+        if defaults.costume != member.costume
+            && data.catalogue()?.get(&member.costume)?.battle.is_some()
+        {
+            selected.insert(Key::Costume(key.clone(), member.costume.clone()));
         }
-        for item in [member.equipment[0], member.equipment[5]] {
-            if item != 0
-                && data
-                    .items
-                    .get(usize::from(item))
-                    .is_some_and(|item| matches!(item.equipment_kind, Some(0 | 3)))
-            {
-                selected.insert(Key::Equipment(item));
+        for item in [
+            member.equipment[EquipmentSlot::Weapon.index()].as_ref(),
+            member.equipment[EquipmentSlot::Arm.index()].as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let definition = data
+                .items
+                .get(item)
+                .with_context(|| format!("equipped item {item} is unavailable"))?;
+            if matches!(
+                definition.equipment_kind,
+                Some(EquipmentClass::Weapon | EquipmentClass::Arm)
+            ) {
+                selected.insert(Key::Equipment(item.clone()));
             }
         }
     }
-    selected
+    Ok(selected)
 }
-
-fn required(party: &Party, data: &resonance_content::session::SessionData) -> BTreeSet<Key> {
-    selected(
-        party,
-        data,
-        party
-            .formation
-            .iter()
-            .filter_map(|&id| id.checked_sub(1).map(usize::from)),
-    )
+fn required(
+    party: &Party,
+    data: &resonance_content::session::SessionData,
+) -> Result<BTreeSet<Key>> {
+    selected(party, data, party.formation.iter())
 }
 
 impl Selected {
@@ -151,7 +165,7 @@ pub(crate) fn battle_ready(world: &World) -> Result<bool> {
     let Some(party) = session.events().world.party.as_ref() else {
         return Ok(true);
     };
-    state.ready(&required(party, session.data()))
+    state.ready(&required(party, session.data())?)
 }
 
 pub(super) fn install(app: &mut App) {
@@ -171,7 +185,7 @@ pub(crate) fn update(world: &mut World) {
     else {
         return;
     };
-    world.resource_scope(|world, mut state: Mut<Selected>| {
+    let result = world.resource_scope(|world, mut state: Mut<Selected>| -> Result<()> {
         let session = world.get_resource::<crate::new_game::Session>();
         let party = world
             .get_resource::<crate::battle::Owner>()
@@ -179,17 +193,21 @@ pub(crate) fn update(world: &mut World) {
             .or_else(|| session.and_then(|session| session.events().world.party.as_ref()));
         let (wanted, required) = match (session, party) {
             (Some(session), Some(party)) => (
-                selected(party, session.data(), 0..party.members.len()),
+                selected(
+                    party,
+                    session.data(),
+                    party.members.iter().map(|member| &member.character),
+                )?,
                 if session.events().battle_pending() {
-                    required(party, session.data())
+                    required(party, session.data())?
                 } else {
                     BTreeSet::new()
                 },
             ),
             _ => (BTreeSet::new(), BTreeSet::new()),
         };
-        state.retained.retain(|&key, _| {
-            let keep = wanted.contains(&key);
+        state.retained.retain(|key, _| {
+            let keep = wanted.contains(key);
             if !keep {
                 key.retire(&common);
             }
@@ -208,7 +226,7 @@ pub(crate) fn update(world: &mut World) {
                         Ok(None) => state.pending = Some(Pending::Cpu { key, task }),
                         result => {
                             if task.cancelled.load(Ordering::Relaxed) {
-                                return;
+                                return Ok(());
                             }
                             match result
                                 .and_then(|result| result.context("party asset task stopped"))
@@ -233,7 +251,7 @@ pub(crate) fn update(world: &mut World) {
                     mut batch,
                 } => {
                     if !wanted.contains(&key) || !required.is_empty() && !required.contains(&key) {
-                        return;
+                        return Ok(());
                     }
                     match batch.update(world) {
                         Ok(false) => {
@@ -245,30 +263,40 @@ pub(crate) fn update(world: &mut World) {
                         }
                         Ok(true) => {
                             prepared.install(&common);
-                            state.retained.insert(key, batch);
                             info!(?key, "Selected battle asset ready on CPU and GPU");
+                            state.retained.insert(key, batch);
                         }
                         Err(error) => fail(&mut state, key, error),
                     }
                 }
             }
-            return;
+            return Ok(());
         }
         // A pending battle gets its formation's work ahead of reserve members.
-        for &key in required.iter().chain(&wanted) {
-            if state.retained.contains_key(&key) || state.failed.contains_key(&key) {
+        for key in required.iter().chain(&wanted) {
+            if state.retained.contains_key(key) || state.failed.contains_key(key) {
                 continue;
             }
             let common = common.clone();
+            let requested = key.clone();
             match Task::spawn(format!("party asset {key:?}"), move |stop| {
-                key.prepare(&common, &|| stop.load(Ordering::Relaxed))
+                requested.prepare(&common, &|| stop.load(Ordering::Relaxed))
             }) {
-                Ok(task) => state.pending = Some(Pending::Cpu { key, task }),
-                Err(error) => fail(&mut state, key, error),
+                Ok(task) => {
+                    state.pending = Some(Pending::Cpu {
+                        key: key.clone(),
+                        task,
+                    })
+                }
+                Err(error) => fail(&mut state, key.clone(), error),
             }
             break;
         }
+        Ok(())
     });
+    if let Err(error) = result {
+        crate::diagnostics::fatal(world, "selected party assets", error);
+    }
 }
 fn fail(state: &mut Selected, key: Key, error: anyhow::Error) {
     warn!(?key, "Party asset preparation failed: {error:#}");
@@ -276,11 +304,15 @@ fn fail(state: &mut Selected, key: Key, error: anyhow::Error) {
 }
 
 #[cfg(test)]
-pub(crate) fn retains_costume(world: &World, character: u8, costume: u8) -> bool {
+pub(crate) fn retains_costume(
+    world: &World,
+    character: &resonance_content::characters::Key,
+    costume: &resonance_content::costumes::Key,
+) -> bool {
     world
         .resource::<Selected>()
         .retained
-        .contains_key(&Key::Costume(character, costume))
+        .contains_key(&Key::Costume(character.clone(), costume.clone()))
 }
 
 #[cfg(test)]

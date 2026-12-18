@@ -39,6 +39,6 @@ cargo run -p resonance-script -- check --assets local/cooked scripts preview::sw
 Cooking writes the defaults to `<assets>/scripts`. Those files are human-editable
 and can be overridden in a mod directory. Runtime prepares the cooked copies
 before activation, with no embedded fallback and no source I/O during gameplay.
-Development field-entry scripts can also be supplied with `--scripts ROOT`; see
+Field-entry tasks use an `entry` binding in the field's metadata and ordinary
+`scripts/` overrides in the same mod layer; see
 [the language documentation](../docs/symphonia-script.md#running-authored-field-entries).
-Scenario bytecode readability is a separate, deferred task.

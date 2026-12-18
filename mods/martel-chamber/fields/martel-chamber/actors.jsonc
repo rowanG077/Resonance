@@ -1,0 +1,18 @@
+{
+  "models": [
+    {
+      "group": "party"
+    },
+    "models/field/props/encounter-skull",
+    "models/field/props/treasure-chest/interactive",
+    "models/field/effects/white-energy-ring",
+    "models/field/props/model-326",
+    "models/field/martel-chamber/grille",
+    "models/field/props/seal-door",
+    "models/field/martel-chamber/orb",
+    "models/field/martel-chamber/warden"
+  ],
+  "native_models": {
+    "2147418368": "models/field/props/treasure-chest/interactive"
+  }
+}

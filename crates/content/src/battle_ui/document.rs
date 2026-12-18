@@ -8,8 +8,8 @@ use crate::{
 use anyhow::Context;
 use std::sync::Arc;
 
-pub const PATH: &str = "ui/battle/battle.json";
-pub const FONT: &str = "fonts/battle.json";
+pub const PATH: &str = "ui/battle/battle.jsonc";
+pub const FONT: &str = "fonts/battle/font.jsonc";
 
 pub fn read(
     read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,

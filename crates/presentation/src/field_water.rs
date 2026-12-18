@@ -83,15 +83,14 @@ fn reflected_view(view: &Transform, height: f32) -> Transform {
     Transform::from_matrix(mirror * view.to_matrix() * Mat4::from_scale(Vec3::new(-1., 1., 1.)))
 }
 
+type MainFieldView = (With<crate::FieldCamera>, Without<ReflectionCamera>);
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn render(
     mut commands: Commands,
     mut art: ResMut<Art>,
     display: Res<crate::display::Display>,
-    views: Query<
-        (&Transform, &Projection, &Camera, Option<&DistanceFog>),
-        (With<crate::FieldCamera>, Without<ReflectionCamera>),
-    >,
+    views: Query<(&Transform, &Projection, &Camera, Option<&DistanceFog>), MainFieldView>,
     mut cameras: Query<(&mut Transform, &mut Projection), With<ReflectionCamera>>,
     mut images: ResMut<Assets<Image>>,
     mut meshes: ResMut<Assets<Mesh>>,
@@ -196,10 +195,7 @@ pub(super) fn render(
 }
 
 fn camera_activity(
-    main: Query<
-        (&Camera, Option<&RenderLayers>),
-        (With<crate::FieldCamera>, Without<ReflectionCamera>),
-    >,
+    main: Query<(&Camera, Option<&RenderLayers>), MainFieldView>,
     mut reflections: Query<&mut Camera, With<ReflectionCamera>>,
 ) {
     let active = main.single().is_ok_and(|(camera, layers)| {

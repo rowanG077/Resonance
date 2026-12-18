@@ -8,7 +8,7 @@ use super::{
     materials::TitleSurface,
 };
 use crate::native::MeshMaterial3d;
-use anyhow::{Context as ContextExt, Result};
+use anyhow::Result;
 use bevy::{
     asset::RenderAssetUsages,
     camera::visibility::NoFrustumCulling,
@@ -153,17 +153,15 @@ impl Artwork {
         meshes: &mut Assets<Mesh>,
         surfaces: &mut Assets<TitleSurface>,
         files: &resonance_content::prepared::Files,
-        common: Option<&resonance_content::field::document::Common>,
         shared: Option<&Shared>,
     ) -> Result<Self> {
-        let settings = resonance_content::field::document::Common::settings(
-            &files.read(&field.effects)?,
-            common,
-        )
-        .with_context(|| format!("decode {}", field.effects))?;
-        let mut spec = settings.effects.clone();
-        resonance_content::field::document::Common::validate_effects(&settings, common)?;
+        files.read(&field.effects)?;
+        let mut spec = files
+            .document::<resonance_content::field::settings::Settings>(&field.effects)?
+            .effects
+            .clone();
         merge_particles(&mut spec, &field.particles)?;
+        spec.include_particles(files)?;
         Self::build(spec, Some(field), server, meshes, surfaces, files, shared)
     }
 
@@ -308,11 +306,8 @@ impl Artwork {
             base.filter(|base| base.spec.flashback_mask == spec.flashback_mask)
         {
             base.flashback_mask.clone()
-        } else if let Some(path) = &spec.flashback_mask {
-            load_image(server, path, false)
         } else {
-            // Older field libraries predate the optional mask. Keep their soft border.
-            server.add(legacy_flashback_mask())
+            load_image(server, &spec.flashback_mask, false)
         };
         Ok(Self {
             drawn: Default::default(),
@@ -349,37 +344,10 @@ impl Artwork {
     }
 }
 
-fn legacy_flashback_mask() -> Image {
-    use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
-    const SIZE: u32 = 64;
-    let mut pixels = Vec::with_capacity((SIZE * SIZE * 4) as usize);
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let uv = (Vec2::new(x as f32, y as f32) + 0.5) * (2. / SIZE as f32) - 1.;
-            let corner = (uv.abs() - 0.48).max(Vec2::ZERO);
-            let edge = ((corner.length() - 0.17) / 0.35).clamp(0., 1.);
-            let opacity = edge * edge * (3. - 2. * edge);
-            pixels.extend([255, 255, 255, (opacity * 255.).round() as u8]);
-        }
-    }
-    Image::new(
-        Extent3d {
-            width: SIZE,
-            height: SIZE,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        pixels,
-        TextureFormat::Rgba8Unorm,
-        default(),
-    )
-}
-
 fn load_image(server: &AssetServer, path: &str, nearest: bool) -> Handle<Image> {
     server
         .load_builder()
         .with_settings(move |s: &mut ImageLoaderSettings| {
-            s.is_srgb = false;
             // AssetServer shares the first load's settings by path. Match the UI atlas.
             s.sampler = if nearest {
                 ImageSampler::Descriptor(ImageSamplerDescriptor {
@@ -658,7 +626,11 @@ pub(super) fn render(
         }
         previous_blend = mode;
         let (materials, uv) = if let Some((resource, image)) = effect.texture {
-            let Some(materials) = &art.overlay_materials[&resource][usize::from(image)] else {
+            let Some(Some(materials)) = art
+                .overlay_materials
+                .get(&resource)
+                .and_then(|bank| bank.get(usize::from(image)))
+            else {
                 continue;
             };
             (materials, [0., 0., 1., 1.])

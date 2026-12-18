@@ -4,6 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 pub mod collision_mesh;
 pub mod encounters;
+pub use encounters::EncounterTables;
 mod movement;
 mod surface;
 pub use movement::{
@@ -14,7 +15,7 @@ mod position;
 pub use position::{Position, TileCoordinate, World};
 mod travel;
 pub use travel::{MapDisplay, Mount, TravelState};
-mod landmarks;
+pub mod landmarks;
 pub use landmarks::{
     EntryOverride, EntryPlacement, FlightFloor, Guidepost, Interaction, Landmark, Landmarks,
     Marker, PartyCharacter, ShipCameraClearance, ShopVariant,
@@ -35,16 +36,18 @@ pub const AREA_ROWS: usize = 18;
 pub const SURFACES: usize = TerrainSurface::ALL.len();
 pub const TERRAINS: usize = 10;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WorldKind {
-    Sylvarant,
-    TetheAlla,
-    /// Encounter table only; shares Tethe'alla's terrain and region grid.
-    TetheAllaLate,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Terrain {
     Grassland,
@@ -74,82 +77,5 @@ impl Terrain {
 
     pub fn index(self) -> usize {
         self as usize
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct EncounterTables {
-    pub worlds: Vec<EncounterWorld>,
-    /// Null is the authored sentinel that suppresses encounters.
-    pub surface_terrain: Vec<[Option<Terrain>; SURFACES]>,
-    pub area_grids: Vec<Vec<[u8; AREA_COLUMNS]>>,
-    /// Paired embark/disembark endpoints in their authored order.
-    pub travel_points: Vec<[TravelEndpoint; 2]>,
-    pub later_story: i32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TravelEndpoint {
-    pub map_x: i32,
-    pub map_z: i32,
-    pub height: f32,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncounterWorld {
-    pub kind: WorldKind,
-    pub area_names: Vec<Option<String>>,
-    pub areas: Vec<Option<EncounterArea>>,
-    pub arena_by_terrain: [u8; TERRAINS],
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EncounterArea {
-    /// Group IDs, not formations: [terrain][enemy symbol kind].
-    pub encounter_groups: [[u16; 2]; TERRAINS],
-}
-impl EncounterTables {
-    pub fn validate(&self) -> Result<()> {
-        ensure!(
-            self.worlds.len() == 3
-                && self
-                    .worlds
-                    .iter()
-                    .zip([
-                        WorldKind::Sylvarant,
-                        WorldKind::TetheAlla,
-                        WorldKind::TetheAllaLate
-                    ])
-                    .all(|(world, kind)| world.kind == kind
-                        && !world.areas.is_empty()
-                        && world.areas.len() <= 256
-                        && world.area_names.len() == world.areas.len()),
-            "invalid world encounter tables"
-        );
-        ensure!(
-            self.surface_terrain.len() == 2
-                && self.area_grids.len() == 2
-                && self.area_grids.iter().all(|grid| grid.len() == AREA_ROWS),
-            "invalid world region grids"
-        );
-        for (index, world) in self.worlds.iter().enumerate() {
-            ensure!(
-                self.area_grids[index.min(1)]
-                    .iter()
-                    .flatten()
-                    .all(|area| world
-                        .areas
-                        .get(usize::from(*area))
-                        .is_some_and(Option::is_some)),
-                "world region references an absent encounter area"
-            );
-        }
-        ensure!(
-            self.travel_points
-                .iter()
-                .flatten()
-                .all(|p| (0..WORLD_WIDTH as i32).contains(&p.map_x)
-                    && (0..WORLD_DEPTH as i32).contains(&p.map_z)
-                    && p.height.is_finite()),
-            "invalid world travel endpoint"
-        );
-        Ok(())
     }
 }

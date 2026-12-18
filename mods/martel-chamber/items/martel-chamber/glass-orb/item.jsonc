@@ -1,0 +1,9 @@
+{
+  "category": "key_item",
+  "icon": { "image": "items/martel-chamber/glass-orb/orb.ktx2", "rect": [0, 0, 512, 512], "size": [512, 512] },
+  "text": {
+    "name": "Glass Orb",
+    "description": "An orb filled with mana.\n",
+    "details": "Five threads of light sing inside."
+  }
+}

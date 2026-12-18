@@ -1,5 +1,5 @@
 use super::*;
-use resonance_game::menu::status::{Focus, VISIBLE_TITLES};
+use resonance_game::menu::status::{Choice, Focus, VISIBLE_TITLES};
 
 fn growth_bonus(stat: usize, value: u8) -> String {
     if stat < 2 || value.is_multiple_of(10) {
@@ -18,6 +18,7 @@ impl Drawing<'_> {
             .data;
         let state = &menu.status;
         let index = menu.member_index();
+        let member = &menu.party().members[index];
         let fade = u32::from(state.page_fade);
         let backdrop = if menu.page == Page::Titles {
             255 - state.title_opacity
@@ -34,10 +35,10 @@ impl Drawing<'_> {
         self.offset = [0., -(((fade * 76) / 256) as f32)];
         if let Some(previous) = state.previous.filter(|_| state.portrait_fade != 0) {
             self.opacity = backdrop_alpha(state.portrait_fade);
-            self.portrait(previous, &menu.party().members[previous], [328., 16.])?;
+            self.portrait(&menu.party().members[previous], [328., 16.])?;
         }
         self.opacity = member_opacity;
-        self.portrait(index, menu.member(), [328., 16.])?;
+        self.portrait(member, [328., 16.])?;
         self.opacity = 255 - state.page_fade;
         self.heading(data.label("status")?)?;
         self.opacity = opacity;
@@ -75,22 +76,31 @@ impl Drawing<'_> {
             anchor[1] + if state.focus == Focus::Name { 0. } else { 2. },
         ];
         self.offset = [((fade * 312) / 256) as f32, 0.];
-        self.status_portrait(index)?;
+        self.status_portrait(member)?;
         if let Some(previous) = state.previous.filter(|_| state.portrait_fade != 0) {
             self.plane = 2;
             self.opacity = backdrop_alpha(state.portrait_fade);
-            self.status_portrait(previous)?;
+            self.status_portrait(&menu.party().members[previous])?;
             self.plane = 1;
         }
         self.offset = [0.; 2];
         self.opacity = 255;
         if menu.page == Page::Titles {
-            return self.titles(menu);
+            return self.titles(menu, member);
         }
         Ok(anchor)
     }
 
-    fn status_portrait(&mut self, index: usize) -> Result<()> {
+    fn status_portrait(&mut self, member: &resonance_events::party::Member) -> Result<()> {
+        let Some(role) = self
+            .library
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&member.character)?
+            .native_role
+        else {
+            return Ok(());
+        };
+        let index = role.index();
         let portrait = self
             .spec
             .texture(MenuArt::PORTRAIT_TEXTURES.start + index)?;
@@ -112,26 +122,39 @@ impl Drawing<'_> {
     fn status_member(&mut self, menu: &Menu, index: usize) -> Result<()> {
         let data = &menu.resources.as_ref().unwrap().data;
         let member = &menu.party().members[index];
-        let stats = self.stats.member(data, member, index);
-        let title = data.title_text(u8::try_from(index + 1)?, member.title)?;
+        let stats = self.stats.member(data, member);
+        let lloyd = menu
+            .resources
+            .as_ref()
+            .unwrap()
+            .session
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&member.character)?
+            .native_role
+            == Some(resonance_content::overworld::PartyCharacter::Lloyd);
+        let title = data.title_text(&member.title)?;
         self.text(&menu.full_name(index)?, [32., 68.], 20., WHITE)?;
         self.fitted_text(&title.name, [48., 94.], [18., 20.], 248., WHITE)?;
         self.text_size("Costume", [32., 116.], [12., 18.], GOLD)?;
-        // Events may select an outfit without granting its title. Ownership
-        // restricts the selector, but does not change the outfit's caption.
-        let costume = data.titles[index]
+        // Prefer the selector's first owned title. Events can also choose an
+        // outfit without granting a title, so keep the same order as fallback.
+        let costume = data
+            .titles
             .iter()
-            .position(|title| {
-                title
-                    .costume
-                    .is_some_and(|costume| costume as u8 == member.costume)
+            .filter(|(_, title)| {
+                title.character == member.character
+                    && title.costume.as_ref() == Some(&member.costume)
             })
-            .map(|title| {
-                data.title_text((index + 1) as u8, (title + 1) as u8)
-                    .map(|text| text.name.as_str())
-            })
+            .min_by_key(|(key, title)| (!member.titles.contains(*key), title.order, *key))
+            .map(|(key, _)| data.title_text(key).map(|text| text.name.as_str()))
             .transpose()?
-            .unwrap_or("Default");
+            .unwrap_or_else(|| {
+                if menu.wearing_default_costume(member) {
+                    "Default"
+                } else {
+                    "Custom"
+                }
+            });
         self.fitted_text(costume, [104., 116.], [16., 18.], 192., WHITE)?;
         if menu.status.details {
             self.status_traits(menu, member)?;
@@ -157,7 +180,7 @@ impl Drawing<'_> {
             for (row, columns) in [
                 [("strength", stats.strength), ("defense", stats.defense)],
                 [
-                    (if index == 0 { "slash" } else { "attack" }, stats.slash),
+                    (if lloyd { "slash" } else { "attack" }, stats.slash),
                     ("accuracy", stats.accuracy),
                 ],
                 [("thrust", stats.thrust), ("evasion", stats.evasion)],
@@ -167,7 +190,7 @@ impl Drawing<'_> {
             .enumerate()
             {
                 for (column, (label, value)) in columns.into_iter().enumerate() {
-                    if label == "thrust" && index != 0 {
+                    if label == "thrust" && !lloyd {
                         continue;
                     }
                     let x = 32. + column as f32 * 140.;
@@ -190,12 +213,15 @@ impl Drawing<'_> {
             {
                 let y = 318. + row as f32 * 18.;
                 self.text_size(data.label(label)?, [32., y], [16., 18.], GOLD)?;
-                if member.equipment[slot] != 0 {
-                    let item = &data.items[usize::from(member.equipment[slot])];
-                    let item_text = data.item_text(member.equipment[slot])?;
+                if let Some(key) = &member.equipment[slot] {
+                    let item = data
+                        .items
+                        .get(key)
+                        .context("status equipment is unavailable")?;
+                    let item_text = data.item_text(key)?;
                     let icon = self
                         .spec
-                        .sprite(Sprite::Items, usize::from(item.category.saturating_sub(1)))?;
+                        .sprite(Sprite::Items, item.category.index().saturating_sub(1))?;
                     self.sprite_rect(icon, [112., y, 130., y + 18.], [1.; 4]);
                     self.fitted_text(&item_text.name, [136., y], [16., 18.], 160., WHITE)?;
                 }
@@ -332,11 +358,14 @@ impl Drawing<'_> {
         Ok(())
     }
 
-    fn titles(&mut self, menu: &Menu) -> Result<[f32; 2]> {
+    fn titles(
+        &mut self,
+        menu: &Menu,
+        member: &resonance_events::party::Member,
+    ) -> Result<[f32; 2]> {
         let costumes = menu.status.focus == Focus::Costume;
-        let (choices, equipped) = menu.status_choices();
+        let (choices, equipped) = menu.status_choices_for(member);
         let data = &menu.resources.as_ref().unwrap().data;
-        let character = (menu.member_index() + 1) as u8;
         let first = menu.status.title_first;
         let fade = u32::from(255 - menu.status.title_opacity);
         let list_offset = -(((fade * 304) / 256) as f32);
@@ -356,12 +385,11 @@ impl Drawing<'_> {
             20.,
             GOLD,
         )?;
-        for (row, &id) in choices.iter().skip(first).take(VISIBLE_TITLES).enumerate() {
+        for (row, choice) in choices.iter().skip(first).take(VISIBLE_TITLES).enumerate() {
             let y = 108. + row as f32 * 28.;
-            let name = if id == 0 {
-                "Default"
-            } else {
-                &data.title_text(character, id)?.name
+            let name = match choice {
+                Choice::Default => "Default",
+                Choice::Title(key) => data.title_text(key)?.name.as_str(),
             };
             if first + row == menu.status.row {
                 self.highlight([32., y, 248., 24.], 255);
@@ -371,7 +399,11 @@ impl Drawing<'_> {
                 [32., y],
                 [18., 24.],
                 248.,
-                if Some(id) == equipped { GOLD } else { WHITE },
+                if Some(choice) == equipped.as_ref() {
+                    GOLD
+                } else {
+                    WHITE
+                },
             )?;
         }
         if first > 0 {
@@ -388,13 +420,12 @@ impl Drawing<'_> {
         )?;
         self.text("Equipped", [192., 396.], 12., GOLD)?;
 
-        let selected = *choices
+        let selected = choices
             .get(menu.status.row)
             .context("missing status selection")?;
-        let title = if selected == 0 {
-            None
-        } else {
-            Some(data.title_text(character, selected)?)
+        let title = match selected {
+            Choice::Default => None,
+            Choice::Title(key) => Some(data.title_text(key)?),
         };
         self.offset = [card_offset, 0.];
         self.frame([304., 60., 320., 368.])?;
@@ -419,9 +450,19 @@ impl Drawing<'_> {
             self.text_size(line, [320., 104. + row as f32 * 18.], [cell, 18.], WHITE)?;
         }
         if !costumes {
-            let rules = &data.titles[menu.member_index()];
-            let current = &rules[usize::from(menu.member().title - 1)].growth;
-            let growth = &rules[usize::from(selected - 1)].growth;
+            let Choice::Title(selected) = selected else {
+                anyhow::bail!("title list contains a costume default")
+            };
+            let current = &data
+                .titles
+                .get(&member.title)
+                .context("current title is unavailable")?
+                .growth;
+            let growth = &data
+                .titles
+                .get(selected)
+                .context("selected title is unavailable")?
+                .growth;
             self.text("Bonus per level", [320., 188.], 18., GOLD)?;
             self.text("Current", [468., 218.], 12., GOLD)?;
             self.text("Selected", [546., 218.], 12., GOLD)?;

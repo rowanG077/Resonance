@@ -1,10 +1,13 @@
 //! Native shared props exist independently of the known-name catalogue.
+use crate::mesh_mappings::ModelTarget;
 use crate::{
-    compression, dol, field_core, field_npc_models as models, native_archive, text, world_gpl,
+    compression, dol, field_core, field_npc_models as models, native_archive, output, text,
+    world_gpl,
 };
 use anyhow::{Context, Result};
-use resonance_content::field::document::{ModelAlias, ModelTarget};
+
 use std::{collections::BTreeMap, fs, path::Path};
+use symphonia_constants::FieldModelId;
 
 fn package(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     let bytes = if bytes.starts_with(b"MSCF") {
@@ -20,14 +23,14 @@ fn package(bytes: &[u8]) -> Result<Option<Vec<u8>>> {
     if world_gpl::is_model(&bytes) {
         return models::expanded_member(&bytes).map(Some);
     }
-    if bytes.get(..4) == Some(&31_u32.to_be_bytes()) {
-        if let Some(body) = field_core::optional_section(&bytes, 0)? {
-            anyhow::ensure!(
-                world_gpl::is_model(body),
-                "native model package has an invalid body"
-            );
-            return Ok(Some(bytes));
-        }
+    if bytes.get(..4) == Some(&31_u32.to_be_bytes())
+        && let Some(body) = field_core::optional_section(&bytes, 0)?
+    {
+        anyhow::ensure!(
+            world_gpl::is_model(body),
+            "native model package has an invalid body"
+        );
+        return Ok(Some(bytes));
     }
     Ok(None)
 }
@@ -58,13 +61,12 @@ fn tile_name(id: u32) -> String {
 }
 
 fn shared_models(extracted: &Path) -> Result<BTreeMap<u32, (String, Vec<u8>)>> {
-    let known: BTreeMap<u32, String> = serde_json::from_str(include_str!("mesh-model-names.json"))?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let bank = models::grouped_bank(extracted, &exe, 1)?;
     let mut result = BTreeMap::new();
     for index in 0..dol::u32(&bank, 0)? {
         let id = 0x10000 + index;
-        if known.contains_key(&id) || dol::u32(&bank, 8 + index as usize * 8)? == 0 {
+        if FieldModelId::try_from(id).is_ok() || dol::u32(&bank, 8 + index as usize * 8)? == 0 {
             continue;
         }
         if let Some(package) = package(models::grouped_member(&bank, id)?)
@@ -85,12 +87,9 @@ pub(crate) fn mappings(extracted: &Path) -> Result<BTreeMap<u32, ModelTarget>> {
 
 /// Convert omitted native props and the independent standalone namespace.
 pub fn cook_native_models(extracted: &Path, library: &Path) -> Result<()> {
-    let mut shared = BTreeMap::new();
     for (id, (name, package)) in shared_models(extracted)? {
-        if !library.join(format!("meshes/{name}/model.json")).is_file() {
-            models::convert_shared(library, id, &name, &package, None, &mut shared)
-                .with_context(|| format!("shared native model {id}"))?;
-        }
+        models::convert(library, id, &name, &package)
+            .with_context(|| format!("shared native model {id}"))?;
     }
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let files = extracted.join("disc1/files");
@@ -98,7 +97,6 @@ pub fn cook_native_models(extracted: &Path, library: &Path) -> Result<()> {
         .map(|entry| entry.map(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase()))
         .collect::<std::io::Result<std::collections::BTreeSet<_>>>()?;
     let mut targets = BTreeMap::new();
-    let mut packages = BTreeMap::<Vec<u8>, String>::new();
     for id in 0..53 {
         let filename = text::pointer(&exe, 0x801f_85e4 + id * 4)?;
         if !available.contains(&filename.to_ascii_lowercase()) {
@@ -113,22 +111,17 @@ pub fn cook_native_models(extracted: &Path, library: &Path) -> Result<()> {
             15..=17 => format!("characters/dogs/variant-{}", id - 14),
             _ => format!("unidentified/standalone-model-{id}"),
         };
-        let target = if let Some(owner) = packages.get(&package) {
-            ModelTarget::Alias(ModelAlias {
-                name: format!("{owner}/alias-{id}"),
-                model: owner.clone(),
-            })
-        } else {
-            if !library.join(format!("meshes/{name}/model.json")).is_file() {
-                models::convert_shared(library, id, &name, &package, None, &mut shared)
-                    .with_context(|| format!("standalone native model {id}"))?;
-            }
-            packages.insert(package, name.clone());
-            ModelTarget::Model(name)
-        };
-        targets.insert(id, target);
+        models::convert(library, id, &name, &package)
+            .with_context(|| format!("standalone native model {id}"))?;
+        targets.insert(
+            id,
+            resonance_content::field::document::ModelKey::new(format!("models/field/{name}"))?,
+        );
     }
-    crate::output::json(&library.join("meshes/standalone/mappings.json"), &targets)
+    output::json(
+        &library.join("bindings/standalone-models.jsonc"),
+        &resonance_content::resources::NativeBindings::new(targets)?,
+    )
 }
 
 /// Preserve the shared camera trajectories, including previously unnamed ones.
@@ -146,12 +139,12 @@ pub fn cook_native_cameras(extracted: &Path, library: &Path) -> Result<()> {
             continue;
         }
         let name = format!("unidentified-camera-{id}.glb");
-        crate::output::write(
+        output::write(
             &library.join("cameras").join(&name),
             &crate::world_cinematics::camera(source)
                 .with_context(|| format!("camera resource {id}"))?,
         )?;
-        mappings.insert(id, name);
+        mappings.insert(id, format!("cameras/{name}"));
     }
-    crate::output::json(&library.join("cameras/mappings.json"), &mappings)
+    output::json(&library.join("bindings/cameras.jsonc"), &mappings)
 }

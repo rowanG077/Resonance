@@ -288,7 +288,7 @@ fn every_arte_matches_dolphin() -> Result<()> {
                 for seed in seeds.clone() {
                     source.setup["native_seed"] = json!(seed);
                     let candidate = oracle.run(case, &source, MAX_UPDATES);
-                    let observed = candidate.as_ref().ok().map(&branch);
+                    let observed = candidate.as_ref().ok().map(branch);
                     let matched = observed.as_ref() == Some(&expected);
                     attempts.push(json!({
                         "native_seed":seed, "branch":observed, "matched":matched,

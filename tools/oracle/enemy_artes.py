@@ -6,6 +6,7 @@ the authored action, animation, contact and command streams. A recording is
 evidence to review, never an automatic claim of gameplay or visual parity.
 """
 import resolved_content
+from named_content import Snapshot
 from resolved_content import read_json as read
 import argparse
 import gc
@@ -81,11 +82,10 @@ def select(manifest, cases, enemy):
     return result
 
 
-def distinct_ground_targets(rows):
+def distinct_ground_targets(executions):
     """Supply every distinct recipient needed by an authored ground release."""
     minimum = 1
-    for row in rows:
-        execution = row.get("execution")
+    for execution in executions:
         if not isinstance(execution, dict):
             continue
         attack = execution.get("attack", execution.get("physical", {}).get("attack", {}))
@@ -104,7 +104,9 @@ def prepare(args, manifest):
     pinned(inputs["movie"])
     if digest(Path(str(source_path) + ".dtm")) != inputs["movie"]["sha256"]:
         raise ValueError("checkpoint companion differs from the pinned movie")
-    formation_path = pinned(inputs["formations"])
+    content = Snapshot(inputs["assets"])
+    if content.source_inputs != inputs["content_inputs"]:
+        raise ValueError("current metadata generation differs from fixture selection")
     enemy = next(row for row in manifest["enemies"] if row["enemy"] == cases[0]["enemy"])
     if (requested_formation := getattr(args, "formation", None)) is not None:
         candidates = [fixture for fixture in enemy["formation_candidates"]
@@ -136,8 +138,7 @@ def prepare(args, manifest):
                              if bounds["minimum"] is not None])
     party_maximum = min([4] + [bounds["maximum"] for bounds in opponent_bounds
                              if bounds["maximum"] is not None])
-    action_rows = read(pinned(enemy["definition"]))["actions"]["rows"]
-    ground_target_minimum = distinct_ground_targets(action_rows[case["action_row"]] for case in cases)
+    ground_target_minimum = distinct_ground_targets(content.enemy_execution(enemy["enemy"], case["action_row"], raw_path) for case in cases)
     party_minimum = max(party_minimum, ground_target_minimum)
     fixture_party_minimum = getattr(args, "party_minimum", None)
     if fixture_party_minimum is None:
@@ -145,23 +146,19 @@ def prepare(args, manifest):
     if type(fixture_party_minimum) is not int or not 1 <= fixture_party_minimum <= 4:
         raise ValueError("fixture party minimum must be between one and four")
     party_minimum = max(party_minimum, fixture_party_minimum)
-    formations = read(formation_path)["records"]
-    formation_record = formations[formation]
     station_admission_minimum = 1
     if "three_stations" in (enemy["policy"].get("behavior") or {}):
         # Station movement can put the owner behind its neutral companions.
         # A larger ordinary party admits the encounter's first three enemies.
-        station_admission_minimum = max(1, min(3, len(formation_record["actors"])) - 1)
+        station_admission_minimum = max(1, min(3, len(content.formation(formation)["actors"])) - 1)
         party_minimum = max(party_minimum, station_admission_minimum)
     if not 1 <= party_minimum <= party_maximum <= 4:
         raise ValueError("resident cases have no supported living party-count interval")
     party = list(range(1, party_minimum + 1))
-    roster = sorted({formation_record["resources"][actor["resource"]]["enemy"]
-                     for actor in formation_record["actors"]})
+    roster = sorted(set(content.native_formation_enemies(formation)))
     packages = [row for row in manifest["enemies"] if row["enemy"] in roster]
     for record in packages:
         pinned(record["package"])
-        pinned(record["monster_catalogue"])
     output = output_path(args.output)
     output.mkdir(parents=True, exist_ok=False)
     source = State(source_path)
@@ -208,7 +205,7 @@ def prepare(args, manifest):
               "capture_vis": capture_vis, "movie_polls": movie_polls,
               "images": args.images, "retain_states": args.retain_states, "guard": args.guard,
               "enemy_x": args.enemy_x, "enemy_hp_percent": args.enemy_hp_percent,
-              "expected_slots": list(range(len(party))) + list(range(4, 4 + len(formation_record["actors"]))),
+              "expected_slots": list(range(len(party))) + list(range(4, 4 + len(content.formation(formation)["actors"]))),
               "checkpoint": "initialized entry before the first combat choice",
               "selection": "controlled row weight; competing priorities suppressed; selected follow-up/repeat gates cleared",
               "natural_admission_tested": False}

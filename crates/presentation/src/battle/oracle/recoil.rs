@@ -99,13 +99,18 @@ fn qualify(
     )?;
     let content = super::content_evidence::Evidence::parse(&authored["content"])?;
     content.source_digest()?;
-    let catalogue = super::content_evidence::action_catalogue(source)?;
+    let catalogue = super::content_evidence::enemy_rules(source)?;
+    let enemy = content.enemy(enemy)?.0;
     ensure!(
-        catalogue == serde_json::to_value(content.enemy(enemy)?.0)?,
+        serde_json::to_value(catalogue)? == serde_json::to_value(&enemy.rules)?,
         "projectile action differs from its current enemy rules"
     );
     let row = authored["index"].as_u64().context("missing action row")? as usize;
-    let events = catalogue["actions"]["rows"][row]["execution"]["attack"]["events"]
+    let Some(execution) = enemy.native_execution(row)? else {
+        return decline();
+    };
+    let execution = serde_json::to_value(execution)?;
+    let events = execution["attack"]["events"]
         .as_array()
         .context("missing physical attack")?;
     let Some(emission) = exactly_one(

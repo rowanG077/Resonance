@@ -2,9 +2,8 @@ mod common;
 use anyhow::Result;
 use common::gameplay;
 use resonance_content::{
-    library::{Library, Mappings},
+    library::Library,
     menu_data::MenuData,
-    overworld::PartyCharacter,
     session::SessionData,
     strategy::{Document, Group, Lane},
 };
@@ -22,39 +21,32 @@ fn named_mods_change_eligibility_lanes_defaults_and_keep_saved_preset_edits() ->
     party.strategy_presets = Some(menu.strategy_presets()?);
     party.strategy_presets.as_mut().unwrap()[0].name = "Custom".into();
     let saved = serde_json::to_vec(&party)?;
-    let mut doc: Document = files.json(resonance_content::strategy::PATH)?;
+    let mut doc = files
+        .document::<Document>(resonance_content::strategy::PATH)?
+        .clone();
     let action = doc.groups.get_mut(&Group::Action).unwrap();
-    let entry = action.options.remove("attack-close").unwrap();
-    action.options.insert("nearby-enemy".into(), entry);
-    action.mappings = Mappings::new(
-        action
-            .mappings
-            .iter()
-            .map(|(id, name)| {
-                (
-                    id,
-                    if name == "attack-close" {
-                        "nearby-enemy"
-                    } else {
-                        name
-                    }
-                    .to_owned(),
-                )
-            })
-            .collect(),
-    )?;
-    doc.presets.get_mut("reserve").unwrap().default.action = "nearby-enemy".into();
-    doc.presets.get_mut("reserve").unwrap().default.skill_magic = "at-once".into();
-    doc.presets.get_mut("reserve").unwrap().name = "Modded".into();
-    doc.default_positions
-        .insert(PartyCharacter::Lloyd, Lane::Rear);
+    action
+        .options
+        .iter_mut()
+        .find(|row| row.name == "attack-close")
+        .unwrap()
+        .name = "nearby-enemy".into();
+    doc.presets[0].default.action = "nearby-enemy".into();
+    doc.presets[0].default.skill_magic = "at-once".into();
+    doc.presets[0].name = "Modded".into();
+    let lloyd = common::original::<resonance_content::characters::Entry>(1);
+    let colette = common::original::<resonance_content::characters::Entry>(2);
+    let raine = common::original::<resonance_content::characters::Entry>(4);
+    doc.default_positions.insert(lloyd.clone(), Lane::Rear);
     doc.groups
         .get_mut(&Group::SkillMagic)
         .unwrap()
         .options
-        .get_mut("heal")
+        .iter_mut()
+        .find(|row| row.name == "heal")
         .unwrap()
-        .characters = Some(vec![PartyCharacter::Colette, PartyCharacter::Raine]);
+        .characters =
+        resonance_content::items::Characters::Named(vec![colette.clone(), raine.clone()]);
     let output = tempfile::tempdir()?;
     common::write_mod(output.path(), resonance_content::strategy::PATH, &doc)?;
     let modified = gameplay(
@@ -62,14 +54,19 @@ fn named_mods_change_eligibility_lanes_defaults_and_keep_saved_preset_edits() ->
         true,
     )?;
     let modded = MenuData::load(&modified)?;
-    assert_eq!(modded.strategy.lane(0, 0), 2);
-    assert_eq!(modded.strategy_presets()?[0].members[0], [1, 1, 0]);
+    assert_eq!(modded.strategy.lane(&lloyd, 0), 2);
+    assert_eq!(modded.strategy_presets()?[0].members[&lloyd], [1, 1, 0]);
     assert_eq!(
-        modded.strategy_presets()?[0].members[3],
+        modded.strategy_presets()?[0].members[&raine],
         [1, 2, 0],
         "Raine's override survives a changed default"
     );
-    assert_eq!(modded.strategy.groups[1][7].characters, (1 << 1) | (1 << 3));
+    assert_eq!(
+        serde_json::to_value(&modded.strategy.groups[1][7].characters)?,
+        serde_json::to_value(resonance_content::items::Characters::Named(vec![
+            colette, raine
+        ]))?
+    );
     assert_eq!(modded.strategy_presets()?[0].name, "Modded");
     assert_eq!(serde_json::to_vec(&party)?, saved);
     let restored: Party = serde_json::from_slice(&saved)?;

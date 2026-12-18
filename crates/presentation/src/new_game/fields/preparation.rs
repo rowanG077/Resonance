@@ -7,56 +7,84 @@ pub(super) struct Captured {
     pub definition: document::Definition,
     pub assets: FieldAssets,
     pub audio: Arc<crate::field_audio::Assets>,
-    pub program: resonance_game::field::PreparedProgram,
+    pub program: symphonia_script::Program,
+    pub scripts: Scripts,
+}
+
+pub(super) struct Scripts {
+    pub assets: Vec<symphonia_script::authored::AssetReference>,
+    pub authored: Option<resonance_game::authored::FieldEvent>,
+    pub services: Arc<resonance_game::authored::FieldServices>,
+}
+
+fn prepare_scripts(
+    mut snapshot: Snapshot,
+    entry: Option<&document::EntryTask>,
+    text: &GameText,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Scripts> {
+    use resonance_content::preparation;
+    use resonance_game::authored::{FieldEvent, FieldServices};
+    let sources = preparation::scripts(&mut snapshot, cancelled)?;
+    let library = snapshot.library().clone();
+    let mut resources = ScriptResources::new(&library, Some(text), |path| {
+        ensure!(!cancelled(), "field script preparation cancelled");
+        snapshot.read(path, preparation::ASSET_LIMIT)
+    });
+    let services = Arc::new(FieldServices::prepare(&sources, &mut resources)?);
+    let authored = entry
+        .map(|entry| FieldEvent::prepare(entry, &sources, &mut resources))
+        .transpose()?;
+    Ok(Scripts {
+        assets: resources.assets,
+        authored,
+        services,
+    })
 }
 
 pub(super) fn capture(
-    mut snapshot: Snapshot,
-    map: u32,
-    common: &crate::loading::startup::Common,
-    audio_cache: &mut crate::field_audio::Cache,
+    snapshot: Snapshot,
+    (field, definition): (&document::Key, document::Definition),
+    cache: &mut Cache,
+    text: &GameText,
     diagnostics: &Diagnostics,
     cancelled: &(impl Fn() -> bool + Sync),
-    captured: &mut dyn FnMut(&Snapshot, &FieldAssets) -> Result<()>,
+    captured: &mut dyn FnMut(&mut Snapshot, &mut FieldAssets) -> Result<()>,
 ) -> Result<Captured> {
-    let path = snapshot.field(map)?;
-    let definition: document::Definition = snapshot.json(&path, 1024 * 1024)?;
-    definition.validate()?;
+    let common = cache.common.get().and_then(|common| common.field.as_ref());
+    let audio_cache = &mut cache.audio;
     let capture = snapshot.concurrent();
     let mut scene_view = capture.view();
-    let (scene, audio, program) = std::thread::scope(|scope| -> Result<_> {
+    let (scene, audio, program, scripts) = std::thread::scope(|scope| -> Result<_> {
         let mut audio_view = capture.view();
         let mut screen_view = capture.view();
+        let script_view = capture.view();
+        let entry = definition.entry.as_ref();
+        let scripts = scope.spawn(move || prepare_scripts(script_view, entry, text, cancelled));
         let audio_definition = &definition.audio;
         let script = &definition.script;
         let audio = scope.spawn(move || -> Result<_> {
-            let mut audio = audio_cache.capture_named(
+            audio_cache.capture_named(
                 audio_definition,
                 &mut audio_view,
                 diagnostics.clone(),
                 cancelled,
-            )?;
-            Arc::make_mut(&mut audio).use_skits(&common.skit_voices);
-            Ok(audio)
+            )
         });
         let screen = scope.spawn(move || -> Result<_> {
-            Ok(resonance_game::field::PreparedProgram::new(
-                resonance_game::screen_resources::capture_program(
-                    &mut screen_view,
-                    script,
-                    diagnostics,
-                    cancelled,
-                )?,
-            ))
+            resonance_game::screen_resources::capture_program(
+                &mut screen_view,
+                script,
+                diagnostics,
+                cancelled,
+            )
         });
-        let scene = definition.capture_scene(
-            &mut scene_view,
-            map,
-            cancelled,
-            common.field.as_ref(),
-            captured,
-        );
-        // All workers retire even on error. Keep the checkpoint's scene/screen/audio error priority.
+        let scene = definition.capture_scene(&mut scene_view, field, cancelled, common, captured);
+        // Publish graphics and prepare motion without waiting for either compiler.
+        // Join every worker even if another branch failed.
+        let scripts = scripts
+            .join()
+            .map_err(|_| anyhow::anyhow!("field script preparation panicked"));
         let screen = screen
             .join()
             .map_err(|_| anyhow::anyhow!("field screen preparation panicked"));
@@ -65,7 +93,15 @@ pub(super) fn capture(
             .map_err(|_| anyhow::anyhow!("field audio preparation panicked"));
         let scene = scene?;
         let program = screen??;
-        Ok((scene, audio??, program))
+        let mut scripts = scripts??;
+        for asset in program.assets() {
+            scripts.assets.push(
+                scene_view
+                    .library()
+                    .asset_reference(&asset.kind, &asset.path)?,
+            );
+        }
+        Ok((scene, audio??, program, scripts))
     })?;
     drop(scene_view);
     let snapshot = capture.finish()?;
@@ -76,5 +112,6 @@ pub(super) fn capture(
         assets: scene,
         audio,
         program,
+        scripts,
     })
 }

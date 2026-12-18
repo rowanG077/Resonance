@@ -1,20 +1,22 @@
 use crate::Operation;
+use symphonia_constants::MessageControl;
 
 /// Dialogue style and behavior bits supplied by script bindings.
 pub mod flags {
-    pub const TIMED: u16 = 0x01;
-    pub const PERSISTENT: u16 = 0x02;
-    pub const FRAMELESS: u16 = 0x04;
-    pub const RED: u16 = 0x08;
-    pub const GREEN: u16 = 0x10;
-    pub const AUTO_PAGES: u16 = 0x20;
-    pub const AUTO_SIDE: u16 = 0x40;
-    pub const ABOVE: u16 = 0x80;
-    pub const BELOW: u16 = 0x100;
-    pub const POINTER: u16 = 0x400;
+    use symphonia_constants::DialogueFlag;
+    pub const TIMED: u16 = DialogueFlag::TimedClose.raw();
+    pub const PERSISTENT: u16 = DialogueFlag::Persistent.raw();
+    pub const FRAMELESS: u16 = DialogueFlag::Frameless.raw();
+    pub const RED: u16 = DialogueFlag::Red.raw();
+    pub const GREEN: u16 = DialogueFlag::Green.raw();
+    pub const AUTO_PAGES: u16 = DialogueFlag::AutoPages.raw();
+    pub const AUTO_SIDE: u16 = DialogueFlag::AutoSide.raw();
+    pub const ABOVE: u16 = DialogueFlag::Above.raw();
+    pub const BELOW: u16 = DialogueFlag::Below.raw();
+    pub const POINTER: u16 = DialogueFlag::Pointer.raw();
     /// Display information without taking ownership of field input.
-    pub const NON_MODAL: u16 = 0x800;
-    pub const INSTANT: u16 = 0x1000;
+    pub const NON_MODAL: u16 = DialogueFlag::NonModal.raw();
+    pub const INSTANT: u16 = DialogueFlag::Instant.raw();
     pub const PLACEMENT: u16 = AUTO_SIDE | ABOVE | BELOW;
 }
 pub const DIALOGUE_SLOTS: u8 = 3;
@@ -23,23 +25,51 @@ use symphonia_script::message::Message;
 use symphonia_script_vm::Memory;
 
 #[cfg(test)]
+use crate::menu_fixture as source;
+
+#[cfg(test)]
 #[test]
 fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
-    let message: Message = serde_json::from_str(
-        r#"[
-        {"actor_name":"controlled"}, ": ", {"item_name":3}, " x",
-        {"number":{"add":[{"state_i32":2064},1]}}, {"color":"red"}, {"voice":1179693}
-    ]"#,
-    )
-    .unwrap();
+    let lines = resonance_content::test_support::dialogue_program(
+        &[4, 0, 0, 0, 0x20ff],
+        r#"first = message_control(1, 999999) + j": " + message_control(4, 3) + j" x"
+            + message_control(5, memory::i32[0x0810] + 1) + message_control(3, 2)
+            + message_control(9, 1179693) + j"\0";
+           second = message_control(1, 1) + message_control(3, 4)
+            + message_control(9, -1) + j"\0";"#,
+    );
+    let [message, edit] = lines.messages() else {
+        panic!("expected two lines")
+    };
     let mut memory = Memory::default();
     memory.write(2064, symphonia_script::Width::S32, 4).unwrap();
-    let names = BTreeMap::from([(1, "Traveler".into())]);
-    let text = resonance_content::session::GameText {
-        items: BTreeMap::from([(3, "Apple Gel".into())]),
+    let (_source, library) = source::library_with(|root| {
+        let path = source::item(3).entry_path();
+        let mut row: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(&path))?)?;
+        row["text"]["name"] = "Apple Gel".into();
+        source::write(root, &path, &row)
+    })
+    .unwrap();
+    let owner = library
+        .native_key::<resonance_content::characters::Entry>(1)
+        .unwrap();
+    let names = Names {
+        actors: [(1, "Traveler".into())].into(),
+        characters: [(owner.clone(), "Traveler".into())].into(),
+        owners: [(1, owner)].into(),
+    };
+    let text =
+        resonance_content::session::GameText::load(&source::files(&library).unwrap()).unwrap();
+    let resources = crate::ResourceLibrary {
+        library: Some(library),
+        text: std::sync::Arc::new(text),
         ..Default::default()
     };
-    let resolved = resolve(&message, &mut memory, &names, &text, 1).unwrap();
+    let mut evaluate = |expression: &_, memory: &mut Memory| {
+        symphonia_script_vm::message::evaluate_value(expression, memory)
+            .map_err(|error| error.to_string())
+    };
+    let resolved = resolve(message, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     let prose: String = resolved
         .tokens
         .iter()
@@ -63,12 +93,7 @@ fn editable_message_controls_resolve_saved_names_numbers_and_voice_cues() {
             value: 1179693
         }
     ));
-    // Retained preparations keep their parsed values; a new edit replaces only
-    // the requested controls and still uses the current saved character name.
-    let edit: Message =
-        serde_json::from_str(r#"[{"actor_name":"lloyd"},{"color":"green"},{"voice":"stop"}]"#)
-            .unwrap();
-    let edited = resolve(&edit, &mut memory, &names, &text, 1).unwrap();
+    let edited = resolve(edit, &mut memory, &names, &resources, 1, &mut evaluate).unwrap();
     assert!(matches!(&edited.tokens[0], TextToken::Text { text } if text == "Traveler"));
     assert!(matches!(
         edited.tokens[1],
@@ -189,63 +214,123 @@ impl crate::GameWorld {
         Ok(operation)
     }
 }
-/// Evaluate message expressions against shared scenario memory using the same
-/// VM arithmetic and reference rules as event scripts.
+/// A caption snapshot for one dialogue evaluation; renamed owners keep their full keys.
+pub(crate) struct Names {
+    pub actors: BTreeMap<i32, String>,
+    pub characters: BTreeMap<resonance_content::characters::Key, String>,
+    pub owners: BTreeMap<i32, resonance_content::characters::Key>,
+}
 pub(crate) fn resolve(
     message: &Message,
     memory: &mut Memory,
-    names: &BTreeMap<i32, String>,
-    text: &resonance_content::session::GameText,
+    names: &Names,
+    resources: &crate::ResourceLibrary,
     controlled: i32,
+    evaluate: &mut impl FnMut(
+        &symphonia_script::message::Expression,
+        &mut Memory,
+    ) -> Result<symphonia_script_vm::NativeValue, String>,
 ) -> Result<ResolvedMessage, String> {
     use symphonia_script::message::Token;
+    use symphonia_script_vm::{NativeAssetResolver, NativeValue};
+    let number = |value: &NativeValue| match value {
+        NativeValue::Scalar(number) => Ok(*number),
+        NativeValue::Asset(asset) => resources.project_native(asset),
+    };
     let mut tokens = Vec::new();
     for token in &message.tokens {
         match token {
             Token::Text { text } => tokens.push(TextToken::Text { text: text.clone() }),
             Token::Raw { value } => return Err(format!("undecoded message byte {value:#x}")),
             Token::Control { opcode, expression } => {
-                let value = symphonia_script_vm::message::evaluate(expression, memory)
-                    .map_err(|error| error.to_string())?;
-                match opcode {
-                    1 => {
-                        let id = if value == crate::CONTROLLED_ACTOR {
-                            controlled
+                let value = evaluate(expression, memory)?;
+                let label = match MessageControl::try_from(*opcode) {
+                    Ok(MessageControl::CharacterName) => {
+                        if let NativeValue::Scalar(id) = &value
+                            && let Some(name) = names.actors.get(&if *id == crate::CONTROLLED_ACTOR
+                            {
+                                controlled
+                            } else {
+                                *id
+                            })
+                        {
+                            Some(name.clone())
                         } else {
-                            value
-                        };
-                        tokens.push(TextToken::Text {
-                            text: names
-                                .get(&id)
-                                .ok_or_else(|| {
-                                    format!("message character name {id} is not cooked")
-                                })?
-                                .clone(),
-                        });
+                            let key = if value == NativeValue::Scalar(crate::CONTROLLED_ACTOR) {
+                                names
+                                    .owners
+                                    .get(&controlled)
+                                    .cloned()
+                                    .ok_or("controlled actor has no character owner")?
+                            } else {
+                                resources.key::<resonance_content::characters::Entry>(&value)?
+                            };
+                            Some(
+                                names
+                                    .characters
+                                    .get(&key)
+                                    .ok_or("message character name is not cooked")?
+                                    .clone(),
+                            )
+                        }
                     }
-                    4 | 0x11 | 0x12 => tokens.push(TextToken::Text {
-                        text: (match *opcode {
-                            4 => &text.items,
-                            0x11 => &text.titles,
-                            _ => &text.techniques,
-                        })
-                        .get(&u16::try_from(value).map_err(|_| "invalid message label index")?)
-                        .ok_or("message item/title/technique name is not cooked")?
-                        .clone(),
-                    }),
-                    5 => tokens.push(TextToken::Text {
-                        text: value.to_string(),
-                    }),
-                    2 | 3 | 7 | 8 | 9 => tokens.push(TextToken::Control {
-                        opcode: *opcode,
-                        value,
-                    }),
-                    6 => {} // Evaluate the expression for its side effects without emitting text.
+                    Ok(MessageControl::ItemName) => {
+                        let key = resources.item(&value)?;
+                        Some(
+                            resources
+                                .text
+                                .items
+                                .get(&key)
+                                .ok_or("message item name is not cooked")?
+                                .clone(),
+                        )
+                    }
+                    Ok(MessageControl::TitleName) => {
+                        let key = resources.key::<resonance_content::titles::Entry>(&value)?;
+                        Some(
+                            resources
+                                .text
+                                .titles
+                                .get(&key)
+                                .ok_or("message title name is not cooked")?
+                                .clone(),
+                        )
+                    }
+                    Ok(MessageControl::TechniqueName) => {
+                        let key =
+                            resources.key::<resonance_content::arte::document::Entry>(&value)?;
+                        Some(
+                            resources
+                                .text
+                                .techniques
+                                .get(&key)
+                                .ok_or("message arte name is not cooked")?
+                                .clone(),
+                        )
+                    }
+                    Ok(MessageControl::Number) => Some(number(&value)?.to_string()),
+                    Ok(
+                        MessageControl::Delay
+                        | MessageControl::Color
+                        | MessageControl::Control7
+                        | MessageControl::NumberInput
+                        | MessageControl::Voice,
+                    ) => {
+                        tokens.push(TextToken::Control {
+                            opcode: *opcode,
+                            value: number(&value)?,
+                        });
+                        None
+                    }
+                    Ok(MessageControl::Evaluate) => None,
                     _ => {
                         return Err(format!(
                             "message substitution {opcode:#x} is not implemented"
                         ));
                     }
+                };
+                if let Some(text) = label {
+                    tokens.push(TextToken::Text { text });
                 }
             }
         }
@@ -280,17 +365,7 @@ pub struct Dialogue {
 }
 
 /// Window progress exposed to scripts independently of page completion.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(i32)]
-pub enum DialogueStatus {
-    Closed = 0,
-    Waiting = 1,
-    Opening = 2,
-    Revealing = 3,
-    PageReady = 4,
-    Finished = 5,
-    Closing = 6,
-}
+pub use symphonia_constants::DialogueStatus;
 
 impl Dialogue {
     /// Labels and descriptions stay open until the owning script closes them.
@@ -407,8 +482,33 @@ impl Choice {
 
 #[derive(Debug, Clone)]
 pub struct Movie {
-    pub resource: u32,
+    pub key: resonance_content::movie::Key,
+    pub original: Option<u32>,
     /// Ready means decoded frames can be presented; position is the presented
     /// frame index. Complete only after playback ends or the player skips.
     pub operation: Operation,
+}
+
+impl crate::GameWorld {
+    /// Reserve a scene-scoped request. Voice changes only after selected playback is prepared.
+    pub fn request_movie(
+        &mut self,
+        key: resonance_content::movie::Key,
+        original: Option<u32>,
+        resources: &crate::ResourceLibrary,
+    ) -> Result<(), String> {
+        resources.entry(&key)?;
+        if !resources.movies.contains(&key) {
+            return Err(format!("movie {key} is not declared by this field"));
+        }
+        let movie = Movie {
+            key,
+            original,
+            operation: self.operations.begin()?,
+        };
+        if let Some(old) = self.movie.replace(movie) {
+            old.operation.cancel();
+        }
+        Ok(())
+    }
 }

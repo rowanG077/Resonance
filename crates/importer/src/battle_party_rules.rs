@@ -1,20 +1,24 @@
 //! Shared party combat rules directly from the resident archive and battle REL.
 use crate::{
-    battle_enemy_profile, battle_party_martial, battle_party_native::*, battle_party_normal,
-    rel::Rel,
+    battle_audio::voice, battle_enemy_profile, battle_party_martial, battle_party_native::*,
+    battle_party_normal, output, rel::Rel,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_action::ActionPose,
     battle_profile::{self as profile, VoicePolicy, VoiceSequence},
-    battle_rules::Party,
+    battle_rules::{self, Party},
     battle_voice::Sound,
-    library::Mappings,
 };
-use std::{collections::BTreeMap, fs, path::Path};
-use symphonia_constants::PartyCharacterId;
+use std::{collections::BTreeMap, fs};
+use symphonia_constants::{BattleSequenceId, BattleStream, PartyCharacterId};
 
-fn voice_policy(module: &Rel, usual: &[u8], character: usize, base: u32) -> Result<VoicePolicy> {
+fn voice_policy(
+    module: &Rel,
+    usual: &[u8],
+    character: PartyCharacterId,
+    base: u32,
+) -> Result<VoicePolicy> {
     let default = if base == 0 {
         VoiceSequence::default()
     } else {
@@ -25,35 +29,38 @@ fn voice_policy(module: &Rel, usual: &[u8], character: usize, base: u32) -> Resu
             chant_ticks: duration(usual, Sound::Stream(index))?,
             self_chant: Some(Sound::Stream(index)),
             release: None,
-            fallback: Some(Sound::Cue(index + 501)),
-            fallback_ticks: duration(usual, Sound::Cue(index + 501))?,
+            fallback: Some(Sound::Cue(index + crate::battle_audio::VOICE_CUE_BASE)),
+            fallback_ticks: duration(
+                usual,
+                Sound::Cue(index + crate::battle_audio::VOICE_CUE_BASE),
+            )?,
         }
     };
     let mut policy = VoicePolicy {
         default,
         techniques: BTreeMap::new(),
     };
-    let address = (5, 0x59d8 + character * 4);
+    let address = (5, 0x59d8 + character.index() * 4);
     if let Some(&(section, offset)) = module.pointers.get(&address) {
         let mut terminated = false;
-        for row in module.tail(section, offset)?.chunks_exact(6) {
+        for row in module.tail(section, offset)?.as_chunks::<6>().0 {
             let technique = half(row, 0)?;
             if technique == 0 {
                 terminated = true;
                 break;
             }
-            let chant = sound(half(row, 2)?).or(default.chant);
+            let chant = voice(half(row, 2)?).or(default.chant);
             policy.techniques.insert(
                 technique,
                 VoiceSequence {
                     chant,
                     chant_ticks: chant.map(|v| duration(usual, v)).transpose()?.unwrap_or(0),
-                    self_chant: if character == 1 {
+                    self_chant: if character == PartyCharacterId::Colette {
                         chant
                     } else {
                         default.self_chant
                     },
-                    release: sound(half(row, 4)?),
+                    release: voice(half(row, 4)?),
                     fallback: default.fallback,
                     fallback_ticks: default.fallback_ticks,
                 },
@@ -66,11 +73,20 @@ fn voice_policy(module: &Rel, usual: &[u8], character: usize, base: u32) -> Resu
             "missing party voice table pointer"
         );
     }
-    if character == 1 && base != 0 {
-        for (technique, stream) in [(268, 232), (269, 231)] {
-            let row = policy.techniques.entry(technique).or_insert(default);
-            row.fallback = Some(Sound::Stream(stream));
-            row.fallback_ticks = duration(usual, Sound::Stream(stream))?;
+    if character == PartyCharacterId::Colette && base != 0 {
+        for (sequence, stream) in [
+            (
+                BattleSequenceId::HolySong,
+                BattleStream::ColetteHolySongFallback,
+            ),
+            (
+                BattleSequenceId::Judgment,
+                BattleStream::ColetteJudgmentFallback,
+            ),
+        ] {
+            let row = policy.techniques.entry(sequence.raw()).or_insert(default);
+            row.fallback = Some(stream.into());
+            row.fallback_ticks = duration(usual, stream.into())?;
         }
     }
     Ok(policy)
@@ -83,7 +99,9 @@ fn chant(module: &Rel) -> Result<Vec<(u16, ActionPose)>> {
         "unsupported chant termination"
     );
     rows[..36]
-        .chunks_exact(12)
+        .as_chunks::<12>()
+        .0
+        .iter()
         .enumerate()
         .map(|(index, row)| {
             let at = u16::try_from(signed(row, 0)?)?
@@ -143,9 +161,29 @@ fn target_strategies(module: &Rel) -> Result<[resonance_content::battle_action::
         .map_err(|_| anyhow::anyhow!("invalid target dispatch width"))
 }
 
-fn read(module: &Rel, usual: &[u8]) -> Result<profile::Table> {
+fn companion_policy(module: &Rel) -> Result<[profile::CompanionLimits; 9]> {
+    let tp = module.slice(4, 0x2860, 9)?;
+    let healing = module.slice(4, 0x286c, 9)?;
+    let buffs = module.slice(4, 0x2878, 9)?;
+    let idle_tp = module.slice(4, 0x2884, 9)?;
+    Ok(std::array::from_fn(|i| profile::CompanionLimits {
+        tp_reserve_percent: tp[i],
+        healing_threshold_percent: healing[i],
+        buff_max_level_advantage: buffs[i] as i8,
+        idle_tp_reserve_percent: idle_tp[i],
+    }))
+}
+
+fn read(
+    exe: &[u8],
+    module: &Rel,
+    usual: &[u8],
+    audio: &mut impl FnMut(Sound) -> Result<resonance_content::sound::Key>,
+    techniques: &mut impl FnMut(u32, u16) -> Result<Vec<resonance_content::arte::document::Key>>,
+) -> Result<profile::Table> {
+    let actions = crate::techniques::native_actions(exe)?;
     let bytes = module.slice(5, 0x3d30, 9 * 496)?;
-    for row in bytes.chunks_exact(496) {
+    for row in bytes.as_chunks::<496>().0 {
         ensure!(
             float(row, 0xa0)? > 0. && row[0xa8] == 0,
             "unsupported party casting playback"
@@ -155,21 +193,6 @@ fn read(module: &Rel, usual: &[u8]) -> Result<profile::Table> {
     let vector_rows = module.slice(5, 0xc3c, 9 * 12)?;
     let contact = module.slice(4, 0x1d30, 18)?;
     let overlimit = module.slice(4, 0x1264, 18)?;
-    let elements = module.slice(5, 0x1405, 8)?.try_into()?;
-    // Maintained standing capsules; native posed reception markers remain separate.
-    let body_colliders = std::array::from_fn(|i| {
-        if matches!(i, 2 | 6) {
-            profile::StandingCollider {
-                radius: 24.,
-                height: 110.,
-            }
-        } else {
-            profile::StandingCollider {
-                radius: 30.,
-                height: 150.,
-            }
-        }
-    });
     let approach_limit = module.slice(1, 0x3100c, 4)?;
     ensure!(
         float(module.tail(4, 0x2890)?, 0)? == float(module.tail(4, 0x1b7c)?, 0)?,
@@ -179,183 +202,224 @@ fn read(module: &Rel, usual: &[u8]) -> Result<profile::Table> {
         half(approach_limit, 0)? == 0x2c00,
         "unsupported approach limit comparison"
     );
+    let limits = companion_policy(module)?;
+    // The unused native zero-policy row remains checked at the source boundary.
+    for limit in limits {
+        limit.validate()?;
+    }
+    let native_normals = battle_party_normal::read(module)?;
+    let mut members = BTreeMap::new();
+    for (index, original) in PartyCharacterId::ALL.into_iter().enumerate() {
+        let number = u32::from(original.raw());
+        let row = &bytes[index * 496..(index + 1) * 496];
+        let profile = battle_enemy_profile::party_profile(row, usual)
+            .with_context(|| format!("party profile {}", original.resource_name().unwrap()))?;
+        let normal_attacks = native_normals[&original]
+            .iter()
+            .map(|(role, attack)| {
+                Ok((
+                    *role,
+                    battle_rules::Normal {
+                        action: resonance_content::action::Key::new(format!(
+                            "battle/artes/normals/{}/{}",
+                            original.resource_name().unwrap(),
+                            role.name()
+                        ))?,
+                        continuation: attack.continuation.try_into()?,
+                        reach: attack.reach,
+                        chain_retry_at: attack.chain_retry_at,
+                    },
+                ))
+            })
+            .collect::<Result<_>>()?;
+        members.insert(
+            crate::characters::source_key(number)?,
+            battle_rules::Character {
+                profile: profile.try_map(&mut *audio)?,
+                body_collider: if matches!(
+                    original,
+                    PartyCharacterId::Genis | PartyCharacterId::Presea
+                ) {
+                    profile::StandingCollider {
+                        radius: 24.,
+                        height: 110.,
+                    }
+                } else {
+                    profile::StandingCollider {
+                        radius: 30.,
+                        height: 150.,
+                    }
+                },
+                default_strategy: battle_rules::Strategy::from_ids(std::array::from_fn(|kind| {
+                    default_strategy[kind * 10 + index]
+                }))?,
+                normal_attacks,
+                chant_sequence: if original == PartyCharacterId::Genis {
+                    chant(module)?
+                } else {
+                    Vec::new()
+                },
+                casting_voices: voice_policy(module, usual, original, word(row, 0x104)?)?
+                    .map_native(number, audio, &mut |magic| {
+                        let primary = actions.primary.get(&magic).with_context(|| {
+                            format!("unknown native casting selector {number}/{magic}")
+                        })?;
+                        techniques(number, primary.raw())
+                    })?,
+                contact_sound: audio(Sound::Cue(half(contact, index * 2)?))?,
+                overlimit_voice: voice(half(overlimit, index * 2)?)
+                    .map(&mut *audio)
+                    .transpose()?,
+                item_use_offset: vector(vector_rows, index * 12)?,
+            },
+        );
+    }
+    let elements: [resonance_content::sound::Key; 8] = module
+        .slice(5, 0x1405, 8)?
+        .iter()
+        .map(|id| audio(Sound::Cue(u16::from(*id))))
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid native element contact width"))?;
+    let rescue_names: [String; 5] = [0x1dd0, 0x1de0, 0x1de8, 0x1df4, 0x1e08]
+        .map(|offset| module.text(4, offset))
+        .into_iter()
+        .collect::<Result<Vec<_>>>()?
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("invalid native rescue name width"))?;
     let table = profile::Table {
-        companion_normal_selection: profile::CompanionNormalSelection {
-            airborne_target_height: float(module.tail(4, 0x2890)?, 0)?,
-            colette_melee_gap: float(module.tail(4, 0x1b80)?, 0)?,
-        },
-        companion_positioning: profile::CompanionPositioning {
-            idle_arrival_distance: float(module.tail(4, 0x1a9c)?, 0)?,
-            formation_radius: float(module.tail(4, 0x1648)?, 0)?,
-            formation_occupancy_unit: float(module.tail(4, 0x15f4)?, 0)?,
-            approach_timeout_ticks: half(approach_limit, 2)?,
-        },
-        target_strategies: target_strategies(module)?,
-        body_colliders,
-        item_use_offsets: (0..9)
-            .map(|i| vector(vector_rows, i * 12))
-            .collect::<Result<Vec<_>>>()?
-            .try_into()
-            .unwrap(),
-        normal_attacks: battle_party_normal::read(module)?,
-        martial_attacks: battle_party_martial::read(usual, module)?,
-        contact_sounds: profile::ContactSounds {
-            party: (0..9)
-                .map(|i| half(contact, i * 2))
-                .collect::<Result<Vec<_>>>()?
-                .try_into()
-                .unwrap(),
-            elements,
-        },
-        overlimit_voices: (0..9)
-            .map(|i| half(overlimit, i * 2).map(sound))
-            .collect::<Result<Vec<_>>>()?
-            .try_into()
-            .unwrap(),
-        default_strategy: std::array::from_fn(|i| {
-            std::array::from_fn(|kind| default_strategy[kind * 10 + i])
-        }),
-        companion_policy: {
-            let tp = module.slice(4, 0x2860, 9)?;
-            let healing = module.slice(4, 0x286c, 9)?;
-            let buffs = module.slice(4, 0x2878, 9)?;
-            let idle_tp = module.slice(4, 0x2884, 9)?;
-            std::array::from_fn(|i| profile::CompanionLimits {
-                tp_reserve_percent: tp[i],
-                healing_threshold_percent: healing[i],
-                buff_max_level_advantage: buffs[i] as i8,
-                idle_tp_reserve_percent: idle_tp[i],
-            })
-        },
-        entry: profile::Entry {
-            replacement_motion_rate: float(module.tail(4, 0x2a04)?, 0)?,
-            fade_color: module.slice(4, 0x148, 3)?.try_into()?,
-        },
-        chant_sequences: [(3, chant(module)?)].into(),
-        voice_sequences: (0..9)
-            .map(|i| voice_policy(module, usual, i, word(bytes, i * 496 + 0x104)?))
-            .collect::<Result<_>>()?,
-        death_voice_pairs: module
-            .slice(4, 0x177c, 28)?
-            .chunks_exact(2)
-            .map(|v| [v[0], v[1]])
-            .collect(),
-        lethal_rescue_names: [0x1dd0, 0x1de0, 0x1de8, 0x1df4, 0x1e08]
-            .map(|offset| module.text(4, offset))
-            .into_iter()
-            .collect::<Result<Vec<_>>>()?
-            .try_into()
-            .unwrap(),
-        records: bytes
-            .chunks_exact(496)
-            .enumerate()
-            .map(|(index, row)| {
-                battle_enemy_profile::party_profile(row, usual).with_context(|| {
-                    format!("party profile {}", PartyCharacterId::RESOURCE_NAMES[index])
+        members,
+        common: Party {
+            companion_normal_selection: profile::CompanionNormalSelection {
+                airborne_target_height: float(module.tail(4, 0x2890)?, 0)?,
+                colette_melee_gap: float(module.tail(4, 0x1b80)?, 0)?,
+            },
+            companion_positioning: profile::CompanionPositioning {
+                idle_arrival_distance: float(module.tail(4, 0x1a9c)?, 0)?,
+                formation_radius: float(module.tail(4, 0x1648)?, 0)?,
+                formation_occupancy_unit: float(module.tail(4, 0x15f4)?, 0)?,
+                approach_timeout_ticks: half(approach_limit, 2)?,
+            },
+            target_strategies: resonance_content::battle_action::TargetPolicy::PARTY
+                .into_iter()
+                .zip(target_strategies(module)?)
+                .collect(),
+            technique_strategies: resonance_content::strategy::TechniqueStrategy::ALL
+                .into_iter()
+                .map(|kind| (kind, limits[kind as usize]))
+                .collect(),
+            entry: profile::Entry {
+                replacement_motion_rate: float(module.tail(4, 0x2a04)?, 0)?,
+                fade_color: module.slice(4, 0x148, 3)?.try_into()?,
+            },
+            death_voice_pairs: module
+                .slice(4, 0x177c, 28)?
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|v| {
+                    Ok([
+                        crate::characters::source_key(v[0].into())?,
+                        crate::characters::source_key(v[1].into())?,
+                    ])
                 })
-            })
-            .collect::<Result<_>>()?,
+                .collect::<Result<_>>()?,
+            affinity_voice: Some(battle_rules::AffinityVoice {
+                center: crate::characters::source_key(PartyCharacterId::Lloyd.into())?,
+                among: PartyCharacterId::ALL
+                    .into_iter()
+                    .filter(|&id| id != PartyCharacterId::Lloyd)
+                    .map(|id| crate::characters::source_key(id.into()))
+                    .collect::<Result<_>>()?,
+            }),
+            elemental_contact_sounds: elements.into(),
+            lethal_rescue_names: rescue_names.into(),
+        },
+        native_normals: native_normals.into(),
+        martial_attacks: battle_party_martial::read(usual, module, exe, &actions)?.into(),
+        native_openers: Default::default(),
     };
     table.validate()?;
     Ok(table)
 }
 
-pub fn cook_battle_party_rules(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    let root = destination.extraction()?;
     let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
     let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
-    let table = read(&module, &usual)?;
-    let names = Mappings::new(
-        PartyCharacterId::ALL
-            .into_iter()
-            .map(|id| (u32::from(id.raw()), id.resource_name().unwrap().into()))
-            .collect(),
-    )?;
-    let normals = resonance_content::battle_normal::document::NormalAttacks {
-        mappings: names.clone(),
-        characters: table
-            .normal_attacks
+    use resonance_content::{action, resources::NativeBindings};
+    let mut audio = crate::battle_audio::sound_keys(destination.path())?;
+    let arte_bindings: NativeBindings<resonance_content::arte::document::Entry> =
+        crate::authoring::read_json(
+            destination.path(),
+            resonance_content::arte::document::BINDINGS,
+        )?;
+    let mut artes = BTreeMap::new();
+    for (_, key) in arte_bindings.iter() {
+        if !artes.contains_key(key) {
+            artes.insert(
+                key.clone(),
+                crate::authoring::read_json::<resonance_content::arte::document::Entry>(
+                    destination.path(),
+                    &key.entry_path(),
+                )?,
+            );
+        }
+    }
+    let exe = fs::read(root.join("disc1/sys/main.dol"))?;
+    let table = read(&exe, &module, &usual, &mut audio, &mut |owner, magic| {
+        let canonical = arte_bindings
+            .target(magic.into())
+            .with_context(|| format!("native casting policy {owner}/{magic}"))?;
+        Ok(artes
             .iter()
-            .enumerate()
-            .map(|(i, attacks)| {
-                Ok((
-                    PartyCharacterId::RESOURCE_NAMES[i].into(),
-                    resonance_content::battle_normal::document::Character::from_attacks(
-                        attacks.clone(),
-                    )?,
-                ))
+            .filter(|(key, entry)| {
+                canonical == *key
+                    || entry
+                        .menu
+                        .elemental_base
+                        .as_ref()
+                        .is_some_and(|key| canonical == key)
             })
-            .collect::<Result<_>>()?,
-    };
-    #[derive(serde::Deserialize)]
-    struct Name {
-        name: String,
-        variants: BTreeMap<u8, String>,
+            .map(|(key, _)| key.clone())
+            .collect())
+    })?;
+    let mut files = Vec::new();
+    for original in PartyCharacterId::ALL {
+        let name = original.resource_name().unwrap();
+        let profile = &table.members[&crate::characters::source_key(u32::from(original.raw()))?];
+        files.push(output::resource_file(
+            &battle_rules::ProfileKey::new(format!("battle/profiles/{name}"))?,
+            profile,
+        )?);
+        for (role, normal) in &profile.normal_attacks {
+            files.push(output::resource_file(
+                &normal.action,
+                &action::Definition {
+                    motions: BTreeMap::new(),
+                    execution: action::Execution::NativeNormal {
+                        original_character: original,
+                        role: *role,
+                    },
+                },
+            )?);
+        }
     }
-    let named: BTreeMap<u16, Name> =
-        serde_json::from_str(include_str!("battle-martial-names.json"))?;
-    let mut mappings = BTreeMap::new();
-    let mut techniques = BTreeMap::new();
-    for (&id, member) in &table.martial_attacks.members {
-        let name = named
-            .get(&id)
-            .map(|v| v.name.clone())
-            .unwrap_or_else(|| format!("action-{id}"));
-        let variants = member
-            .variants
-            .keys()
-            .map(|&variant| {
-                (
-                    variant,
-                    named
-                        .get(&id)
-                        .and_then(|v| v.variants.get(&variant))
-                        .cloned()
-                        .unwrap_or_else(|| format!("variant-{variant}")),
-                )
-            })
-            .collect();
-        ensure!(
-            techniques
-                .insert(
-                    name.clone(),
-                    resonance_content::battle_martial::document::Technique::from_member(
-                        member.clone(),
-                        variants
-                    )?
-                )
-                .is_none(),
-            "duplicate martial name"
-        );
-        mappings.insert(u32::from(id), name);
+    output::Publication {
+        scopes: vec![
+            output::Scope::Tree("battle/artes/normals"),
+            output::Scope::entries::<battle_rules::Character>(),
+        ],
+        files,
     }
-    let martial = resonance_content::battle_martial::document::Catalogue {
-        mappings: Mappings::new(mappings)?,
-        bindings: table.martial_attacks.bindings.clone(),
-        techniques,
-    };
-    let party = Party::from_table(
-        table,
-        resonance_content::battle_rules::NORMAL_ATTACKS.into(),
-        resonance_content::battle_rules::MARTIAL_ATTACKS.into(),
-        &names,
-    )?;
-    for (path, bytes) in [
-        (
-            resonance_content::battle_rules::NORMAL_ATTACKS,
-            resonance_asset_writer::json::encode(&normals)?,
-        ),
-        (
-            resonance_content::battle_rules::MARTIAL_ATTACKS,
-            resonance_asset_writer::json::encode(&martial)?,
-        ),
-        (
-            resonance_content::battle_rules::PARTY,
-            resonance_asset_writer::json::encode(&party)?,
-        ),
-    ] {
-        crate::output::write(&library.join(path), &bytes)?;
-    }
-    Ok(())
+    .write(
+        destination,
+        [
+            output::json_file(battle_rules::NORMAL_ATTACKS, &table.native_normals)?,
+            output::json_file(battle_rules::MARTIAL_ATTACKS, &table.martial_attacks)?,
+            output::json_file(battle_rules::PARTY, &table.common)?,
+        ],
+    )
 }
 
 #[cfg(test)]
@@ -368,13 +432,39 @@ mod tests {
         let root = std::env::var_os("RESONANCE_TEST_EXTRACTED")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
-                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/extracted-discs")
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/extracted-discs")
             });
         let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
+        let usual = fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?;
         let table = read(
+            &fs::read(root.join("disc1/sys/main.dol"))?,
             &module,
-            &fs::read(root.join("disc1/files/BTL/BTLusual.dat"))?,
+            &usual,
+            &mut |sound| {
+                resonance_content::sound::Key::new(match sound {
+                    Sound::Cue(id) => format!("audio/sounds/test/cue-{id}"),
+                    Sound::Stream(id) => format!("audio/sounds/test/voice-{id}"),
+                    Sound::Named(_) => anyhow::bail!("runtime sound in native test input"),
+                })
+            },
+            &mut |owner, magic| {
+                Ok(vec![resonance_content::arte::document::Key::new(format!(
+                    "battle/artes/test-{owner}-{magic}"
+                ))?])
+            },
         )?;
+        let companion_policy = companion_policy(&module)?;
+        table.martial_attacks.validate_bindings()?;
+        assert_eq!(table.martial_attacks.members.len(), 147);
+        for catalogue in [158, 166, 174, 196, 198, 199, 200] {
+            let owner = if catalogue < 176 { 7 } else { 8 };
+            let binding = table.martial_attacks.bindings[&catalogue][&owner];
+            let member = &table.martial_attacks.members[&binding.member];
+            assert!(member.variants.is_empty());
+            assert!(member.unsupported_reason.is_some());
+            assert!(table.martial_attacks.attack(catalogue, owner).is_err());
+        }
+        assert!(table.martial_attacks.attack(1, 1).is_ok());
         assert_eq!(
             table.companion_positioning,
             profile::CompanionPositioning {
@@ -387,9 +477,12 @@ mod tests {
         assert_eq!(
             table.target_strategies,
             resonance_content::battle_action::TargetPolicy::PARTY
+                .into_iter()
+                .map(|policy| (policy, policy))
+                .collect::<BTreeMap<_, _>>()
         );
         assert_eq!(
-            table.companion_policy.map(|limits| (
+            companion_policy.map(|limits| (
                 limits.tp_reserve_percent,
                 limits.healing_threshold_percent,
                 limits.buff_max_level_advantage,
@@ -407,83 +500,52 @@ mod tests {
                 (50, 70, 8, 50),
             ]
         );
-        let finisher_contacts =
-            table.normal_attacks[0][4]
-                .events
-                .iter()
-                .filter_map(|(at, event)| match event {
-                    resonance_content::battle_normal::Event::Contact(contact) => {
-                        Some((*at, contact.duration))
-                    }
-                    _ => None,
-                });
-        assert!(finisher_contacts.eq([(14, 7), (22, 7)]));
-        for normal in &table.normal_attacks[4] {
-            use resonance_content::battle_normal::Event;
-            let hide_ticks = normal.events.iter().filter_map(|(at, event)| match event {
-                Event::WeaponVisibility { visible: false, .. } => Some(*at),
-                _ => None,
-            });
-            assert!(
-                hide_ticks.eq([3, 3]),
-                "Sheena hides two cards at the opening blend"
-            );
-        }
-        let names = Mappings::new(
-            PartyCharacterId::ALL
-                .into_iter()
-                .map(|id| (u32::from(id.raw()), id.resource_name().unwrap().into()))
-                .collect(),
-        )?;
-        assert_eq!(table.normal_attacks[1][2].chain_retry_at, Some(71));
-        assert_eq!(table.normal_attacks[1][5].chain_at, Some(4));
-        assert_eq!(table.normal_attacks[1][6].chain_at, None);
-        assert_eq!(table.normal_attacks[4][6].chain_at, None);
-        assert_eq!(table.normal_attacks[1][0].combo_input_until, None);
-        assert_eq!(table.normal_attacks[2][0].combo_input_until, Some(29));
-        assert_eq!(table.normal_attacks[4][0].combo_input_until, Some(33));
-        assert_eq!(table.normal_attacks[8][0].combo_input_until, Some(48));
-        assert_eq!(table.normal_attacks[4][4].chain_retry_at, Some(43));
-        for (index, clip, rate) in [(0, 34, 0.4), (2, 91, 0.45), (3, 91, 0.45), (4, 35, 0.4)] {
-            assert_eq!(
-                table.normal_attacks[1][index].recovery_pose,
-                Some(ActionPose {
-                    clip,
-                    start: 0.,
-                    end: None,
-                    rate,
-                    blend: 0,
-                    repeat: false,
-                }),
-            );
-        }
-        assert_eq!(table.normal_attacks[0][0].recovery_pose, None);
-        let character = resonance_content::battle_normal::document::Character::from_attacks(
-            table.normal_attacks[1].clone(),
-        )?;
-        let mut edited = serde_json::to_value(character)?;
-        edited["attacks"]["thrust"]["chain_retry_at"] = 72.into();
-        let edited: resonance_content::battle_normal::document::Character =
-            serde_json::from_value(edited)?;
-        let thrust = &edited.prepare()?[2];
-        assert_eq!(thrust.chain_retry_at, Some(72));
         assert_eq!(
-            thrust.recovery_pose,
-            table.normal_attacks[1][2].recovery_pose
+            table.native_normals[&PartyCharacterId::Colette]
+                [&resonance_content::battle_normal::document::Role::Thrust]
+                .chain_retry_at,
+            Some(71)
         );
-        let doc = Party::from_table(
-            table.clone(),
-            "normal.json".into(),
-            "martial.json".into(),
-            &names,
-        )?;
-        let mut json = serde_json::to_value(doc)?;
+        assert_eq!(
+            table.native_normals[&PartyCharacterId::Sheena]
+                [&resonance_content::battle_normal::document::Role::Finisher]
+                .chain_retry_at,
+            Some(43)
+        );
+        let character = &table.native_normals[&PartyCharacterId::Colette];
+        let mut edited = serde_json::to_value(character)?;
+        edited["thrust"]["chain_retry_at"] = 72.into();
+        let edited: resonance_content::battle_normal::document::NativeAttacks =
+            serde_json::from_value(edited)?;
+        assert_eq!(
+            edited[&resonance_content::battle_normal::document::Role::Thrust].chain_retry_at,
+            Some(72)
+        );
+        // Compare final named profiles against the actual native profile decoder.
+        let bytes = module.slice(5, 0x3d30, 9 * 496)?;
+        for (index, native) in PartyCharacterId::ALL.into_iter().enumerate() {
+            let row = &table.members[&crate::characters::source_key(u32::from(native.raw()))?];
+            let native = battle_enemy_profile::party_profile(
+                &bytes[index * 496..(index + 1) * 496],
+                &usual,
+            )?;
+            assert_eq!(
+                serde_json::to_value(&row.profile.body)?,
+                serde_json::to_value(&native.body)?
+            );
+        }
+        let members = table.members.clone();
+        let mut json = serde_json::to_value(&table.common)?;
         let prepare = |json| -> Result<profile::Table> {
-            serde_json::from_value::<Party>(json)?.prepare(
-                &names,
-                table.normal_attacks.clone(),
-                table.martial_attacks.clone(),
-            )
+            let common: Party = serde_json::from_value(json)?;
+            common.validate()?;
+            Ok(profile::Table {
+                members: members.clone(),
+                common,
+                martial_attacks: table.martial_attacks.clone(),
+                native_normals: Default::default(),
+                native_openers: Default::default(),
+            })
         };
         let restored = prepare(json.clone())?;
         for (catalogue, character, ages) in [(1, 1, &[4][..]), (41, 2, &[3, 3][..])] {
@@ -498,12 +560,19 @@ mod tests {
                 .collect();
             assert_eq!(trails, ages, "opening ribbons for technique {catalogue}");
         }
-        let lloyd = restored.records[PartyCharacterId::Lloyd.index()]
+        let lloyd = restored.members[&crate::characters::source_key(1)?]
+            .profile
             .voices
             .as_ref()
             .context("missing Lloyd's battle voices")?;
-        assert_eq!(lloyd.alternate_defeat, Some(Sound::Cue(618)));
-        assert_eq!(lloyd.enemy_defeated, Some(Sound::Cue(552)));
+        assert_eq!(
+            lloyd.alternate_defeat.as_ref().unwrap().as_str(),
+            "audio/sounds/test/cue-618"
+        );
+        assert_eq!(
+            lloyd.enemy_defeated.as_ref().unwrap().as_str(),
+            "audio/sounds/test/cue-552"
+        );
         assert_eq!(
             restored.companion_normal_selection,
             profile::CompanionNormalSelection {
@@ -511,13 +580,20 @@ mod tests {
                 colette_melee_gap: 150.,
             }
         );
-        assert_eq!(restored.target_strategies, table.target_strategies);
+        for (policy, expected) in &table.target_strategies {
+            assert_eq!(restored.target_strategies[policy], *expected);
+        }
         assert_eq!(restored.companion_positioning, table.companion_positioning);
-        assert_eq!(restored.companion_policy, table.companion_policy);
+        for policy in resonance_content::strategy::TechniqueStrategy::ALL {
+            assert_eq!(
+                restored.technique_strategies[&policy],
+                companion_policy[policy as usize]
+            );
+        }
         json["technique_strategies"]["support"]["buff_max_level_advantage"] = (-3).into();
         json["technique_strategies"]["support"]["idle_tp_reserve_percent"] = 17.into();
-        json["target_strategies"]["attack-close"] = "farthest".into();
-        json["target_strategies"]["scatter"] = "farthest".into();
+        json["target_strategies"]["nearest"] = "farthest".into();
+        json["target_strategies"]["spread"] = "farthest".into();
         json["companion_positioning"]["formation_radius"] = 600.into();
         json["companion_positioning"]["idle_arrival_distance"] = 7.into();
         json["companion_positioning"]["approach_timeout_ticks"] = 123.into();
@@ -545,19 +621,22 @@ mod tests {
         invalid["companion_positioning"]["idle_arrival_distance"] = 0.into();
         assert!(prepare(invalid).is_err());
         assert_eq!(
-            modified.target_strategy(0, 1)?,
+            modified.target_strategy(&crate::characters::source_key(1)?, 1)?,
             resonance_content::battle_action::TargetPolicy::Farthest
         );
         assert_eq!(
-            modified.target_strategy(0, 0)?,
+            modified.target_strategy(&crate::characters::source_key(1)?, 0)?,
             resonance_content::battle_action::TargetPolicy::Farthest
         );
-        json["target_strategies"]["attack-close"] = "self_target".into();
+        json["target_strategies"]["nearest"] = "self_target".into();
         assert!(prepare(json).is_err());
-        let mut expected = table.companion_policy;
-        expected[8].buff_max_level_advantage = -3;
-        expected[8].idle_tp_reserve_percent = 17;
-        assert_eq!(modified.companion_policy, expected);
+        let mut expected = restored.technique_strategies.clone();
+        let support = expected
+            .get_mut(&resonance_content::strategy::TechniqueStrategy::Support)
+            .unwrap();
+        support.buff_max_level_advantage = -3;
+        support.idle_tp_reserve_percent = 17;
+        assert_eq!(modified.technique_strategies, expected);
         Ok(())
     }
 }

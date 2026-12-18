@@ -1,5 +1,5 @@
 use super::*;
-use resonance_content::menu_data::RENAME_GEM;
+use symphonia_constants::ServiceCue;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -31,18 +31,27 @@ pub struct Rename {
     pub pending: bool,
 }
 
+impl Rename {
+    fn replace_cell(&mut self, text: &str) {
+        let mut chars = self.value.char_indices();
+        let start = chars
+            .nth(self.position)
+            .map_or(self.value.len(), |(i, _)| i);
+        self.value.replace_range(start..chars.offset(), text);
+    }
+}
+
 impl Menu {
     pub fn rename_data(&self) -> anyhow::Result<&menu_data::RenameData> {
         self.rename_data
-            .as_ref()
+            .as_deref()
             .context("name editor page has not been prepared")
     }
 
     pub fn character_name(&self, member: usize) -> &str {
         self.party().members[member]
-            .name
-            .as_deref()
-            .unwrap_or(&self.resources.as_ref().unwrap().data.initial_names[member])
+            .display_name(&self.resources.as_ref().unwrap().data)
+            .expect("prepared character name")
     }
     pub fn full_name(&self, member: usize) -> anyhow::Result<String> {
         Ok(self
@@ -51,14 +60,22 @@ impl Menu {
             .context("menu resources are unavailable")?
             .data
             .full_names()?
-            .get(member)
+            .get(&self.party().members[member].character)
             .context("unknown character full name")?
             .replace("{name}", self.character_name(member)))
     }
     pub fn can_rename(&self) -> bool {
-        self.checkpoint
-            .as_ref()
-            .is_some_and(|c| c.progress().party.items.contains_key(&RENAME_GEM))
+        self.checkpoint.as_ref().is_some_and(|c| {
+            self.resources.as_ref().is_some_and(|resources| {
+                c.progress().party.items.keys().any(|key| {
+                    resources
+                        .data
+                        .items
+                        .get(key)
+                        .is_some_and(|item| item.view == Some(menu_data::ItemView::NameEditor))
+                })
+            })
+        })
     }
     pub(super) fn open_rename(&mut self, origin: Origin, character: usize) -> bool {
         if !self.admit_page(Page::Rename) {
@@ -101,7 +118,7 @@ impl Menu {
             };
         }
     }
-    pub(super) fn step_rename(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_rename(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let [left, right, up, down] = [Left, Right, Up, Down].map(|action| input == Some(action));
         let original = self.character_name(self.rename.character).to_owned();
@@ -113,10 +130,12 @@ impl Menu {
             Ok(data) => data,
             Err(error) => {
                 self.report_failure("Name editor is unavailable", error);
-                return Some(4);
+                return Some(ServiceCue::Error);
             }
         };
         let names = &self.resources.as_ref()?.data.initial_names;
+        let owner = &self.party().members[self.rename.character].character;
+        let default_name = data.defaults.get(owner).unwrap_or(&names[owner]).clone();
         let state = &mut self.rename;
         if state.pending || state.fade != 0 || state.closing {
             return None;
@@ -126,60 +145,56 @@ impl Menu {
                 if input == Some(Cancel) || up {
                     state.focus = Focus::Commands;
                     state.command = 0;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) || down {
                     state.focus = Focus::Keyboard;
                     let key = state
                         .value
-                        .as_bytes()
-                        .get(state.position)
-                        .and_then(|c| data.keyboard.as_bytes().iter().position(|b| b == c))
+                        .chars()
+                        .nth(state.position)
+                        .and_then(|c| data.keyboard.chars().position(|key| key == c))
                         .unwrap_or(0);
                     state.column = key % 13;
                     state.row = key / 13;
-                    return Some(if input == Some(Confirm) { 2 } else { 1 });
+                    return Some(if input == Some(Confirm) {
+                        ServiceCue::Confirm
+                    } else {
+                        ServiceCue::Navigate
+                    });
                 }
                 if input == Some(Menu) {
-                    state.value.clone_from(&data.defaults[state.character]);
+                    state.value.clone_from(&default_name);
                     state.position = 0;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if input == Some(Alternate) {
-                    if state.position < state.value.len() {
-                        state.value.remove(state.position);
-                    } else if state.position > 0 {
-                        state.position -= 1;
-                        state.value.truncate(state.position);
-                    } else {
+                    if state.value.is_empty() {
                         return None;
                     }
-                    return Some(1);
+                    state.position = state.position.min(state.value.chars().count() - 1);
+                    state.replace_cell("");
+                    return Some(ServiceCue::Navigate);
                 }
                 if left && state.position > 0 {
                     state.position -= 1;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
-                if right && state.position < 5 && state.position < state.value.len() {
+                if right && state.position < 5 && state.position < state.value.chars().count() {
                     state.position += 1;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
             }
             Focus::Keyboard => {
                 if input == Some(Cancel) {
                     state.focus = Focus::Name;
-                    return Some(3);
+                    return Some(ServiceCue::Cancel);
                 }
                 if input == Some(Confirm) {
-                    if state.position < state.value.len() {
-                        state.value.remove(state.position);
-                    }
-                    state.value.insert(
-                        state.position,
-                        data.keyboard.as_bytes()[state.row * 13 + state.column] as char,
-                    );
+                    let key = state.row * 13 + state.column;
+                    state.replace_cell(&data.keyboard[key..key + 1]);
                     state.position = (state.position + 1).min(5);
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
                 if left {
                     state.column = (state.column + 12) % 13;
@@ -193,36 +208,37 @@ impl Menu {
                 if down {
                     state.row = (state.row + 1) % 8;
                 }
-                return (left || right || up || down).then_some(1);
+                return (left || right || up || down).then_some(ServiceCue::Navigate);
             }
             Focus::Commands => {
                 if input == Some(Cancel) || down {
                     state.focus = Focus::Name;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     match state.command {
                         0 => {
                             if state.value.is_empty() {
-                                return Some(4);
+                                return Some(ServiceCue::Error);
                             }
                             let member =
                                 &mut self.checkpoint.as_mut()?.progress_mut().party.members
                                     [state.character];
                             self.party_changed |= state.value != original;
-                            member.name = (state.value != names[state.character])
-                                .then(|| state.value.clone());
+                            // Only the saved override has a twelve-character limit.
+                            member.name = (state.value != names[&member.character])
+                                .then(|| state.value.chars().take(12).collect());
                             state.closing = true;
-                            return Some(2);
+                            return Some(ServiceCue::Confirm);
                         }
                         1 => {
                             state.value = original;
-                            state.position = state.position.min(state.value.len());
-                            return Some(2);
+                            state.position = state.position.min(state.value.chars().count());
+                            return Some(ServiceCue::Confirm);
                         }
                         2 => {
                             state.closing = true;
-                            return Some(3);
+                            return Some(ServiceCue::Cancel);
                         }
                         _ => unreachable!(),
                     }
@@ -233,7 +249,7 @@ impl Menu {
                 if right {
                     state.command = (state.command + 1) % 3;
                 }
-                return (left || right).then_some(1);
+                return (left || right).then_some(ServiceCue::Navigate);
             }
         }
         None

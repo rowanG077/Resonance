@@ -16,6 +16,8 @@ ids! {
 
 ids! {
     #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    #[index_base(1)]
+    #[index_lookup("party character index")]
     pub enum PartyCharacterId: u8 {
         Lloyd = CharacterId::Lloyd as u8 => CharacterId::Lloyd.resource_name().unwrap(),
         Colette = CharacterId::Colette as u8 => CharacterId::Colette.resource_name().unwrap(),

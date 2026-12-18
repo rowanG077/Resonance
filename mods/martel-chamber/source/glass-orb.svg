@@ -1,0 +1,50 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <defs>
+    <radialGradient id="glass" cx=".40" cy=".35" r=".65">
+      <stop stop-color="#297cbd"/><stop offset=".38" stop-color="#094a89"/>
+      <stop offset=".64" stop-color="#102767"/><stop offset=".75" stop-color="#214bba"/>
+      <stop offset=".86" stop-color="#00b6e0"/><stop offset=".94" stop-color="#9afff7"/>
+      <stop offset="1" stop-color="#2458ab"/>
+    </radialGradient>
+    <radialGradient id="mana">
+      <stop stop-color="white"/><stop offset=".27" stop-color="#eaffeb"/>
+      <stop offset=".43" stop-color="#4bffff"/><stop offset=".72" stop-color="#09fff6" stop-opacity=".48"/>
+      <stop offset="1" stop-color="#26ddff" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="rim" x2=".37" y2="1">
+      <stop stop-color="#fff"/><stop offset=".27" stop-color="#27f2fc"/>
+      <stop offset=".67" stop-color="#9082f1"/><stop offset="1" stop-color="#abffff"/>
+    </linearGradient>
+    <linearGradient id="reflection" x2=".2" y2="1">
+      <stop stop-color="#fff"/><stop offset=".59" stop-color="#a8f4ff" stop-opacity=".52"/>
+      <stop offset="1" stop-color="#91d0ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="thread">
+      <stop stop-color="#fff"/><stop offset=".35" stop-color="#96ffff"/>
+      <stop offset=".65" stop-color="#c5a5ff"/><stop offset="1" stop-color="#fff"/>
+    </linearGradient>
+    <path id="star" d="M0 -63 Q5 -7 41 0 Q5 5 0 63 Q-5 5 -41 0 Q-5 -7 0 -63Z"/>
+    <path id="ray" d="M-145 -83 C-209 -1 -43 80 77 57 C181 37 189 -13 113 -69 C158 -34 193 25 79 46 C-63 73 -202 -14 -145 -83Z"/>
+  </defs>
+  <g transform="translate(256 256)">
+    <circle r="222" fill="url(#glass)" stroke="#071a3f" stroke-width="15"/>
+    <circle r="219" fill="none" stroke="url(#rim)" stroke-width="10"/>
+    <circle r="201" fill="none" stroke="#7edcff" stroke-width="2"/>
+    <circle r="164" fill="url(#mana)"/>
+    <g fill="url(#thread)">
+      <use href="#ray" transform="rotate(-36)"/><use href="#ray" transform="rotate(36) scale(.96)"/>
+      <use href="#ray" transform="rotate(108) scale(.9)"/><use href="#ray" transform="rotate(180)"/>
+      <use href="#ray" transform="rotate(252) scale(.96)"/>
+    </g>
+    <path fill="#eeffff" d="M0 -151 11 -24 99 -77 27 -9 166 4 25 11 101 81 10 24 0 157 -12 23 -108 88 -26 11 -146 0 -26 -12 -107 -102 -10 -23Z"/>
+    <path fill="url(#reflection)" d="M-194 -33 C-164 -191 -14 -241 122 -150 Q179 -110 166 -73 Q110 -31 17 -69 Q-120 -112 -194 -33Z"/>
+    <path fill="#f3ffff" d="M-151 -83 C-130 -155 -31 -197 4 -169 Q14 -152 -39 -140 Q-98 -125 -127 -78 Q-153 -53 -151 -83Z"/>
+    <path fill="#dfedff" d="M124 147 Q66 194 -20 191 Q81 221 148 140 Q157 118 124 147Z"/>
+    <g fill="white">
+      <ellipse cx="-155" cy="-35" rx="14" ry="19" transform="rotate(7)"/>
+      <use href="#star" transform="translate(-152 -141)"/><use href="#star" transform="translate(164 88) scale(.7)"/>
+      <use href="#star" transform="translate(102 -96) scale(.41)"/><use href="#star" transform="translate(-111 102) scale(.49)"/>
+      <circle cx="142" cy="-71" r="6"/><circle cx="-73" cy="128" r="6"/><circle cx="79" cy="99" r="4"/>
+    </g>
+  </g>
+</svg>

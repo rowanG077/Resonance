@@ -109,12 +109,12 @@ fn external_parameter_metadata_rejects_empty_native_layouts_before_vm_activation
 fn nested_call_frames_keep_private_locals_and_resume_the_existing_native_wait() {
     let mut code = vec![
         Op::Push(7),
-        Op::ArgumentValue,
+        Op::ArgumentValues(1),
         Op::CallFunction(1),
         Op::StoreLocal(0),
     ];
     for _ in 0..Type::Message.slots() {
-        code.extend([Op::Push(0), Op::ArgumentValue]);
+        code.extend([Op::Push(0), Op::ArgumentValues(1)]);
     }
     code.extend([Op::Native(2), Op::LoadLocal(0), Op::ReturnValues(1)]);
     let helper_entry = code.len() as u32;
@@ -125,7 +125,7 @@ fn nested_call_frames_keep_private_locals_and_resume_the_existing_native_wait() 
         Op::Binary(BinaryOp::MulI32),
         Op::StoreLocal(1),
         Op::LoadLocal(1),
-        Op::ArgumentValue,
+        Op::ArgumentValues(1),
         Op::Native(1),
         Op::StoreLocal(0),
         Op::LoadLocal(1),
@@ -212,9 +212,8 @@ fn fixed_arrays_and_aggregate_returns_share_the_same_frames() {
         Program::from_authored(Module {
             code: vec![
                 Op::Push(9),
-                Op::ArgumentValue,
                 Op::Push(4),
-                Op::ArgumentValue,
+                Op::ArgumentValues(2),
                 Op::CallFunction(1),
                 Op::ReturnValues(2),
                 Op::Push(1),
@@ -226,7 +225,7 @@ fn fixed_arrays_and_aggregate_returns_share_the_same_frames() {
                 Op::LoadLocalIndexed { base: 0, len: 2 },
                 Op::ReturnValues(2),
             ],
-            functions: vec![function("main", 0, 0, 0, 2), function("pair", 6, 2, 2, 2)],
+            functions: vec![function("main", 0, 0, 0, 2), function("pair", 5, 2, 2, 2)],
             ..Module::default()
         })
         .unwrap(),
@@ -235,6 +234,26 @@ fn fixed_arrays_and_aggregate_returns_share_the_same_frames() {
     vm.run(&mut TestHost::default(), &mut Memory::default(), 100)
         .unwrap();
     assert_eq!(vm.result(), Some(vec![9, 12]));
+
+    // Only one of the two stacked words belongs to the child frame.
+    let program = Program::from_authored(Module {
+        code: vec![
+            Op::Push(9),
+            Op::CallFunction(1),
+            Op::ReturnValues(1),
+            Op::Push(4),
+            Op::ArgumentValues(2),
+            Op::ReturnValues(0),
+        ],
+        functions: vec![function("main", 0, 0, 0, 1), function("child", 3, 0, 0, 0)],
+        ..Module::default()
+    })
+    .unwrap();
+    let mut vm = Vm::new(Arc::new(program), 0).unwrap();
+    let error = vm
+        .run(&mut TestHost::default(), &mut Memory::default(), 100)
+        .unwrap_err();
+    assert_eq!((error.pc, error.fault), (4, Fault::ValueUnderflow));
 }
 
 #[test]
@@ -303,7 +322,7 @@ fn native_declarations_reject_abi_mismatch_and_invalid_deferred_values() {
         Program::from_authored(Module {
             code: vec![
                 Op::Push(1),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::Native(1),
                 Op::ReturnValues(1),
             ],
@@ -339,7 +358,7 @@ fn cancelling_a_suspended_frame_invalidates_late_native_completion() {
         Program::from_authored(Module {
             code: vec![
                 Op::Push(2),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::Native(1),
                 Op::ReturnValues(1),
             ],
@@ -427,7 +446,7 @@ fn message_arguments_validate_resource_ids_typed_substitutions_and_padding() {
         words[2] = padding;
         let mut code = Vec::new();
         for word in words {
-            code.extend([Op::Push(word), Op::ArgumentValue]);
+            code.extend([Op::Push(word), Op::ArgumentValues(1)]);
         }
         code.extend([Op::Native(MESSAGE.opcode), Op::ReturnValues(0)]);
         let program = Arc::new(
@@ -491,11 +510,11 @@ fn immutable_strings_validate_separately_from_messages_across_calls_and_native_r
         Module {
             code: vec![
                 Op::LoadLocal(0),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::CallFunction(1),
                 Op::ReturnValues(1),
                 Op::LoadLocal(0),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::Native(ECHO.opcode),
                 Op::ReturnValues(1),
             ],
@@ -625,11 +644,11 @@ fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
         Program::from_authored(Module {
             code: vec![
                 Op::Push(3),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::Push(4),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::Native(0),
-                Op::ArgumentValue,
+                Op::ArgumentValues(1),
                 Op::Native(2),
                 Op::ReturnValues(1),
             ],
@@ -647,4 +666,37 @@ fn named_bindings_allocate_free_opcodes_and_keep_their_handlers() {
         RunEvent::Halted
     );
     assert_eq!(vm.result(), Some(vec![14]));
+}
+
+#[test]
+fn authored_native_signatures_reject_legacy_resultless_branches() {
+    const MISSING: NativeDeclaration = NativeDeclaration {
+        name: "missing_result",
+        opcode: 3,
+        parameters: &[],
+        result: Some(Type::I32),
+        suspends: false,
+    };
+    struct NoResult;
+    impl Host for NoResult {
+        const AUTHORED_NATIVES: NativeBindings<Self> =
+            NativeBindings::new().register_typed(MISSING, |_, _, _| Ok(NativeResult::NoStackValue));
+    }
+    let shared = Arc::new(
+        Program::from_authored(Module {
+            code: vec![Op::Native(3), Op::ReturnValues(1)],
+            functions: vec![function("main", 0, 0, 0, 1)],
+            natives: vec![MISSING],
+            ..Module::default()
+        })
+        .unwrap(),
+    );
+    let mut runner = Vm::new(shared, 0).unwrap();
+    assert!(matches!(
+        runner
+            .run(&mut NoResult, &mut Memory::default(), 10)
+            .unwrap_err()
+            .fault,
+        Fault::NativeResult
+    ));
 }

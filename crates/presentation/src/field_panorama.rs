@@ -31,7 +31,6 @@ impl Artwork {
                 .load_builder()
                 .with_guard(loads.ticket())
                 .with_settings(|settings: &mut ImageLoaderSettings| {
-                    settings.is_srgb = false;
                     settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
                         address_mode_u: ImageAddressMode::Repeat,
                         address_mode_v: ImageAddressMode::Repeat,

@@ -137,6 +137,7 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-importer --lib
           cargo test --locked --profile release-fast -p resonance-audio-cook --lib interpolation::tests::
           cargo test --locked --profile release-fast -p resonance-import-cli
+          cargo test --locked --profile release-fast -p symphonia-constants -p symphonia-script -p symphonia-script-compiler -p symphonia-script-tools -p symphonia-script-vm --tests
           cargo test --locked --profile release-fast -p resonance-playback --lib
           cargo test --locked --profile release-fast -p resonance-audio -p resonance-media
           cargo test --locked --profile release-fast -p resonance-oracle video::tests
@@ -144,6 +145,16 @@ jobs:
           cargo test --locked --profile release-fast -p resonance-game -p resonance-events -p resonance-simulation-memory -p resonance-content -p resonance-battle
           cargo test --locked --profile release-fast -p resonance-presentation --lib
           cargo test --locked --profile release-fast -p resonance --bin resonance
+
+      - name: Load archived player saves
+        env:
+          RESONANCE_TEST_SAVES: ${{ github.workspace }}/target/save-archive
+        run: |
+          python -m zipfile -e tests/save-archive/v31.zip "$RESONANCE_TEST_SAVES"
+          cargo test --locked --profile release-fast -p resonance-presentation --lib -- \
+            --ignored --exact saves::menu::archive::load_save_archive | tee target/save-archive.log
+          # A stale --exact filter also exits successfully.
+          grep -F 'test result: ok. 1 passed' target/save-archive.log
 
       - name: Install crash analysis tools
         run: |

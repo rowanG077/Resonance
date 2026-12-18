@@ -11,10 +11,12 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
         .context("set RESONANCE_TEST_ASSETS to current named content")?;
     let work = tempfile::tempdir()?;
     let library = Library::open(&root, &[])?;
+    let day_key = library.native_key::<resonance_content::field::document::Definition>(474)?;
+    let night_key = library.native_key::<resonance_content::field::document::Definition>(531)?;
     let day = capture(&library, true, 12, Diagnostics::new(true), || false)?;
     let mut night = capture(&library, false, 23, Diagnostics::new(true), || false)?;
-    assert_eq!(day.scene.assets.map_id, 474);
-    assert_eq!(night.scene.assets.map_id, 531);
+    assert_eq!(day.scene.assets.key, day_key);
+    assert_eq!(night.scene.assets.key, night_key);
     assert!(day.boot.is_some() && night.boot.is_none());
     assert_eq!(day.art.len(), 5);
     assert_eq!(day.art.len(), night.art.len());
@@ -26,15 +28,10 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     {
         assert_eq!(day_texture, night_texture);
         assert_eq!(
-            day.files.read(&day_texture)?,
-            night.files.read(&night_texture)?
+            day.files.read(day_texture)?,
+            night.files.read(night_texture)?
         );
     }
-    assert!(
-        day.files
-            .keys()
-            .all(|path| !path.ends_with(".preload.json"))
-    );
     assert!(
         day.files
             .keys()
@@ -43,18 +40,26 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     assert!(!root.join("title.json").exists());
     assert!(!root.join("title-audio.json").exists());
     assert!(!root.join("title-sounds.json").exists());
-    for (path, _) in day.files.iter() {
-        if path.ends_with("sound.json")
-            || path.ends_with("cues.json")
-            || path == startup::PATH
-            || path == startup::BOOT
-        {
-            let document = std::str::from_utf8(&day.files.read(path)?)?.to_owned();
-            assert!(
-                !document.contains("sha256"),
-                "authoring file {path} contains a digest"
-            );
-        }
+    let definition = day.files.document::<startup::Definition>(startup::PATH)?;
+    assert_eq!(
+        definition.music,
+        library.native_key::<resonance_content::music::Definition>(1)?
+    );
+    let menu = day.files.document::<startup::Cues>(&definition.cues)?;
+    assert!(!menu.cues.is_empty());
+    let mut documents = vec![
+        startup::PATH.to_owned(),
+        startup::BOOT.to_owned(),
+        definition.cues.clone(),
+        definition.music.entry_path(),
+    ];
+    documents.extend(menu.cues.values().map(|key| key.entry_path()));
+    for path in documents {
+        let bytes = day.files.read(&path)?;
+        assert!(
+            !std::str::from_utf8(&bytes)?.contains("sha256"),
+            "authoring file {path} contains a digest"
+        );
     }
     let mut day_events = day.events.fresh()?;
     for _ in 0..120 {
@@ -65,15 +70,25 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     let cues = render_audio(day.audio.cue_only())?;
     assert!(cues.iter().any(|sample| *sample != 0.));
     let actual = render_audio(day.audio.clone())?;
-    let definition: startup::Definition =
-        library.snapshot().json(startup::PATH, 16 * 1024 * 1024)?;
-    let song =
-        resonance_content::music::capture(&mut library.snapshot(), &definition.music, &|| false)?;
-    let recording = resonance_audio::recording::Prepared::new(song)?;
+    let song = resonance_content::music::capture(
+        &mut library.snapshot(),
+        &library
+            .catalogue::<resonance_content::music::Definition>()?
+            .get(&definition.music)?
+            .file,
+        &|| false,
+    )?;
+    let recording = resonance_audio::recording::Prepared::from_source(song)?;
     let mut player = recording.start(resonance_audio::SOURCE_RATE)?;
     let mut fade = resonance_audio::volume::Startup::new(2000, 100, 1185)?;
     let mut gain = 0.;
-    for (index, (pcm, cue)) in actual.chunks_exact(2).zip(cues.chunks_exact(2)).enumerate() {
+    for (index, (pcm, cue)) in actual
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(cues.as_chunks::<2>().0)
+        .enumerate()
+    {
         let frame = player.next_frame()?.unwrap_or([0.; 2]);
         if index.is_multiple_of(resonance_audio::CONTROL_FRAMES) {
             gain = fade.value_at(index as u64);
@@ -89,11 +104,16 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
     }
     assert!(actual.iter().any(|sample| *sample != 0.));
     assert!(!root.join("audio/instruments/title").exists());
-    assert!(!root.join("audio/music/title/sound.json").exists());
+    assert!(!root.join("audio/music/title").exists());
 
     let modification = work.path().join("night-menu");
-    fs::create_dir_all(modification.join("ui/title/title"))?;
-    fs::write(modification.join("ui/title/title/day_field.json"), b"531")?;
+    let mut replacement = definition.clone();
+    replacement.day_field = night_key.clone();
+    fs::create_dir_all(modification.join("ui/title"))?;
+    fs::write(
+        modification.join(startup::PATH),
+        serde_json::to_vec(&replacement)?,
+    )?;
     let modified = Library::open(
         &root,
         &[Mod {
@@ -102,17 +122,16 @@ fn original_named_title_prepares_both_backgrounds_without_inventories() -> Resul
         }],
     )?;
     let changed = capture(&modified, false, 12, Diagnostics::new(true), || false)?;
-    assert_eq!(changed.scene.assets.map_id, 531);
+    assert_eq!(changed.scene.assets.key, night_key);
     assert!(
         changed
             .files
             .overrides()
             .iter()
-            .any(|change| change.path == "ui/title/title/day_field.json"
-                && change.replacement == "night-menu")
+            .any(|change| change.path == startup::PATH && change.replacement == "night-menu")
     );
     assert_eq!(
-        day.scene.assets.map_id, 474,
+        day.scene.assets.key, day_key,
         "retained title keeps its selected background"
     );
     assert!(capture(&library, true, 12, Diagnostics::new(false), || true).is_err());

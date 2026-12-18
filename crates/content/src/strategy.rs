@@ -1,31 +1,41 @@
 //! Named strategy choices, formation lanes and editable preset defaults.
-use crate::{
-    diagnostics::Diagnostics, library::Mappings, menu_data as runtime, overworld::PartyCharacter,
-};
+use crate::{characters, diagnostics::Diagnostics, menu_data as runtime, resources::Catalogue};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 mod choices;
 pub use choices::{PositionStrategy, ResolvedChoices, TechniqueStrategy};
 
-pub const PATH: &str = "game/strategy.json";
+pub const PATH: &str = "game/strategy.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
     pub groups: BTreeMap<Group, Choices>,
-    pub preset_mappings: Mappings,
-    pub presets: BTreeMap<String, Preset>,
-    pub default_positions: BTreeMap<PartyCharacter, Lane>,
+    pub presets: Vec<Preset>,
+    pub default_position: Lane,
+    #[serde(default)]
+    pub default_positions: BTreeMap<characters::Key, Lane>,
     #[serde(default)]
     pub keyboard: Value,
     #[serde(default)]
     pub labels: Value,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Group {
     Action,
@@ -38,7 +48,9 @@ impl Group {
         self as usize
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Lane {
     Front,
@@ -56,36 +68,38 @@ impl Lane {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Choices {
-    pub mappings: Mappings,
     #[serde(default)]
     pub name: Value,
-    pub options: BTreeMap<String, Choice>,
+    pub options: Vec<Choice>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Choice {
+    pub name: String,
     #[serde(default)]
     pub text: Value,
-    /// Omitted means all nine party members.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub characters: Option<Vec<PartyCharacter>>,
+    #[serde(default = "all_characters")]
+    pub characters: crate::items::Characters,
     /// Fixed lane for position choices 1–6. Choice 0 uses character defaults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<Lane>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+fn all_characters() -> crate::items::Characters {
+    crate::items::Characters::Group(crate::items::CharacterGroup::All)
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Preset {
     #[serde(default)]
     pub name: Value,
     pub default: Orders,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub characters: BTreeMap<PartyCharacter, Overrides>,
+    pub characters: BTreeMap<characters::Key, Overrides>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Orders {
     pub action: String,
@@ -97,7 +111,7 @@ impl Orders {
         [&self.action, &self.skill_magic, &self.position]
     }
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Overrides {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -116,14 +130,14 @@ impl Overrides {
         ]
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Caption {
     pub name: String,
     /// One or two displayed lines; whitespace is significant.
     pub description: Vec<String>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Keyboard {
     pub rows: [String; 9],
@@ -137,7 +151,7 @@ fn blank_modes() -> [String; 3] {
 fn modes_blank(value: &[String; 3]) -> bool {
     *value == blank_modes()
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Actions {
     pub move_right: String,
@@ -148,63 +162,38 @@ pub struct Actions {
     pub initial: String,
 }
 
-fn ordered<'a, T>(
-    mappings: &'a Mappings,
-    entries: &'a BTreeMap<String, T>,
-    count: usize,
-) -> Result<Vec<&'a T>> {
-    ensure!(
-        entries.len() == count && mappings.iter().count() == count,
-        "strategy mapping count differs from definitions"
-    );
-    let mut names = BTreeSet::new();
-    mappings
-        .iter()
-        .enumerate()
-        .map(|(index, (id, name))| {
-            ensure!(
-                id as usize == index && names.insert(name),
-                "strategy mappings need distinct names and consecutive saved IDs starting at zero"
-            );
-            entries
-                .get(name)
-                .with_context(|| format!("missing strategy definition {name}"))
-        })
-        .collect()
-}
 impl Document {
-    pub fn prepare(&self) -> Result<runtime::StrategyData> {
+    pub fn prepare(&self, owners: &Catalogue<characters::Entry>) -> Result<runtime::StrategyData> {
         ensure!(
-            self.groups.len() == 3 && self.default_positions.len() == 9,
-            "strategy needs three groups and nine character positions"
+            self.groups.len() == 3 && self.presets.len() == 3,
+            "strategy needs three groups and three preset slots"
         );
         let mut data = runtime::StrategyData::default();
         let mut ids: [BTreeMap<&str, u8>; 3] = std::array::from_fn(|_| BTreeMap::new());
         for group in Group::ALL {
             let index = group.index();
             let choices = self.groups.get(&group).context("missing strategy group")?;
-            for (id, row) in ordered(
-                &choices.mappings,
-                &choices.options,
-                runtime::STRATEGY_COUNTS[index],
-            )?
-            .into_iter()
-            .enumerate()
-            {
-                let characters = match &row.characters {
-                    None => 511,
-                    Some(characters) => {
-                        let unique: BTreeSet<_> = characters.iter().collect();
-                        ensure!(
-                            !unique.is_empty() && unique.len() == characters.len(),
-                            "strategy character eligibility must be nonempty and unique"
-                        );
-                        characters
-                            .iter()
-                            .fold(0, |mask, c| mask | (1 << (*c as u8 - 1)))
+            ensure!(
+                choices.options.len() == runtime::STRATEGY_COUNTS[index],
+                "strategy mode count differs from behavior definitions"
+            );
+            for (id, row) in choices.options.iter().enumerate() {
+                ensure!(
+                    !row.name.is_empty() && ids[index].insert(&row.name, id as u8).is_none(),
+                    "strategy choice names must be distinct"
+                );
+                ensure!(
+                    !row.characters.is_empty(),
+                    "strategy character eligibility must be nonempty"
+                );
+                if let crate::items::Characters::Named(keys) = &row.characters {
+                    for key in keys {
+                        owners.get(key)?;
                     }
-                };
-                data.groups[index].push(runtime::StrategyOption { characters });
+                }
+                data.groups[index].push(runtime::StrategyOption {
+                    characters: row.characters.clone(),
+                });
                 if group == Group::Position && id > 0 {
                     data.positions[id - 1] =
                         row.lane.context("fixed position choice needs a lane")? as u8;
@@ -215,30 +204,40 @@ impl Document {
                     );
                 }
             }
-            ids[index] = choices
-                .mappings
-                .iter()
-                .map(|(id, name)| (name, id as u8))
-                .collect();
         }
-        for (character, lane) in &self.default_positions {
-            data.default_positions[*character as usize - 1] = *lane as u8;
+        for key in self.default_positions.keys() {
+            owners.get(key)?;
         }
-        for (index, preset) in ordered(&self.preset_mappings, &self.presets, 3)?
-            .into_iter()
-            .enumerate()
-        {
+        data.default_positions = owners
+            .iter()
+            .map(|(key, _)| {
+                (
+                    key.clone(),
+                    *self
+                        .default_positions
+                        .get(key)
+                        .unwrap_or(&self.default_position) as u8,
+                )
+            })
+            .collect();
+        for (index, preset) in self.presets.iter().enumerate() {
             let mut defaults = [0; 3];
             for (group, name) in preset.default.choices().into_iter().enumerate() {
                 defaults[group] = *ids[group]
                     .get(name)
                     .with_context(|| format!("unknown strategy default {name}"))?;
             }
-            data.presets[index] = [defaults; 9];
+            data.presets[index] = owners
+                .iter()
+                .map(|(key, _)| (key.clone(), defaults))
+                .collect();
             for (character, overrides) in &preset.characters {
+                let orders = data.presets[index]
+                    .get_mut(character)
+                    .context("strategy preset owner is missing")?;
                 for (group, name) in overrides.choices().into_iter().enumerate() {
                     if let Some(name) = name {
-                        data.presets[index][*character as usize - 1][group] = *ids[group]
+                        orders[group] = *ids[group]
                             .get(name)
                             .with_context(|| format!("unknown strategy choice {name}"))?;
                     }
@@ -255,11 +254,7 @@ impl Document {
         for group in Group::ALL {
             let choices = self.groups.get(&group).context("missing strategy group")?;
             labels.push(choices.name.clone());
-            for row in ordered(
-                &choices.mappings,
-                &choices.options,
-                runtime::STRATEGY_COUNTS[group.index()],
-            )? {
+            for row in &choices.options {
                 let caption = (|| -> Result<_> {
                     let caption: Caption = serde_json::from_value(row.text.clone())?;
                     ensure!(
@@ -275,10 +270,7 @@ impl Document {
                 groups[group.index()].push(diagnostics.attempt("Strategy option", caption)?);
             }
         }
-        let names: Vec<_> = ordered(&self.preset_mappings, &self.presets, 3)?
-            .into_iter()
-            .map(|p| p.name.clone())
-            .collect();
+        let names: Vec<_> = self.presets.iter().map(|p| p.name.clone()).collect();
         // Admit keyboard cells and action captions independently, as before.
         let keyboard = diagnostics.attempt(
             "Strategy keyboard",

@@ -1,0 +1,121 @@
+pub task challenge() {
+    native::set_transition_mode(scenario::TransitionMode::FadeToBlack, 15);
+    native::yield_command(scenario::WaitCondition::Ticks, 15);
+    if (native::actor_exists(5000)) {
+        native::despawn_actor(5000);
+    };
+    if (native::actor_exists(5001)) {
+        native::despawn_actor(5001);
+    };
+    if (globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+        result = native::select_party_member(characters::CharacterId::Lloyd);
+    };
+    native::set_actor_position(scenario::ActorSelector::Controlled, -45, 5205, 480);
+    result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::ImmediateHeading, 180);
+    if (globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+        native::spawn_actor(2, -195, 5213, 480, 145, "characters/colette", scenario::ActorBehavior::Stationary, 0);
+        native::spawn_actor(9, 160, 5202, 480, 210, "characters/kratos", scenario::ActorBehavior::Stationary, 0);
+    };
+    native::reset_camera_bounds();
+    native::set_camera_target_offset(20, 152, 140);
+    native::set_camera_orbit(332, 0, 296, 1360);
+    result = native::set_camera_property(scenario::CameraProperty::FovHundredths, 3450);
+    native::set_transition_mode(scenario::TransitionMode::FadeFromBlack, 18);
+    native::yield_command(scenario::WaitCondition::Ticks, 20);
+    if (globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+        native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+            scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(colette), u16(hollow_note));
+        call wait_line;
+    };
+    result = native::change_item_count(Orb, -1);
+    call orb;
+    for (memory::i32[0x0808] = 0; memory::i32[0x0808] <= 60; memory::i32[0x0808]++) {
+        native::set_actor_position(82, -45 + 45 * memory::i32[0x0808] / 60,
+            5280 + 4 * memory::i32[0x0808], 675 - 2 * memory::i32[0x0808] + memory::i32[0x0808] * (60 - memory::i32[0x0808]) / 7);
+        result = native::set_actor_property(80, scenario::ActorProperty::Opacity, 165 - memory::i32[0x0808]);
+        result = native::set_actor_property(82, scenario::ActorProperty::ScaleX, 30 - memory::i32[0x0808] / 5);
+        result = native::set_actor_property(82, scenario::ActorProperty::ScaleY, 30 - memory::i32[0x0808] / 5);
+        result = native::set_actor_property(82, scenario::ActorProperty::ScaleZ, 30 - memory::i32[0x0808] / 5);
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    if (globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+        native::move_actor(9, 164, 5270, 480, 6);
+        native::yield_command(scenario::WaitCondition::ActorMotion, 9);
+        native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+            scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(kratos), u16(warning));
+        call wait_line;
+    };
+    native::spawn_actor(81, 0, 5520, 480, 0, "models/field/martel-chamber/warden", scenario::ActorBehavior::Stationary, 0);
+    result = native::set_actor_property(81, scenario::ActorProperty::DisableGrounding, 1);
+    result = native::set_actor_property(81, scenario::ActorProperty::DisableCollision, 1);
+    result = native::set_actor_property(81, scenario::ActorProperty::DisableInteraction, 1);
+    result = native::set_actor_property(81, scenario::ActorProperty::DisableShadow, 1);
+    result = native::set_actor_property(81, scenario::ActorProperty::ScaleX, 155);
+    result = native::set_actor_property(81, scenario::ActorProperty::ScaleY, 155);
+    result = native::set_actor_property(81, scenario::ActorProperty::ScaleZ, 155);
+    native::configure_actor_bone_scale(81, scenario::BoneControllerSlot::Slot0, 0, 68, 68, 46, 1);
+    result = native::set_actor_property(81, scenario::ActorProperty::Opacity, 0);
+    native::yield_command(scenario::WaitCondition::Ticks, 1);
+    native::configure_actor_bone_scale(81, scenario::BoneControllerSlot::Slot0, 0, 100, 100, 100, 51);
+    for (memory::i32[0x0808] = 0; memory::i32[0x0808] <= 51; memory::i32[0x0808]++) {
+        result = native::set_actor_property(82, scenario::ActorProperty::Opacity, 255 - 5 * memory::i32[0x0808]);
+        result = native::set_actor_property(80, scenario::ActorProperty::Opacity, 105 - 105 * memory::i32[0x0808] / 51);
+        result = native::set_actor_property(81, scenario::ActorProperty::Opacity, 5 * memory::i32[0x0808]);
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    native::despawn_actor(82);
+    native::despawn_actor(80);
+    native::yield_command(scenario::WaitCondition::Ticks, 55);
+    // Keep the field visible for the shatter. The white fade is for the return.
+    native::set_transition_mode(scenario::TransitionMode::NextSceneClearShade, 255);
+    result = native::start_battle(Warden, Temple, battle::BattleDefeatPolicy::GameOver,
+        "audio/music/the-struggle-to-survive", 0, 0, 0, 0, 0, 0, 0, 0);
+    if (memory::i32[0x0024] == battle::BattleOutcome::Victory) {
+        call victory;
+        call end_scene;
+    } else {
+        native::despawn_actor(81);
+        result = native::change_item_count(Orb, 1);
+        call block;
+        call restore_exploration;
+        native::set_transition_mode(scenario::TransitionMode::FadeFromWhite, 15);
+        native::yield_command(scenario::WaitCondition::Ticks, 15);
+    }
+    return;
+}
+
+pub task victory() {
+    native::remove_confirmed_triggers(603);
+    native::set_event_bit(Energized);
+    native::set_transition_mode(scenario::TransitionMode::FadeFromWhite, 24);
+    for (memory::i32[0x0808] = 0; memory::i32[0x0808] <= 51; memory::i32[0x0808]++) {
+        result = native::set_actor_property(81, scenario::ActorProperty::Opacity, 255 - 5 * memory::i32[0x0808]);
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    native::despawn_actor(81);
+    native::set_camera_target_actor(scenario::ActorSelector::Controlled);
+    native::set_camera_target_offset(45, 995, 90);
+    native::set_camera_orbit(329, 0, 0, 1030);
+    native::yield_command(scenario::WaitCondition::Ticks, 46);
+    native::play_sound_simple(effects::EffectId::TeleportPadActivation, 0);
+    memory::i32[0x0960] = 1;
+    call power_pads;
+    // Show both columns rising once. Then return to the hall's proximity behavior.
+    native::yield_command(scenario::WaitCondition::Ticks, 74);
+    memory::i32[0x0960] = 0;
+    native::set_camera_target_actor(scenario::ActorSelector::Controlled);
+    native::set_camera_target_offset(20, 87, 67);
+    native::set_camera_orbit(334, 0, 296, 1240);
+    native::yield_command(scenario::WaitCondition::Ticks, 38);
+    if (globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+        native::set_actor_heading(2, 66);
+        native::set_actor_heading(9, 275);
+        native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+            scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(colette), u16(path_open));
+        call wait_line;
+        native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+            scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(kratos), u16(move_on));
+        call wait_line;
+    };
+    return;
+}

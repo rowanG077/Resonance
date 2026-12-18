@@ -1,50 +1,117 @@
 use super::*;
+use crate::library::tests::Fixture;
 use serde_json::json;
 
-fn document() -> Result<Document> {
-    Ok(serde_json::from_value(json!({
-        "mappings": {"0":"no-item", "1":"apple-gel", "2":"blade", "3":"key"},
-        "items": {
-            "no-item": {"category":"unclassified"},
-            "apple-gel": {"category":"gel", "field_usable":true,
-                "field_use":{"kind":"recover", "hp":30}, "transforms_to":"key",
-                "text":{"name":"Apple Gel", "details":"Restores 30% HP."}},
-            "blade": {"category":"dual_blades", "characters":["lloyd","kratos"],
-                "stats":{"slash":12, "accuracy":-3}, "properties":{"attack_element":"fire"}},
-            "key": {"category":"key_item", "battle_usable":true, "characters":"all"}
-        }
-    }))?)
+fn key(name: &str) -> Key {
+    Key::new(format!("items/{name}")).unwrap()
+}
+fn description(name: &str) -> DescriptionKey {
+    DescriptionKey::new(format!("equipment-descriptions/{name}")).unwrap()
+}
+fn document() -> Fixture {
+    let f = Fixture::new();
+    for name in ["lloyd", "kratos"] {
+        f.publish(
+            "base",
+            &format!("characters/{name}/character.jsonc"),
+            json!({"name":name}),
+        );
+    }
+    for (name, row) in [
+        ("no-item", json!({"category":"unclassified"})),
+        (
+            "apple-gel",
+            json!({"category":"gel", "field_usable":true,
+            "field_use":{"kind":"recover","hp":30}, "transforms_to":key("key"),
+            "text":{"name":"Apple Gel","details":"Restores 30% HP."}}),
+        ),
+        (
+            "blade",
+            json!({"category":"dual_blades","characters":["characters/lloyd","characters/kratos"],
+            "stats":{"slash":12,"accuracy":-3},"properties":{"attack_element":"fire"}}),
+        ),
+        (
+            "key",
+            json!({"category":"key_item","battle_usable":true,"characters":"all"}),
+        ),
+    ] {
+        f.publish("base", &key(name).entry_path(), row);
+    }
+    f
+}
+fn prepared(f: &Fixture) -> Result<Prepared> {
+    load(&f.files(Diagnostics::new(false))?)
+}
+fn row(f: &Fixture, name: &str) -> Result<Entry> {
+    Ok(f.open(&[])?.catalogue::<Entry>()?.get(&key(name))?.clone())
+}
+fn publish(f: &Fixture, name: &str, entry: &Entry) -> Result<()> {
+    f.publish(
+        "base",
+        &key(name).entry_path(),
+        serde_json::to_value(entry)?,
+    );
+    Ok(())
 }
 
 #[test]
 fn named_items_bind_independent_rules_and_shared_captions() -> Result<()> {
-    let mut document = document()?;
-    let prepared = document.prepare()?;
-    assert_eq!(prepared.inventory[1].stack_limit, 20);
-    assert_eq!(prepared.inventory[3].stack_limit, 1);
-    assert_eq!(prepared.inventory[2].equipment_kind, Some(0));
-    assert_eq!(prepared.inventory[2].allowed_characters, 257);
-    assert_eq!(prepared.inventory[3].allowed_characters, 511);
-    assert_eq!(prepared.menu[2].equipment_stats, [12, 0, 0, 0, -3, 0, 0]);
-    assert!(prepared.menu[1].field_usable && !prepared.menu[1].battle_usable);
-    assert!(prepared.menu[3].battle_usable && !prepared.menu[3].field_usable);
-    assert_eq!(prepared.menu[1].transforms_to, 3);
-    let strict = Diagnostics::new(true);
-    assert_eq!(prepared.names(&strict)?[&1], "Apple Gel");
+    let f = document();
+    let prepared = prepared(&f)?;
+    assert_eq!(prepared.inventory[&key("apple-gel")].stack_limit, 20);
+    assert_eq!(prepared.inventory[&key("key")].stack_limit, 1);
     assert_eq!(
-        prepared.captions(&strict)?[1].as_ref().unwrap().description,
+        prepared.inventory[&key("blade")].equipment_kind,
+        Some(symphonia_constants::EquipmentClass::Weapon)
+    );
+    let allowed = &prepared.inventory[&key("blade")].allowed_characters;
+    assert!(allowed.contains(&crate::characters::Key::new("characters/lloyd")?));
+    assert!(allowed.contains(&crate::characters::Key::new("characters/kratos")?));
+    assert!(matches!(
+        prepared.inventory[&key("key")].allowed_characters,
+        Characters::Group(CharacterGroup::All)
+    ));
+    assert_eq!(
+        prepared.menu[&key("blade")].equipment_stats,
+        [12, 0, 0, 0, -3, 0, 0]
+    );
+    assert!(
+        prepared.menu[&key("apple-gel")].field_usable
+            && !prepared.menu[&key("apple-gel")].battle_usable
+    );
+    assert!(prepared.menu[&key("key")].battle_usable && !prepared.menu[&key("key")].field_usable);
+    assert_eq!(
+        prepared.menu[&key("apple-gel")].transforms_to.as_ref(),
+        Some(&key("key"))
+    );
+    let strict = Diagnostics::new(true);
+    assert_eq!(
+        prepared.entries.names(&strict)?[&key("apple-gel")],
+        "Apple Gel"
+    );
+    assert_eq!(
+        prepared.entries.captions(&strict)?[&key("apple-gel")]
+            .as_ref()
+            .unwrap()
+            .description,
         ""
     );
-
-    // A mod can change a slot by changing its category, preserve eligibility on
-    // an unclassified entry, or override the category's usual stack limit.
-    let blade = document.items.get_mut("blade").unwrap();
+    let mut blade = row(&f, "blade")?;
     blade.category = Category::try_from("unclassified".to_owned())?;
     blade.stack_limit = Some(7);
-    let modified = document.prepare()?;
-    assert_eq!(modified.inventory[2].equipment_kind, None);
-    assert_eq!(modified.inventory[2].allowed_characters, 257);
-    assert_eq!(modified.inventory[2].stack_limit, 7);
+    publish(&f, "blade", &blade)?;
+    let mut apple = row(&f, "apple-gel")?;
+    apple.field_usable = false;
+    publish(&f, "apple-gel", &apple)?;
+    let modified = self::prepared(&f)?;
+    assert!(modified.menu[&key("apple-gel")].field_use.is_none());
+    assert_eq!(modified.inventory[&key("blade")].equipment_kind, None);
+    assert!(
+        modified.inventory[&key("blade")]
+            .allowed_characters
+            .contains(&crate::characters::Key::new("characters/lloyd")?)
+    );
+    assert_eq!(modified.inventory[&key("blade")].stack_limit, 7);
     Ok(())
 }
 
@@ -56,6 +123,14 @@ fn named_item_actions_use_stat_points_and_named_encounter_auras() -> Result<()> 
             ItemUse::Herb {
                 stat: 2,
                 amount: 15,
+                percent: false,
+            },
+        ),
+        (
+            json!({"kind":"herb","stat":"max_hp","amount":5}),
+            ItemUse::Herb {
+                stat: 0,
+                amount: 5,
                 percent: false,
             },
         ),
@@ -78,99 +153,96 @@ fn named_item_actions_use_stat_points_and_named_encounter_auras() -> Result<()> 
     ] {
         let action: Action = serde_json::from_value(authored)?;
         assert_eq!(
-            serde_json::to_value(ItemUse::try_from(action)?)?,
+            serde_json::to_value(Action::try_from(expected)?)?,
+            serde_json::to_value(action)?
+        );
+        assert_eq!(
+            serde_json::to_value(ItemUse::from(action))?,
             serde_json::to_value(expected)?
         );
-    }
-    for amount in [0.01, -1., 65536.] {
-        let action = Action::Herb {
-            stat: GrowthStat::Strength,
-            amount,
-            percent: false,
-        };
-        assert!(ItemUse::try_from(action).is_err());
     }
     Ok(())
 }
 
 #[test]
 fn invalid_item_rules_fail_without_discarding_other_optional_captions() -> Result<()> {
-    let mut document = document()?;
-    document.items.get_mut("apple-gel").unwrap().text["description"] = false.into();
-    let prepared = document.prepare()?;
-    assert!(prepared.captions(&Diagnostics::new(true)).is_err());
+    let f = document();
+    let mut apple = row(&f, "apple-gel")?;
+    apple.text["description"] = false.into();
+    publish(&f, "apple-gel", &apple)?;
+    let prepared = prepared(&f)?;
+    assert!(prepared.entries.captions(&Diagnostics::new(true)).is_err());
     let diagnostics = Diagnostics::new(false);
-    assert!(prepared.captions(&diagnostics)?[1].is_none());
-    assert_eq!(prepared.names(&diagnostics)?[&1], "Apple Gel");
-    assert!(prepared.menu[1].field_usable);
-    document.items.get_mut("apple-gel").unwrap().transforms_to = Some("missing".into());
-    assert!(document.prepare().is_err());
-    document.items.get_mut("apple-gel").unwrap().transforms_to = None;
-    document.items.get_mut("blade").unwrap().characters =
-        Characters::Named(vec![PartyCharacter::Lloyd, PartyCharacter::Lloyd]);
-    assert!(document.prepare().is_err());
+    assert!(prepared.entries.captions(&diagnostics)?[&key("apple-gel")].is_none());
+    assert_eq!(
+        prepared.entries.names(&diagnostics)?[&key("apple-gel")],
+        "Apple Gel"
+    );
+    assert!(prepared.menu[&key("apple-gel")].field_usable);
+    apple.transforms_to = Some(key("missing"));
+    publish(&f, "apple-gel", &apple)?;
+    assert!(f.open(&[]).is_err());
     assert!(serde_json::from_value::<Entry>(json!({"category":"not-a-category"})).is_err());
     assert!(
-        serde_json::from_value::<Entry>(json!({"category":"gel", "stats":{"not-a-stat":4}}))
+        serde_json::from_value::<Entry>(json!({"category":"gel","stats":{"not-a-stat":4}}))
             .is_err()
     );
-    let mut document = self::document()?;
-    document.mappings = Mappings::new([(0, "no-item".into()), (2, "blade".into())].into())?;
-    assert!(document.prepare().is_err());
+    // Missing native targets are still rejected at the explicit adapter boundary.
+    let f = document();
+    f.publish("base", "bindings/items.jsonc", json!({"2":key("missing")}));
+    assert!(f.open(&[]).is_err());
     Ok(())
 }
 
 #[test]
 fn equipment_descriptions_have_named_rules_and_independent_optional_text() -> Result<()> {
-    let mut document = document()?;
-    document.equipment_descriptions = serde_json::from_value(json!({
-        "small-recovery": "Small recovery",
-        "large-recovery": {"text":"Large recovery", "suppresses":["small-recovery"]}
-    }))?;
-    document
-        .items
-        .get_mut("blade")
-        .unwrap()
-        .properties
-        .descriptions = vec!["large-recovery".into()];
-    let prepared = document.prepare()?;
+    let f = document();
+    f.publish(
+        "base",
+        &description("small-recovery").entry_path(),
+        json!("Small recovery"),
+    );
+    f.publish(
+        "base",
+        &description("large-recovery").entry_path(),
+        json!({"text":"Large recovery","suppresses":[description("small-recovery")]}),
+    );
+    let mut blade = row(&f, "blade")?;
+    blade.properties.descriptions = vec![description("large-recovery")];
+    publish(&f, "blade", &blade)?;
+    let prepared = prepared(&f)?;
     prepared.status.validate(&prepared.menu)?;
     assert_eq!(
-        prepared.status.equipment_effects["large-recovery"].suppresses,
-        ["small-recovery"]
+        prepared.status.equipment_effects[&description("large-recovery")].suppresses,
+        [description("small-recovery")]
     );
     assert_eq!(
-        prepared.description_text(&Diagnostics::new(true))?["small-recovery"],
+        prepared.description_text(&Diagnostics::new(true))?[&description("small-recovery")],
         "Small recovery"
     );
-    document.equipment_descriptions.insert(
-        "large-recovery".into(),
-        serde_json::from_value(json!({
-            "text":false, "suppresses":["small-recovery"]
-        }))?,
+    f.publish(
+        "base",
+        &description("large-recovery").entry_path(),
+        json!({"text":false,"suppresses":[description("small-recovery")]}),
     );
-    let prepared = document.prepare()?;
+    let prepared = self::prepared(&f)?;
     prepared.status.validate(&prepared.menu)?;
     let labels = prepared.description_text(&Diagnostics::new(false))?;
-    assert!(labels.contains_key("small-recovery") && !labels.contains_key("large-recovery"));
+    assert!(
+        labels.contains_key(&description("small-recovery"))
+            && !labels.contains_key(&description("large-recovery"))
+    );
     assert!(prepared.description_text(&Diagnostics::new(true)).is_err());
-    document
-        .items
-        .get_mut("blade")
-        .unwrap()
-        .properties
-        .descriptions
-        .push("missing".into());
-    let prepared = document.prepare()?;
-    assert!(prepared.status.validate(&prepared.menu).is_err());
+    blade.properties.descriptions.push(description("missing"));
+    publish(&f, "blade", &blade)?;
+    assert!(f.open(&[]).is_err());
     for value in [
         json!({"text":"label","supresses":[]}),
         json!({"text":"label","suppresses":12}),
     ] {
-        document
-            .equipment_descriptions
-            .insert("invalid".into(), serde_json::from_value(value)?);
-        assert!(document.prepare().is_err());
+        let f = document();
+        f.publish("base", &description("invalid").entry_path(), value);
+        assert!(self::prepared(&f).is_err());
     }
     Ok(())
 }

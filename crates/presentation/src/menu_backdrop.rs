@@ -123,7 +123,7 @@ struct Backdrop {
     capture: Capture,
     material: Handle<Material>,
     held: bool,
-    field: Option<(u32, u32)>,
+    field: Option<(resonance_content::field::document::Key, u32)>,
 }
 
 pub(super) fn install(app: &mut App) {
@@ -194,7 +194,7 @@ fn sync(
         .as_ref()
         .filter(|s| s.is_field())
         .map(|s| s.field());
-    let identity = field.map(|f| (f.map_id, f.events.tick()));
+    let identity = field.map(|f| (f.field.clone(), f.events.tick()));
     // Closing has one fully transparent pose before field simulation resumes.
     let held = field.is_some_and(|f| f.menu_is_open())
         || backdrop.held && identity.is_some() && identity == backdrop.field;

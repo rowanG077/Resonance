@@ -42,7 +42,9 @@ impl Decodable for MovieAudio {
 pub(super) struct Playback {
     pub active: bool,
     pub completed_naturally: bool,
-    pub resource: Option<u32>,
+    pub resource: Option<u32>, // original provenance only
+    pub key: Option<resonance_content::movie::Key>,
+    pub subtitles: Vec<resonance_content::font::SubtitleCue>,
     pub asset: Option<Format>,
     pub final_frame: Option<u32>,
     pub presented_frame: Option<u32>,
@@ -69,20 +71,45 @@ pub(super) struct Playback {
 /// Bounded decoder startup, performed by the field worker before activation.
 /// The decoder blocks on its own bounded queue until the script plays it.
 pub(super) struct Prepared {
+    pub key: resonance_content::movie::Key,
+    subtitles: Vec<resonance_content::font::SubtitleCue>,
     decoder: MovieDecoder,
     events: VecDeque<MovieEvent>,
 }
 impl Prepared {
     pub(super) fn capture(
         snapshot: &mut resonance_content::library::Snapshot,
-        id: u32,
+        key: &resonance_content::movie::Key,
         cancelled: impl Fn() -> bool,
     ) -> Result<Self> {
+        use resonance_content::{movie::Definition, resources::Resource};
         ensure!(!cancelled(), "movie preparation cancelled");
-        Self::prepare(MovieDecoder::load(snapshot, id)?, cancelled)
+        let definition: Definition = snapshot.capture_resource(key)?;
+        definition.validate()?;
+        let subtitles = definition.subtitles.map_or_else(Vec::new, |s| s.cues);
+        if !subtitles.is_empty() {
+            let namespace = snapshot.library().clone();
+            let mut resources = crate::new_game::ScriptResources::new(&namespace, None, |path| {
+                snapshot.read(path, resonance_content::preparation::ASSET_LIMIT)
+            });
+            for line in subtitles.iter().flat_map(|cue| &cue.lines) {
+                resonance_game::authored::Resources::message(&mut resources, &line.text)?;
+            }
+        }
+        Self::prepare(
+            key.clone(),
+            subtitles,
+            MovieDecoder::load(snapshot, key)?,
+            cancelled,
+        )
     }
 
-    fn prepare(decoder: MovieDecoder, cancelled: impl Fn() -> bool) -> Result<Self> {
+    fn prepare(
+        key: resonance_content::movie::Key,
+        subtitles: Vec<resonance_content::font::SubtitleCue>,
+        decoder: MovieDecoder,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self> {
         let format = decoder.format();
         let mut events = VecDeque::new();
         let (mut video, mut audio, mut chunks) = (0, 0, 0);
@@ -118,7 +145,12 @@ impl Prepared {
             }
             std::thread::sleep(Duration::from_millis(1));
         }
-        Ok(Self { decoder, events })
+        Ok(Self {
+            key,
+            subtitles,
+            decoder,
+            events,
+        })
     }
 }
 
@@ -146,7 +178,7 @@ impl Playback {
     /// audio queues belong to this playback; the token belongs to the scene.
     pub(super) fn start_script_movie(
         &mut self,
-        resource: u32,
+        original: Option<u32>,
         prepared: Prepared,
         completion: resonance_events::Operation,
         images: &mut Assets<Image>,
@@ -161,7 +193,9 @@ impl Playback {
         let texture = images.add(surface_image(asset.width, asset.height));
         *self = Self {
             active: true,
-            resource: Some(resource),
+            resource: original,
+            key: Some(prepared.key),
+            subtitles: prepared.subtitles,
             asset: Some(asset),
             decoder: Some(prepared.decoder),
             pending_events: prepared.events,
@@ -184,11 +218,19 @@ impl Playback {
             return Ok(Self::default());
         }
         let mut snapshot = library.snapshot();
-        let decoder = MovieDecoder::load(&mut snapshot, 0).context("prepare opening movie")?;
+        let key = library.document::<resonance_content::resources::NativeBindings<resonance_content::movie::Definition>>(
+            resonance_content::movie::BINDINGS,
+        )?.target(0)?.clone();
+        let prepared =
+            Prepared::capture(&mut snapshot, &key, || false).context("prepare opening movie")?;
+        let decoder = prepared.decoder;
         let asset = decoder.format();
         Ok(Self {
             active: true,
             resource: Some(0),
+            key: Some(key),
+            subtitles: prepared.subtitles,
+            pending_events: prepared.events,
             asset: Some(asset),
             decoder: Some(decoder),
             ..Default::default()
@@ -391,6 +433,14 @@ pub(super) fn update(
                 .as_ref()
                 .map(|preferences| &preferences.settings)
         });
+    if movie
+        .completion
+        .as_ref()
+        .is_some_and(|operation| !operation.is_pending())
+    {
+        movie.finish(&mut commands, &mut pending);
+        return;
+    }
     if let Err(error) = advance(
         &mut movie,
         &mut commands,

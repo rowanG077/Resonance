@@ -1,7 +1,7 @@
 //! Scene events sample the prepared battle artwork without changing combat playback.
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_battle::{
-    Actor, ActorId, Battle, BattleFrame, Character, ModelDefinition, ModelSample, ModelSampler,
+    Actor, ActorId, Battle, BattleFrame, ModelDefinition, ModelSample, ModelSampler,
 };
 use resonance_content::{battle_event::Scene, model_preview::PreviewPart, prepared::Files};
 use resonance_events::{Face, animation::AnimationSource};
@@ -47,7 +47,7 @@ impl State {
         files: &Files,
         scenes: &[Arc<Scene>],
         core: &Battle,
-        characters: &[Character],
+        characters: &[resonance_content::characters::Key],
         render: &mut Vec<RenderModel>,
     ) -> Result<Self> {
         let frame = core.snapshot();
@@ -58,10 +58,24 @@ impl State {
             .position(|actor| actor.side == resonance_battle::Side::Enemy)
             .context("battle event has no enemy actor")?;
         let mut actors = Vec::new();
-        for alias in characters
+        let aliases = characters
+            .iter()
+            .map(|owner| {
+                let aliases = scenes
+                    .iter()
+                    .flat_map(|scene| &scene.party_actors)
+                    .filter_map(|(alias, key)| (key == owner).then_some(*alias))
+                    .collect::<BTreeSet<_>>();
+                ensure!(
+                    aliases.len() == 1,
+                    "battle event owner {owner} requires one explicit actor alias"
+                );
+                Ok(*aliases.first().unwrap())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        for alias in aliases
             .iter()
             .copied()
-            .map(|character| character as i32)
             .chain([BOSS_ALIAS].into_iter().chain(SOLDIER_ALIASES))
         {
             let resource = if SOLDIER_ALIASES.contains(&alias) {
@@ -78,9 +92,9 @@ impl State {
             } else if alias == BOSS_ALIAS {
                 boss
             } else {
-                characters
+                aliases
                     .iter()
-                    .position(|&character| character as i32 == alias)
+                    .position(|&selected| selected == alias)
                     .context("event character is not in the battle")?
             };
             let id = ActorId::from_index(slot)?;
@@ -166,6 +180,7 @@ impl State {
                     active_expression: [0; 4],
                     forced_eye_frame: None,
                     blinks: vec![],
+                    weapon_fallbacks: Default::default(),
                     weapons: vec![],
                     shadow: None,
                     suppress_root_translation: [false; 3],
@@ -327,7 +342,7 @@ impl State {
                 continue;
             };
             ensure!(
-                source.resource == actor.resource,
+                source.resource == Some(actor.resource),
                 "battle event actor changed resource"
             );
             let pose = &mut frame.actors[actor.id.index()];
@@ -407,7 +422,7 @@ impl State {
                 source.tint[2],
                 source.opacity,
             ];
-            model.texture_layers[0] = events.eye_frame(source);
+            model.texture_layers[0] = events.eye_frame(source)?;
             model.texture_layers[1] = match source.appearance.mouth {
                 Some(Face::Frame(frame)) => frame,
                 _ if self.talking.contains_key(&actor.alias) => {

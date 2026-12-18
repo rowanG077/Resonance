@@ -5,34 +5,68 @@ use bevy::ecs::system::RunSystemOnce;
 #[ignore = "requires RESONANCE_TEST_ASSETS; exercises failed costume loading without a GPU"]
 fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Result<()> {
     let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
-    let mut package = crate::new_game::FieldPackage::prepare_with_diagnostics(
-        Path::new(&root),
-        332,
+    let library = resonance_content::library::Library::open(Path::new(&root), &[])?;
+    let field = library.native_key::<resonance_content::field::document::Definition>(332)?;
+    let mut package = crate::new_game::FieldPackage::capture(
+        &library,
+        &field,
         &mut Default::default(),
         || false,
         resonance_content::diagnostics::Diagnostics::default(),
     )?;
     let checkpoint = crate::test_support::field_checkpoint(&package.files)?;
-    let mut costume = package
-        .assets
-        .actors
-        .iter()
-        .find(|actor| actor.resource == 1)
-        .context("default character missing")?
-        .clone();
-    let resource = resonance_content::appearance::costume_resource(1, 99);
-    costume.resource = resource;
-    for part in &mut costume.parts {
+    let owner = library.native_key::<resonance_content::characters::Entry>(1)?;
+    let costumes = library.document::<BTreeMap<
+        resonance_content::characters::Key,
+        resonance_content::resources::NativeBindings<resonance_content::costumes::Entry>,
+    >>("bindings/costumes.jsonc")?;
+    let costume = costumes
+        .get(&owner)
+        .context("native character costumes missing")?
+        .target(1)?;
+    let model = library
+        .catalogue::<resonance_content::costumes::Entry>()?
+        .get(costume)?
+        .field
+        .as_ref()
+        .context("alternate field model missing")?;
+    let resource = u32::try_from(
+        library
+            .catalogue::<resonance_content::field::document::Model>()?
+            .resolve(model)?,
+    )?;
+    let mut snapshot = library.snapshot_with(&package.files)?;
+    let mut actors = resonance_content::field::document::Actors::capture_resource(
+        &mut snapshot,
+        &mut package.assets,
+        &resonance_content::field::document::ResourceSelection::Model {
+            model: model.clone(),
+            binding: None,
+        },
+        &|| false,
+    )?;
+    // Corrupt an already captured model to exercise renderer failure retirement,
+    // independently of the selected-resource worker's strict source validation.
+    for part in actors.iter_mut().flat_map(|actor| &mut actor.parts) {
         part.mesh = "missing-costume.glb".into();
     }
-    package.assets.actors.push(costume);
+    package
+        .assets
+        .actors
+        .retain(|actor| actor.resource != resource);
+    package.assets.actors.extend(actors);
+    package.files = Arc::new(resonance_content::prepared::Files::from_snapshot(
+        snapshot,
+        || false,
+        resonance_content::diagnostics::Diagnostics::default(),
+    )?);
     let mut session =
         crate::new_game::Session::load_prepared(Arc::new(package), Some(checkpoint), None)?;
-    session.events_mut().world.actors.clear();
-    session
-        .events_mut()
-        .world
-        .insert_actor(1, resonance_events::Actor::new(resource, [0.; 3]));
+    // The test app has no GLTF loader. Only request the deliberately broken model.
+    let world = &mut session.events_mut().world;
+    world.party = None;
+    world.actors.clear();
+    world.insert_actor(1, resonance_events::Actor::new(resource, [0.; 3]));
 
     let mut app = App::new();
     app.add_plugins((MinimalPlugins, AssetPlugin::default()))
@@ -46,10 +80,7 @@ fn failed_costume_loading_recovers_once_instead_of_resetting_readiness() -> Resu
         .insert_resource(crate::diagnostics::Diagnostics(
             resonance_content::diagnostics::Diagnostics::default(),
         ));
-    let mut art = prepared_test_art(
-        session.field_assets(),
-        app.world().resource::<AssetServer>(),
-    );
+    let mut art = prepared_live_test_art(&session, app.world().resource::<AssetServer>());
     art.unlit = true;
     art.disabled_shadows = true;
     app.insert_resource(art)
@@ -100,9 +131,19 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
         PathBuf::from,
     );
     let library = resonance_content::library::Library::open(&root, &[])?;
-    let (_, manifest) =
-        resonance_content::field::document::capture_scene(&mut library.snapshot(), 7, || false)?;
-    let mut field = FieldSession::new(&fs::read(root.join(&manifest.script))?, vec![], &manifest)?;
+    let key = library.native_key::<resonance_content::field::document::Definition>(7)?;
+    let package = super::super::new_game::FieldPackage::prepare(
+        &root,
+        &key,
+        &mut Default::default(),
+        || false,
+    )?;
+    let manifest = &package.assets;
+    let progress = crate::test_support::field_checkpoint(&package.files)?.progress;
+    let mut field = package.enter(resonance_game::field::FieldEntry {
+        persistent: progress.into_state(&package.data)?,
+        ..Default::default()
+    })?;
     field.events.world.actors.clear();
     for id in [1, 2] {
         let mut actor = resonance_events::Actor::new(0, [0.; 3]);
@@ -119,7 +160,7 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
             ..Default::default()
         },
     ))
-    .register_asset_loader(bevy::image::ImageLoader::new(
+    .register_asset_loader(crate::texture::Loader(
         bevy::image::CompressedImageFormats::NONE,
     ))
     .init_asset::<Image>()
@@ -130,7 +171,7 @@ fn battle_return_removes_actor_rendering_before_resuming_animation() -> Result<(
     .init_resource::<Applied>()
     .init_resource::<crate::loading::Resident>()
     .insert_resource(Session(field));
-    let mut art = prepared_test_art(&manifest, app.world().resource::<AssetServer>());
+    let mut art = prepared_test_art(manifest, app.world().resource::<AssetServer>());
     let mut roots = Vec::new();
     for id in [1, 2] {
         let entity = app

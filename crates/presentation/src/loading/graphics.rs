@@ -2,7 +2,6 @@
 use super::*;
 use crate::field_view::Part;
 use crate::gpu_prepare as gpu;
-use bevy::image::ImageLoaderSettings;
 use resonance_game::battle::encounter::CommonModelKind;
 use std::collections::HashSet;
 
@@ -50,14 +49,7 @@ pub(super) fn begin(world: &mut World, common: &startup::Common) -> Result<()> {
                 .flat_map(|tile| tile.parts.iter()),
         );
         let visuals = &definition.visuals;
-        parts.extend(visuals.actors.values().flatten());
-        parts.extend(
-            visuals
-                .markers
-                .iter()
-                .flat_map(|world| world.values().flatten()),
-        );
-        parts.extend(visuals.skies.iter().flatten());
+        parts.extend(visuals.models.values().flatten());
         parts.extend(
             visuals
                 .cinematics
@@ -126,13 +118,7 @@ impl Batch {
             .collect();
         let images = textures
             .into_iter()
-            .map(|path| {
-                server
-                    .load_builder()
-                    .with_guard(loads.ticket())
-                    .with_settings(|settings: &mut ImageLoaderSettings| settings.is_srgb = false)
-                    .load(path)
-            })
+            .map(|path| server.load_builder().with_guard(loads.ticket()).load(path))
             .collect();
         let uploads = Arc::new(Mutex::new(gpu::Report::default()));
         world.resource::<crate::gpu_prepare::Registry>().watch(

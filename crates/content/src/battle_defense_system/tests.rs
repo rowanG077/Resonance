@@ -81,14 +81,8 @@ fn composition_rejects_ambiguous_members_and_invalid_bindings() -> Result<()> {
         change(&mut invalid);
         assert!(invalid.validate().is_err(), "accepted {invalid:?}");
     }
-    let mut incomplete =
-        serde_json::to_value(crate::battle_rules::DefenseSystem::from_definition(
-            valid,
-            &crate::library::Mappings::new(
-                (11..=14).map(|id| (id, format!("enemy-{id}"))).collect(),
-            )?,
-        )?)?;
+    let mut incomplete = serde_json::to_value(valid)?;
     incomplete.as_object_mut().unwrap().remove("deployment");
-    assert!(serde_json::from_value::<crate::battle_rules::DefenseSystem>(incomplete).is_err());
+    assert!(serde_json::from_value::<Definition>(incomplete).is_err());
     Ok(())
 }

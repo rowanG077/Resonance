@@ -53,7 +53,7 @@ impl Device {
                     && r.max_sample_rate() >= rate
             })
             .max_by_key(|r| r.sample_format() == SampleFormat::F32);
-        let supported = range.map_or(default.clone(), |r| r.with_sample_rate(rate));
+        let supported = range.map_or(default, |r| r.with_sample_rate(rate));
         let requested = match supported.buffer_size() {
             cpal::SupportedBufferSize::Range { min, max } => Some(period.clamp(*min, *max)),
             cpal::SupportedBufferSize::Unknown => None,

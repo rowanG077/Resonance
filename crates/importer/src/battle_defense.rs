@@ -1,6 +1,6 @@
 //! Defense System controller values from the native REL and one maintained recipe.
 use crate::rel::Rel;
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use resonance_content::battle_defense_system::{
     Definition, Deployment, FixedMember, Messages, RepairCycle,
 };
@@ -21,14 +21,11 @@ const REPAIR: RepairCycle = RepairCycle {
 const ARM_JOINTS: [&str; 4] = ["PA00_Arm_R", "PA01_Arm_R", "PA02_Arm_L", "PA03_Arm_L"];
 const CAMERA_YAW_LIMITS: [f32; 2] = [102., 256.];
 
-fn name(id: MonsterId) -> Result<String> {
-    Ok(id
-        .resource_name()
-        .context("Defense System member has no name")?
-        .into())
+fn name(id: MonsterId) -> Result<resonance_content::battle_enemy::document::Key> {
+    crate::battle_enemy_mappings::source_key(u16::from(id.raw()))
 }
 
-fn source(root: &Path) -> Result<Definition<String>> {
+fn source(root: &Path) -> Result<Definition<resonance_content::battle_enemy::document::Key, u16>> {
     let module = Rel::read(fs::read(root.join("disc1/files/US_r_Top2Btl.rel"))?)?;
     let float = |offset| -> Result<f32> {
         let value = f32::from_bits(crate::dol::u32(module.slice(4, offset, 4)?, 0)?);
@@ -76,9 +73,9 @@ fn source(root: &Path) -> Result<Definition<String>> {
     Ok(definition)
 }
 
-pub fn cook_battle_defense(root: &Path, library: &Path) -> Result<()> {
-    let definition = source(root)?;
-    let output = library.join("battle/defense-system.json");
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
+    let definition = source(root)?.try_map(Ok, crate::audio_effects::source_key)?;
+    let output = library.join("battle/defense-system.jsonc");
     crate::output::json(&output, &definition)?;
     Ok(())
 }

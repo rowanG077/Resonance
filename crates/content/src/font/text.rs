@@ -1,11 +1,13 @@
 //! Literal system prose uses the same named color controls as dialogue.
 use super::TextSpan;
+use crate::text::{Document, Part, append, serialize_parts};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, symphonia_script::AssetSchema)]
+#[asset_schema(as = "Document<Control>")]
 pub struct SystemText(pub Vec<TextSpan>);
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 enum Color {
     White,
@@ -26,22 +28,10 @@ const COLORS: [Color; 7] = [
     Color::Yellow,
 ];
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct Control {
     color: Color,
-}
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Part {
-    Text(String),
-    Control(Control),
-}
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Document {
-    Text(String),
-    Parts(Vec<Part>),
 }
 
 impl Serialize for SystemText {
@@ -55,32 +45,15 @@ impl Serialize for SystemText {
                 let name = COLORS[usize::from(color)];
                 parts.push(Part::Control(Control { color: name }));
             }
-            if let Some(Part::Text(text)) = parts.last_mut() {
-                text.push_str(&span.text);
-            } else if !span.text.is_empty() {
-                parts.push(Part::Text(span.text.clone()));
-            }
+            append(&mut parts, &span.text);
         }
-        let document = if parts.is_empty() {
-            Document::Text(String::new())
-        } else if parts.len() == 1 && matches!(parts[0], Part::Text(_)) {
-            let Part::Text(text) = parts.pop().unwrap() else {
-                unreachable!()
-            };
-            Document::Text(text)
-        } else {
-            Document::Parts(parts)
-        };
-        document.serialize(serializer)
+        serialize_parts(&parts, serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for SystemText {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let parts = match Document::deserialize(deserializer)? {
-            Document::Text(text) => vec![Part::Text(text)],
-            Document::Parts(parts) => parts,
-        };
+        let parts = Document::<Control>::deserialize(deserializer)?.into_parts();
         let mut spans: Vec<TextSpan> = Vec::new();
         let mut color = 0;
         for part in parts {

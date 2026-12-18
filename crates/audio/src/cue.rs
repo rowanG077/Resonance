@@ -201,7 +201,10 @@ mod tests {
                 let output = render_signal(signal_cue(mode, key, pcm.clone(), vec![]));
                 let filter_span = 4 * output_period / PERIOD;
                 let source_end = pcm.len() * output_period / PERIOD;
-                for window in output[filter_span..source_end - filter_span].chunks_exact(1024) {
+                for window in output[filter_span..source_end - filter_span]
+                    .as_chunks::<1024>()
+                    .0
+                {
                     let (mut energy, mut sine, mut cosine) = (0., 0., 0.);
                     for (frame, sample) in window.iter().enumerate() {
                         assert_eq!(sample[0], sample[1]);

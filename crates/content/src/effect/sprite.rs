@@ -1,35 +1,36 @@
-pub const GLOW_SPRITE: u16 = 0;
-pub const SMOKE_SPRITE: u16 = 1;
-pub const STATION_GLOW_SPRITE: u16 = 4;
-pub const CAMERA_DISC_SPRITE: u16 = 5;
-pub const WORLD_GLOW_SPRITE: u16 = 6;
-pub const STAR_SPRITE: u16 = 7;
-pub const SPINNING_STAR_SPRITE: u16 = 8;
-pub const ORB_SPRITE: u16 = 10;
-pub const FLAME_SPRITE: u16 = 11;
-pub const TRAIL_GLOW_SPRITE: u16 = 12;
-pub const BURST_SPRITE: u16 = 13;
-pub const ELECTRIC_ARC_SPRITE: u16 = 14;
-pub const SWIRL_SPRITE: u16 = 18;
-pub const SPARKLE_CLUSTER_SPRITE: u16 = 21;
-pub const STATION_HALO_SPRITE: u16 = 22;
-pub const STREAK_SPRITE: u16 = 23;
-pub const RING_SPRITE: u16 = 41;
-pub const ELECTRIC_SPARK_SPRITE: u16 = 42;
+pub const GLOW_SPRITE: u16 = ParticleRecipe::Glow.raw();
+pub const SMOKE_SPRITE: u16 = ParticleRecipe::Smoke.raw();
+pub const STATION_GLOW_SPRITE: u16 = ParticleRecipe::StationGlow.raw();
+pub const CAMERA_DISC_SPRITE: u16 = ParticleRecipe::CameraDisc.raw();
+pub const WORLD_GLOW_SPRITE: u16 = ParticleRecipe::WorldGlow.raw();
+pub const STAR_SPRITE: u16 = ParticleRecipe::Star.raw();
+pub const SPINNING_STAR_SPRITE: u16 = ParticleRecipe::SpinningStar.raw();
+pub const ORB_SPRITE: u16 = ParticleRecipe::Orb.raw();
+pub const FLAME_SPRITE: u16 = ParticleRecipe::Flame.raw();
+pub const TRAIL_GLOW_SPRITE: u16 = ParticleRecipe::TrailGlow.raw();
+pub const BURST_SPRITE: u16 = ParticleRecipe::Burst.raw();
+pub const ELECTRIC_ARC_SPRITE: u16 = ParticleRecipe::ElectricArc.raw();
+pub const SWIRL_SPRITE: u16 = ParticleRecipe::Swirl.raw();
+pub const SPARKLE_CLUSTER_SPRITE: u16 = ParticleRecipe::SparkleCluster.raw();
+pub const STATION_HALO_SPRITE: u16 = ParticleRecipe::StationHalo.raw();
+pub const STREAK_SPRITE: u16 = ParticleRecipe::Streak.raw();
+pub const RING_SPRITE: u16 = ParticleRecipe::Ring.raw();
+pub const ELECTRIC_SPARK_SPRITE: u16 = ParticleRecipe::ElectricSpark.raw();
 pub const RISING_LIGHT_SPRITE: u16 = 44;
 pub const DEBRIS_SPRITES: [u16; 3] = [52, 53, 54];
 pub const SEAL_STAR_SPRITE: u16 = 68;
-pub const SEAL_SPARK_SPRITE: u16 = 69;
-pub const SQUARE_GLOW_SPRITE: u16 = 70;
-pub const LIGHTNING_BOLT_SPRITE: u16 = 74;
+pub const SEAL_SPARK_SPRITE: u16 = ParticleRecipe::SealSpark.raw();
+pub const SQUARE_GLOW_SPRITE: u16 = ParticleRecipe::SquareGlow.raw();
+pub const LIGHTNING_BOLT_SPRITE: u16 = ParticleRecipe::LightningBolt.raw();
 pub const PLANE_LIGHT_SPRITES: [u16; 4] = [75, 76, 77, 78];
-pub const FLAME_PLUME_SPRITE: u16 = 80;
+pub const FLAME_PLUME_SPRITE: u16 = ParticleRecipe::FlamePlume.raw();
 pub const CYLINDER_RAY_SPRITE: u16 = 82;
 pub const LIGHT_SHEET_SPRITE: u16 = 95;
 pub const COOKING_CLOUDS: std::ops::RangeInclusive<u16> = 501..=505;
 
 /// These are engine drawing roles, selected by the scenario effect protocol.
 /// Their names belong in the editable definitions; numeric dispatch stays here.
+use symphonia_constants::ParticleRecipe;
 const NAMES: [(&str, u16); 33] = [
     ("glow", GLOW_SPRITE),
     ("smoke", SMOKE_SPRITE),
@@ -80,6 +81,33 @@ pub(super) mod named {
     use serde::{Deserialize, Deserializer, Serialize, Serializer, ser::SerializeMap};
     use std::collections::BTreeMap;
 
+    use symphonia_script::schema::{AssetSchema, Graph, TypeId};
+
+    #[derive(Eq, Ord, PartialEq, PartialOrd, Deserialize)]
+    #[serde(try_from = "String")]
+    struct Role(u16);
+
+    impl TryFrom<String> for Role {
+        type Error = String;
+        fn try_from(name: String) -> Result<Self, Self::Error> {
+            super::NAMES
+                .iter()
+                .find_map(|&(label, id)| (name == label).then_some(Self(id)))
+                .ok_or_else(|| format!("unknown field sprite role {name}"))
+        }
+    }
+    impl AssetSchema for Role {
+        fn register(graph: &mut Graph) -> TypeId {
+            graph.unit_enum::<Self>(super::NAMES.iter().map(|&(name, _)| name))
+        }
+    }
+
+    pub struct Wire;
+    impl<V: AssetSchema> symphonia_script::schema::Wire<BTreeMap<u16, V>> for Wire {
+        fn register(graph: &mut Graph) -> TypeId {
+            graph.register::<BTreeMap<Role, V>>()
+        }
+    }
     pub fn serialize<S: Serializer, V: Serialize>(
         values: &BTreeMap<u16, V>,
         serializer: S,
@@ -97,18 +125,10 @@ pub(super) mod named {
     pub fn deserialize<'de, D: Deserializer<'de>, V: Deserialize<'de>>(
         deserializer: D,
     ) -> Result<BTreeMap<u16, V>, D::Error> {
-        BTreeMap::<String, V>::deserialize(deserializer)?
+        Ok(BTreeMap::<Role, V>::deserialize(deserializer)?
             .into_iter()
-            .map(|(name, value)| {
-                let id = super::NAMES
-                    .iter()
-                    .find_map(|&(label, id)| (label == name).then_some(id))
-                    .ok_or_else(|| {
-                        serde::de::Error::custom(format!("unknown field sprite role {name}"))
-                    })?;
-                Ok((id, value))
-            })
-            .collect()
+            .map(|(Role(id), value)| (id, value))
+            .collect())
     }
 }
 

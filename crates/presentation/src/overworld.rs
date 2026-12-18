@@ -7,6 +7,9 @@ use super::{
 use crate::native::{DistanceFog, MeshMaterial3d};
 use resonance_events::effect::Blend;
 use resonance_events::stride::Gait;
+use resonance_game::overworld::travel::{is_airborne, uses_long_range};
+use symphonia_constants::{GlobalId, StoryStage, WorldActorId};
+use symphonia_script::scenario::known_global_address;
 mod capture;
 mod cinematic;
 mod effects;
@@ -24,7 +27,12 @@ mod prediction;
 pub use capture::{Probe, capture_overworld};
 use resonance_content::{
     ScenePart,
-    overworld::{Marker, Mount, TILE_SIZE},
+    characters::Key as CharacterKey,
+    overworld::{
+        Marker, Mount, TILE_SIZE,
+        document::{MarkerPresentation, ModelKey},
+        landmarks::Key as LocationKey,
+    },
 };
 use resonance_game::overworld::{self as game, Position};
 use std::{
@@ -38,19 +46,32 @@ const FOG_COLOR: Vec4 = Vec4::new(208. / 255., 208. / 255., 224. / 255., 1.);
 struct State<'w> {
     live: Option<Res<'w, super::new_game::Session>>,
     capture: Option<Res<'w, capture::Scene>>,
+    candidate: Option<Res<'w, warm::Candidate>>,
 }
 impl State<'_> {
     fn get(&self) -> Option<&Scene> {
-        self.live
-            .as_ref()
-            .and_then(|s| s.overworld())
-            .or_else(|| self.capture.as_ref().map(|s| &s.0))
+        self.scene_with_tick().map(|(scene, _)| scene)
+    }
+
+    // While loading, the destination can replace a live scene or precede the
+    // first session. Always key the pose by the resource that owns that scene.
+    fn scene_with_tick(&self) -> Option<(&Scene, bevy::ecs::change_detection::Tick)> {
+        if let Some(candidate) = &self.candidate {
+            return Some((candidate.scene(), candidate.last_changed()));
+        }
+        if let Some(session) = &self.live
+            && !session.media_capturing()
+            && let Some(scene) = session.overworld()
+        {
+            return Some((scene, session.last_changed()));
+        }
+        self.capture.as_ref().map(|s| (&s.0, s.last_changed()))
     }
 }
 
 #[derive(bevy::ecs::system::SystemParam)]
 struct Failures<'w> {
-    warming: Option<Res<'w, warm::Draws>>,
+    warming: Option<ResMut<'w, warm::Draws>>,
     fatal: crate::diagnostics::Fatal<'w>,
 }
 impl Failures<'_> {
@@ -72,11 +93,13 @@ pub(super) struct Package {
 pub(super) struct Scene {
     pub session: game::Session,
     pub package: Arc<game::Prepared>,
-    models: Arc<BTreeMap<Model, Vec<ScenePart>>>,
     alternates: std::collections::BTreeSet<usize>,
     sky: usize,
     generation: Arc<()>,
-    landmarks: Arc<BTreeMap<u16, Position>>,
+    landmarks: Arc<BTreeMap<LocationKey, Position>>,
+    selected_models: BTreeMap<Model, ModelKey>,
+    marker_presentations: BTreeMap<ModelKey, MarkerPresentation>,
+    pending_step: Option<(u32, Vec<game::travel::Cue>)>,
     animation: Option<MountAnimation>,
     effects: effects::Effects,
 }
@@ -87,64 +110,85 @@ struct MountAnimation {
     start: u32,
     duration: u32,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+// Model::Actor also carries custom roles. Use the native selectors only for
+// the models with built-in placement or rendering rules.
+const FIELD_POINT: u16 = WorldActorId::FieldPoint.raw();
+const ENEMY_SYMBOL_0: u16 = WorldActorId::EnemySymbol0.raw();
+const ENEMY_SYMBOL_1: u16 = WorldActorId::EnemySymbol1.raw();
+const RHEAIRD: u16 = WorldActorId::Rheaird.raw();
+const SHIP: u16 = WorldActorId::Ship.raw();
+const NOISHE: u16 = WorldActorId::Noishe.raw();
+const RHEAIRD_EXHAUST: u16 = WorldActorId::RheairdExhaust.raw();
+const SHIP_WAKE: u16 = WorldActorId::ShipWake.raw();
+const SHIP_TRAVEL_EFFECT: u16 = WorldActorId::ShipTravelEffect.raw();
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Model {
     Sky(usize),
     Tile(usize, bool),
+    /// Explicit original vehicle/effect recipe; never a resource handle.
     Actor(u16),
-    Marker(u8),
+    Character(CharacterKey, bool),
+    Marker(ModelKey),
     Cinematic(u8),
 }
 impl Scene {
     pub fn new(session: game::Session, package: Arc<game::Prepared>) -> Result<Self> {
         let persistent = session.events.persistent_state()?;
         let world = session.travel.state().world;
-        let selected: BTreeMap<_, _> = package
-            .terrain(world, &persistent)?
-            .into_iter()
-            .map(|(tile, resources)| (tile.index(), resources))
+        let tiles = &package.definition.worlds[world.index()];
+        let selected = package.terrain(world, &persistent)?;
+        let alternates = selected
+            .iter()
+            .copied()
+            .filter_map(|(coordinate, selected)| {
+                let index = coordinate.index();
+                tiles[index]
+                    .alternate
+                    .as_ref()
+                    .filter(|alternate| std::ptr::eq(*alternate, selected))
+                    .map(|_| index)
+            })
             .collect();
-        let mut alternates = std::collections::BTreeSet::new();
-        let mut models = BTreeMap::new();
-        for tile in &package.definition.worlds[world.index()] {
-            let index =
-                resonance_content::overworld::TileCoordinate::new(tile.column, tile.row)?.index();
-            models.insert(Model::Tile(index, false), tile.base.parts.clone());
-            if let Some(alternate) = &tile.alternate {
-                if std::ptr::eq(selected[&index], alternate) {
-                    alternates.insert(index);
-                }
-                models.insert(Model::Tile(index, true), alternate.parts.clone());
+        let namespace = package.resources.namespace().map_err(anyhow::Error::msg)?;
+        let visuals = &package.definition.visuals;
+        let mut selected_models = Self::character_models(
+            namespace,
+            session
+                .events
+                .world
+                .party
+                .as_ref()
+                .context("world requires party")?,
+        )?;
+        for (original, key) in visuals.native_actors.iter() {
+            if !(u32::from(WorldActorId::Lloyd)..=u32::from(WorldActorId::Kratos))
+                .contains(&original)
+                && !(u32::from(WorldActorId::RheairdRiderLloyd)
+                    ..=u32::from(WorldActorId::RheairdRiderKratos))
+                    .contains(&original)
+            {
+                let role =
+                    u16::try_from(original).context("native world actor role exceeds16 bits")?;
+                selected_models.insert(Model::Actor(role), key.clone());
             }
         }
-        models.extend(
-            package
-                .definition
-                .visuals
-                .actors
-                .iter()
-                .map(|(&id, parts)| (Model::Actor(id), parts.clone())),
-        );
-        models.extend(
-            package.definition.visuals.markers[world.index()]
-                .iter()
-                .map(|(&id, parts)| (Model::Marker(id), parts.clone())),
-        );
-        if let Some(playback) = &session.cinematic {
-            models.extend(
-                playback
-                    .definition
-                    .actors
-                    .iter()
-                    .map(|(&id, parts)| (Model::Cinematic(id), parts.clone())),
+        for (variant, key) in visuals.skies.iter().enumerate() {
+            selected_models.insert(Model::Sky(variant), key.clone());
+        }
+        for key in selected_models.values() {
+            anyhow::ensure!(
+                visuals.models.contains_key(key),
+                "unprepared world model {key}"
             );
         }
-        let story = persistent.memory.read(0x40, symphonia_script::Width::S32)?;
-        let sky = usize::from(story >= 22_605_000);
-        for (variant, parts) in package.definition.visuals.skies.iter().enumerate() {
-            models.insert(Model::Sky(variant), parts.clone());
-        }
-        let terrain = package.assets(world, &persistent)?.terrain.clone();
+        let marker_presentations = Self::markers(&package)?;
+        let story = persistent.memory.read(
+            known_global_address(GlobalId::Story),
+            symphonia_script::Width::S32,
+        )?;
+        let sky = usize::from(story >= StoryStage::DirkEternalRingJourneyAgreed.raw() as i32);
+        let terrain = package.collision(&selected)?;
         let mut landmarks = BTreeMap::new();
         for landmark in &package.definition.landmarks.worlds[world.index()] {
             let mut position =
@@ -157,29 +201,238 @@ impl Scene {
                     .map_or(0., |surface| surface.height),
             };
             position = Position::from_map([landmark.position[0], landmark.position[1], height])?;
-            landmarks.insert(landmark.id, position);
+            landmarks.insert(landmark.key.clone(), position);
         }
         Ok(Self {
             session,
             package,
-            models: Arc::new(models),
             alternates,
             sky,
             generation: Arc::new(()),
             landmarks: Arc::new(landmarks),
+            selected_models,
+            marker_presentations,
+            pending_step: None,
             animation: None,
             effects: Default::default(),
         })
     }
-    fn leader(&self) -> u16 {
-        u16::from(
+    fn markers(package: &game::Prepared) -> Result<BTreeMap<ModelKey, MarkerPresentation>> {
+        let catalogue = package
+            .resources
+            .namespace()
+            .map_err(anyhow::Error::msg)?
+            .catalogue::<resonance_content::overworld::document::Model>()?;
+        package
+            .definition
+            .visuals
+            .models
+            .keys()
+            .map(|key| Ok((key.clone(), catalogue.get(key)?.marker_presentation)))
+            .collect()
+    }
+    fn character_models(
+        library: &resonance_content::library::Library,
+        party: &resonance_events::party::Party,
+    ) -> Result<BTreeMap<Model, ModelKey>> {
+        let characters = library.catalogue::<resonance_content::characters::Entry>()?;
+        let costumes = library.catalogue::<resonance_content::costumes::Entry>()?;
+        let models = library.catalogue::<resonance_content::overworld::document::Model>()?;
+        let mut selected = BTreeMap::new();
+        for owner in &party.formation {
+            let member = party
+                .member(owner)
+                .context("world formation member missing")?;
+            let key = costumes
+                .get(&member.costume)?
+                .world
+                .as_ref()
+                .or(characters.get(owner)?.world.as_ref())
+                .with_context(|| format!("character {owner} has no world model"))?;
+            selected.insert(Model::Character(owner.clone(), false), key.clone());
+            selected.insert(
+                Model::Character(owner.clone(), true),
+                models.get(key)?.rider.as_ref().unwrap_or(key).clone(),
+            );
+        }
+        Ok(selected)
+    }
+    fn desired_models(&self) -> Result<BTreeMap<Model, ModelKey>> {
+        let mut selected = Self::character_models(
+            self.package
+                .resources
+                .namespace()
+                .map_err(anyhow::Error::msg)?,
             self.session
                 .events
                 .world
                 .party
                 .as_ref()
-                .unwrap()
-                .field_leader,
+                .context("world requires party")?,
+        )?;
+        for (role, key) in &self.selected_models {
+            if matches!(role, Model::Actor(_) | Model::Sky(_)) {
+                selected.insert(role.clone(), key.clone());
+            }
+        }
+        let mut roles = match self.session.travel.displayed_mount() {
+            Mount::Foot => vec![],
+            Mount::Noishe => vec![NOISHE],
+            Mount::Rheairds => vec![RHEAIRD, RHEAIRD_EXHAUST, effects::PORTAL_MODEL],
+            Mount::Ship => vec![SHIP, SHIP_WAKE, SHIP_TRAVEL_EFFECT],
+        };
+        if self.effects.barriers.iter().any(Option::is_some) {
+            roles.push(effects::BARRIER_MODEL);
+        }
+        for slot in 0..game::enemies::SLOTS {
+            if let Some(symbol) = self.session.enemies.get(slot) {
+                roles.push(ENEMY_SYMBOL_0 + u16::from(symbol.variant));
+            }
+        }
+        for location in self.landmarks.keys() {
+            match self.landmark_model(location)? {
+                Some(Model::Marker(key)) => {
+                    selected.insert(Model::Marker(key.clone()), key);
+                }
+                Some(Model::Actor(id)) => roles.push(id),
+                _ => {}
+            }
+        }
+        for role in roles {
+            let key = self
+                .package
+                .definition
+                .visuals
+                .native_actors
+                .target(u32::from(role))?
+                .clone();
+            selected.insert(Model::Actor(role), key);
+        }
+        Ok(selected)
+    }
+    pub(super) fn required_models(
+        &self,
+        assets: &[symphonia_script::authored::AssetReference],
+    ) -> Result<std::collections::BTreeSet<ModelKey>> {
+        Package::model_closure(
+            self.package
+                .resources
+                .namespace()
+                .map_err(anyhow::Error::msg)?,
+            self.desired_models()?,
+            assets,
+        )
+    }
+    fn refresh_models(&mut self) -> Result<bool> {
+        let mut selected = self.desired_models()?;
+        if selected
+            .values()
+            .any(|key| !self.package.definition.visuals.models.contains_key(key))
+        {
+            return Ok(false);
+        }
+        // Marker roles are their resource keys. Their availability was checked above.
+        selected.retain(|role, _| !matches!(role, Model::Marker(_)));
+        if selected != self.selected_models {
+            self.selected_models = selected;
+            self.generation = Arc::new(());
+            self.effects.particles.reset_gait();
+        }
+        Ok(true)
+    }
+    pub(super) fn install_prepared(&mut self, package: Arc<game::Prepared>) -> Result<()> {
+        anyhow::ensure!(
+            self.package
+                .resources
+                .namespace()
+                .map_err(anyhow::Error::msg)?
+                .same_namespace(package.resources.namespace().map_err(anyhow::Error::msg)?),
+            "world models changed namespace"
+        );
+        let mut selected = self.desired_models()?;
+        for key in selected.values() {
+            anyhow::ensure!(
+                package.definition.visuals.models.contains_key(key),
+                "selected world model {key} was not prepared"
+            );
+        }
+        let marker_presentations = Self::markers(&package)?;
+        self.session.install_prepared_sources(&package)?;
+        selected.retain(|role, _| !matches!(role, Model::Marker(_)));
+        if selected
+            .iter()
+            .any(|(role, key)| self.selected_models.get(role) != Some(key))
+        {
+            self.effects.particles.reset_gait();
+        }
+        self.selected_models = selected;
+        self.marker_presentations = marker_presentations;
+        self.package = package;
+        self.generation = Arc::new(());
+        if let Some((previous_tick, cues)) = self.pending_step.take() {
+            self.present_step(previous_tick, cues)?;
+        }
+        Ok(())
+    }
+    fn leader(&self) -> &CharacterKey {
+        self.session
+            .events
+            .world
+            .party
+            .as_ref()
+            .unwrap()
+            .field_leader
+            .as_ref()
+            .expect("world leader admitted")
+    }
+    fn character_role(&self, model: &Model) -> Option<u32> {
+        let Model::Character(owner, _) = model else {
+            return None;
+        };
+        self.package
+            .resources
+            .namespace()
+            .ok()?
+            .catalogue::<resonance_content::characters::Entry>()
+            .ok()?
+            .get(owner)
+            .ok()?
+            .native_role
+            .map(|role| u32::from(u8::from(role)))
+    }
+    fn marker_policy(&self, model: &Model) -> MarkerPresentation {
+        match model {
+            Model::Marker(key) => self.marker_presentations[key],
+            _ => MarkerPresentation::Plain,
+        }
+    }
+    fn landmark_model(&self, location: &LocationKey) -> Result<Option<Model>> {
+        Ok(
+            match self
+                .session
+                .locations
+                .appearance(location)
+                .map(|a| a.marker)
+            {
+                Some(Marker::Model(key)) => Some(Model::Marker(key)),
+                Some(Marker::FieldPoint) if self.session.locations.reward(location).is_some() => {
+                    Some(Model::Actor(FIELD_POINT))
+                }
+                Some(Marker::FieldPoint) => {
+                    let bindings = self
+                        .package
+                        .resources
+                        .namespace()
+                        .map_err(anyhow::Error::msg)?
+                        .document::<resonance_content::resources::NativeBindings<
+                            resonance_content::overworld::document::Model,
+                        >>(
+                            resonance_content::overworld::document::MARKERS
+                        )?;
+                    Some(Model::Marker(bindings.target(17)?.clone()))
+                }
+                _ => None,
+            },
         )
     }
     fn player_input(
@@ -189,7 +442,7 @@ impl Scene {
     ) -> game::Input {
         input.menu = menu;
         // A skit may start or end between two ticks that share one input sample.
-        if self.session.active_skit.is_some() && self.session.travel.state().mount.airborne() {
+        if self.session.active_skit.is_some() && is_airborne(self.session.travel.state().mount) {
             input.travel.stick = menu.direction;
         }
         input
@@ -203,8 +456,20 @@ impl Scene {
             self.animation = None;
         }
         let cues = self.session.step(input)?;
+        if !self.refresh_models()? {
+            // Travel emits the mount animation token only once. Finish this
+            // tick with the newly selected models before simulation resumes.
+            self.pending_step = Some((previous_tick, cues));
+            return Ok(());
+        }
+        self.present_step(previous_tick, cues)
+    }
+    fn present_step(&mut self, previous_tick: u32, cues: Vec<game::travel::Cue>) -> Result<()> {
+        let parts = |model: &Model| {
+            self.package.definition.visuals.models[&self.selected_models[model]].as_slice()
+        };
         if previous_tick != self.session.events.tick() {
-            self.effects.step(&mut self.session, &self.models)?;
+            self.effects.step(&mut self.session, &parts)?;
         }
         for cue in cues {
             if let game::travel::Cue::Barrier { position, heading } = cue {
@@ -212,7 +477,7 @@ impl Scene {
             }
             if let game::travel::Cue::Animation { token, mounting } = cue {
                 let slot = if mounting { 4 } else { 5 };
-                let clip = self.models[&Model::Actor(self.leader())]
+                let clip = parts(&Model::Character(self.leader().clone(), false))
                     .iter()
                     .flat_map(|p| &p.clips)
                     .find(|c| c.resource_slot == slot)
@@ -229,20 +494,46 @@ impl Scene {
     }
 }
 pub(super) fn destination(
-    location: u16,
+    target: &resonance_events::WorldTarget,
     progress: &resonance_events::PersistentState,
+    package: &game::Prepared,
 ) -> Result<game::World> {
-    match location {
-        0 => progress
+    Ok(match target {
+        resonance_events::WorldTarget::Resume => progress
             .party
             .as_ref()
             .and_then(|p| p.travel.overworld.as_ref())
             .map(|s| s.world)
-            .context("world resume has no return position"),
-        1..=98 | 513..=516 | 522..=525 => Ok(game::World::Sylvarant),
-        257..=337 | 517..=521 | 526 => Ok(game::World::TetheAlla),
-        _ => anyhow::bail!("world cinematic {location} requires its scripted scene"),
-    }
+            .context("world resume has no return position")?,
+        resonance_events::WorldTarget::Landmark { key, .. } => {
+            package
+                .resources
+                .namespace()
+                .map_err(anyhow::Error::msg)?
+                .catalogue::<resonance_content::overworld::Landmark>()?
+                .get(key)?
+                .world
+        }
+        resonance_events::WorldTarget::Cinematic { key, .. } => {
+            package
+                .definition
+                .visuals
+                .cinematics
+                .get(key)
+                .context("world cinematic is not prepared")?
+                .world
+        }
+    })
+}
+
+// A destination can warm behind a resident battle. Its draw readiness
+// depends on all three presentation chains, while gameplay stays paused.
+fn presenting(
+    candidate: Option<Res<warm::Candidate>>,
+    owner: Option<Res<super::battle::Owner>>,
+    resident: Option<Res<super::loading::Resident>>,
+) -> bool {
+    candidate.is_some() || super::battle::field_presenting(owner, resident)
 }
 
 pub(super) struct OverworldPlugin;
@@ -284,7 +575,7 @@ impl Plugin for OverworldPlugin {
                 .chain()
                 .after(super::new_game::transition)
                 .after(super::field_view::FieldPreparation)
-                .run_if(super::battle::field_presenting),
+                .run_if(presenting),
         )
         .add_systems(
             PostUpdate,
@@ -297,13 +588,13 @@ impl Plugin for OverworldPlugin {
                 // The loading cover and scene fades scale the brightness
                 // `camera` publishes.
                 .before(super::loading::black_hold)
-                .run_if(super::battle::field_presenting),
+                .run_if(presenting),
         )
         .add_systems(
             PostUpdate,
             animate
                 .before(bevy::transform::TransformSystems::Propagate)
-                .run_if(super::battle::field_presenting),
+                .run_if(presenting),
         );
     }
 }
@@ -375,9 +666,9 @@ pub(super) fn controls(
     let movement = if session
         .as_deref()
         .and_then(|owner| owner.overworld())
-        .is_some_and(|scene| scene.session.travel.state().mount.airborne())
+        .is_some_and(|scene| is_airborne(scene.session.travel.state().mount))
     {
-        physical.flight_movement(map, &pads)
+        physical.flight_movement(map, pads)
     } else {
         physical.movement(map)
     };
@@ -385,13 +676,16 @@ pub(super) fn controls(
 }
 #[allow(clippy::too_many_arguments)] // Acknowledge replay input only after the world can consume it.
 fn advance(
-    mut owner: Option<ResMut<super::new_game::Session>>,
-    art: Option<Res<Art>>,
+    owner: Option<ResMut<super::new_game::Session>>,
+    mut art: Option<ResMut<Art>>,
+    images: Res<Assets<Image>>,
+    server: Res<AssetServer>,
     resident: Res<super::loading::Resident>,
     mut controls: ResMut<Controls>,
     mut menu_controls: ResMut<super::field_view::Controls>,
     mut menu_memory: Option<ResMut<super::battle::MenuMemory>>,
     scenario: Option<ResMut<super::saves::ScenarioInput>>,
+    audio: Option<Res<super::field_audio::Control>>,
     mut exit: Failures,
 ) {
     let mut input = controls.consume();
@@ -401,11 +695,31 @@ fn advance(
     if owner.as_ref().is_some_and(|s| s.audio.is_some()) {
         return;
     }
-    let Some(scene) = owner.as_mut().and_then(|s| s.overworld_mut()) else {
+    let Some(mut owner) = owner.filter(|s| !s.is_field()) else {
         return;
     };
-    if art.is_none_or(|a| !a.ready) || !resident.active.load(Ordering::Acquire) {
+    if !owner.media_ready_for_update(&resident, audio.as_deref(), |scope, error| {
+        exit.fail(scope, error)
+    }) {
         return;
+    }
+    let scene = owner.overworld_mut().expect("active world session");
+    let Some(art) = art
+        .as_mut()
+        .filter(|art| art.ready && Arc::ptr_eq(&art.generation, &scene.generation))
+    else {
+        return;
+    };
+    if !resident.active.load(Ordering::Acquire) {
+        return;
+    }
+    match art.skit_ready(&scene.session, &images, &server) {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(error) => {
+            exit.fail("World interface failed", error);
+            return;
+        }
     }
     if let Some(mut scenario) = scenario {
         scenario.acknowledge_input();
@@ -415,8 +729,13 @@ fn advance(
     }
     if let Err(error) = scene.step(input) {
         exit.fail("Overworld update failed", error);
+        return;
     } else if let Some(memory) = &mut menu_memory {
         memory.item_statistics = scene.session.item_statistics();
+    }
+    if let Err(error) = owner.media_ready(&resident) {
+        owner.events_mut().cancel();
+        exit.fail("selected world resources", error);
     }
 }
 
@@ -428,27 +747,43 @@ struct Retained([Option<Art>; 2]);
 struct Art {
     package: Arc<game::Prepared>,
     world: game::World,
-    cinematic: Option<u16>,
+    cinematic: Option<resonance_content::overworld::document::cinematics::Key>,
     generation: Arc<()>,
     models: BTreeMap<Model, Vec<Part>>,
+    selected_models: BTreeMap<Model, ModelKey>,
     loads: super::loading::LoadTasks,
     ready: bool,
     spawned: bool,
     barriers: usize,
-    landmarks: std::collections::BTreeSet<(u16, Model)>,
+    landmarks: std::collections::BTreeSet<(LocationKey, Model)>,
     since: std::time::Instant,
     ui: Option<super::field_ui::WorldArtwork>,
     particles: particles::Artwork,
     retired: Vec<(Entity, Instance)>,
     dormant: residency::Dormant,
 }
+impl Art {
+    fn skit_ready(
+        &mut self,
+        session: &game::Session,
+        images: &Assets<Image>,
+        server: &AssetServer,
+    ) -> Result<bool> {
+        let Some(ui) = &mut self.ui else {
+            return Ok(session.active_skit.is_none());
+        };
+        ui.common
+            .skit_ready(session.active_skit.as_ref(), images, server)
+    }
+}
 #[derive(Component)]
 pub(super) struct WorldRoot;
 #[derive(Component)]
 struct Instance {
     model: Model,
+    resource: Option<ModelKey>,
     part: usize,
-    landmark: Option<u16>,
+    landmark: Option<LocationKey>,
     enemy: Option<usize>,
     flight: Option<usize>,
     wake: Option<usize>,
@@ -469,8 +804,13 @@ struct TerrainDraw {
 }
 fn retire(world: &mut World) {
     let current = world
-        .get_resource::<super::new_game::Session>()
-        .and_then(|s| s.overworld())
+        .get_resource::<warm::Candidate>()
+        .map(|candidate| candidate.scene())
+        .or_else(|| {
+            world
+                .get_resource::<super::new_game::Session>()
+                .and_then(|s| s.overworld())
+        })
         .or_else(|| world.get_resource::<capture::Scene>().map(|s| &s.0));
     let Some(art) = world.get_resource::<Art>() else {
         return;
@@ -490,7 +830,8 @@ fn retire(world: &mut World) {
     let retain = art.ready
         && art.spawned
         && art.cinematic.is_none()
-        && common.is_some_and(|common| Arc::ptr_eq(&common.world, &art.package))
+        && common
+            .is_some_and(|common| Arc::ptr_eq(&common.world.definition, &art.package.definition))
         && world.query::<&Instance>().iter(world).all(|i| i.prepared);
     let entities: Vec<_> = world
         .query_filtered::<Entity, With<Instance>>()
@@ -549,7 +890,10 @@ fn load(
     {
         // Both terrain appearances and skies belong to this immutable package;
         // fresh travel selects their visibility without rebuilding the graph.
-        if Arc::ptr_eq(&scene.package, &cached.package) {
+        if Arc::ptr_eq(&scene.package.definition, &cached.package.definition)
+            && scene.selected_models == cached.selected_models
+        {
+            cached.package = scene.package.clone();
             cached.generation = scene.generation.clone();
             let dormant = std::mem::take(&mut cached.dormant);
             commands.queue(move |world: &mut World| dormant.resume(world));
@@ -561,18 +905,44 @@ fn load(
         }
         commands.queue(move |world: &mut World| discard(cached, world));
     }
+    let mut parts: BTreeMap<_, _> = scene
+        .selected_models
+        .iter()
+        .map(|(role, key)| (role.clone(), &scene.package.definition.visuals.models[key]))
+        .collect();
+    for (key, model) in &scene.package.definition.visuals.models {
+        parts.insert(Model::Marker(key.clone()), model);
+    }
+    for (index, tile) in scene.package.definition.worlds[world.index()]
+        .iter()
+        .enumerate()
+    {
+        parts.insert(Model::Tile(index, false), &tile.base.parts);
+        if let Some(alternate) = &tile.alternate {
+            parts.insert(Model::Tile(index, true), &alternate.parts);
+        }
+    }
+    if let Some(playback) = &scene.session.cinematic {
+        parts.extend(
+            playback
+                .definition
+                .actors
+                .iter()
+                .map(|(&id, parts)| (Model::Cinematic(id), parts)),
+        );
+    }
     let loads = super::loading::LoadTasks::default();
     commands.insert_resource(Art {
         package: scene.package.clone(),
         world: scene.session.travel.state().world,
-        cinematic: scene.session.cinematic.as_ref().map(|c| c.id),
+        cinematic: scene.session.cinematic.as_ref().map(|c| c.key.clone()),
         generation: scene.generation.clone(),
-        models: scene
-            .models
-            .iter()
+        selected_models: scene.selected_models.clone(),
+        models: parts
+            .into_iter()
             .map(|(key, parts)| {
                 (
-                    *key,
+                    key,
                     parts
                         .iter()
                         .map(|p| Part::load(p.clone(), &server, &loads))
@@ -610,9 +980,6 @@ fn prepare(
     let result = (|| -> Result<()> {
         let mut ready = art.loads.complete() && art.particles.ready(&assets.images);
         for part in art.models.values_mut().flatten() {
-            if let Some(error) = part.load_error(&assets.server) {
-                anyhow::bail!("{error}");
-            }
             ready &= part.resolve(&mut assets)?;
         }
         art.ready = ready;
@@ -630,7 +997,6 @@ fn prepare(
 fn instances(
     mut commands: Commands,
     owner: State,
-    warming: Option<Res<warm::Draws>>,
     mut art: Option<ResMut<Art>>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<WorldSurface>>,
@@ -648,15 +1014,9 @@ fn instances(
     };
     // Shared UI has its own startup preparation. World warmup only needs models;
     // optional map artwork remains validated when the live world uses it.
-    if art.ui.is_none() && warming.is_none() {
+    if art.ui.is_none() && exit.warming.as_ref().is_none_or(|warm| warm.candidate) {
         match super::field_ui::WorldArtwork::load(
             &scene.package.files,
-            scene
-                .package
-                .resources
-                .skits
-                .clone()
-                .expect("prepared world skits"),
             &server,
             &mut commands,
             &mut ui_materials,
@@ -670,7 +1030,12 @@ fn instances(
             }
         }
     }
-    let mut spawn = |model: Model, landmark, enemy, flight, wake, barrier| {
+    let mut spawn = |model: Model,
+                     landmark: Option<LocationKey>,
+                     enemy: Option<usize>,
+                     flight: Option<usize>,
+                     wake: Option<usize>,
+                     barrier: Option<usize>| {
         let Some(parts) = art.models.get(&model) else {
             return;
         };
@@ -683,7 +1048,11 @@ fn instances(
                     if matches!(
                         model,
                         Model::Actor(
-                            203 | 213 | 214 | effects::BARRIER_MODEL | effects::PORTAL_MODEL
+                            RHEAIRD_EXHAUST
+                                | SHIP_WAKE
+                                | SHIP_TRAVEL_EFFECT
+                                | effects::BARRIER_MODEL
+                                | effects::PORTAL_MODEL
                         )
                     ) {
                         s.blend = Some(Blend::Additive);
@@ -692,7 +1061,10 @@ fn instances(
                     if model == Model::Actor(effects::BARRIER_MODEL) {
                         s.depth_equal = true;
                     }
-                    if matches!(model, Model::Marker(1 | 17)) {
+                    if matches!(
+                        scene.marker_policy(&model),
+                        MarkerPresentation::Portal | MarkerPresentation::FieldPoint
+                    ) {
                         // Draw portals and discovery circles
                         // without depth writes.
                         s.blend = Some(Blend::Alpha);
@@ -716,9 +1088,13 @@ fn instances(
                     Transform::default(),
                     Visibility::Hidden,
                     Instance {
-                        model,
+                        resource: match &model {
+                            Model::Marker(key) => Some(key.clone()),
+                            _ => scene.selected_models.get(&model).cloned(),
+                        },
+                        model: model.clone(),
                         part: index,
-                        landmark,
+                        landmark: landmark.clone(),
                         enemy,
                         flight,
                         wake,
@@ -733,33 +1109,39 @@ fn instances(
                     },
                 ))
                 .id();
-            if index == 0 && shadows::is_anchor(model, flight) {
+            if index == 0 && shadows::is_anchor(model.clone(), flight) {
                 commands.entity(root).insert(shadows::Anchor);
             }
             crate::model_asset::instantiate(&mut commands, root, part.scene.clone());
         }
     };
     if !art.spawned {
-        for &model in art.models.keys() {
-            if matches!(model, Model::Sky(_) | Model::Tile(..) | Model::Cinematic(_) | Model::Actor(1..=9 | 201..=202 | 204..=212 | 214))
-            {
-                spawn(model, None, None, None, None, None);
+        for model in art.models.keys() {
+            if matches!(
+                model,
+                Model::Sky(_)
+                    | Model::Tile(..)
+                    | Model::Cinematic(_)
+                    | Model::Character(..)
+                    | Model::Actor(SHIP | NOISHE | SHIP_TRAVEL_EFFECT)
+            ) {
+                spawn(model.clone(), None, None, None, None, None);
             }
         }
         for member in 0..4 {
-            for id in [200, 203, effects::PORTAL_MODEL] {
+            for id in [RHEAIRD, RHEAIRD_EXHAUST, effects::PORTAL_MODEL] {
                 spawn(Model::Actor(id), None, None, Some(member), None, None);
             }
         }
         // Both appearances for each stable simulation slot are resident before
         // activation. Spawning or changing a symbol never starts asset loading.
         for slot in 0..game::enemies::SLOTS {
-            for id in 100..=101 {
+            for id in ENEMY_SYMBOL_0..=ENEMY_SYMBOL_1 {
                 spawn(Model::Actor(id), None, Some(slot), None, None, None);
             }
         }
         for index in 0..effects::WAKE_COUNT {
-            spawn(Model::Actor(213), None, None, None, Some(index), None);
+            spawn(Model::Actor(SHIP_WAKE), None, None, None, Some(index), None);
         }
     }
     // Prepare the first impact on entry and reuse slots after their effects expire.
@@ -775,18 +1157,25 @@ fn instances(
         );
     }
     let mut added = Vec::new();
-    for &id in scene.landmarks.keys() {
-        let model = match scene.session.locations.appearance(id).map(|a| a.marker) {
-            Some(Marker::Model(id)) => Model::Marker(id),
-            Some(Marker::FieldPoint) if scene.session.locations.reward(id).is_some() => {
-                Model::Actor(99)
+    for id in scene.landmarks.keys() {
+        let model = match scene.landmark_model(id) {
+            Ok(Some(model)) => model,
+            Ok(None) => continue,
+            Err(error) => {
+                exit.fail("world field point", error);
+                return;
             }
-            Some(Marker::FieldPoint) => Model::Marker(17),
-            _ => continue,
         };
-        if !art.landmarks.contains(&(id, model)) {
-            spawn(model, Some(id), None, None, None, None);
-            added.push((id, model));
+        if !art.landmarks.contains(&(id.clone(), model.clone())) {
+            if !art.models.contains_key(&model) {
+                exit.fail(
+                    "world marker",
+                    anyhow::anyhow!("selected marker {model:?} was not captured"),
+                );
+                return;
+            }
+            spawn(model.clone(), Some(id.clone()), None, None, None, None);
+            added.push((id.clone(), model));
         }
     }
     art.landmarks.extend(added);
@@ -805,6 +1194,9 @@ fn bind(
     server: Res<AssetServer>,
 ) {
     let Some(art) = art.filter(|a| a.ready && a.spawned) else {
+        return;
+    };
+    let Some(scene) = owner.get() else {
         return;
     };
     let mut ready = match art
@@ -843,7 +1235,8 @@ fn bind(
                         // Complete the terrain and water before drawing the scene's
                         // actors, preserving each actor's own material sequence.
                         cinematic::draw_order(
-                            &art.package.definition.visuals.cinematics[&art.cinematic.unwrap()],
+                            &art.package.definition.visuals.cinematics
+                                [art.cinematic.as_ref().unwrap()],
                             actor,
                             part.spec.materials[slot].draw_order,
                         )
@@ -857,9 +1250,9 @@ fn bind(
                                         // Vehicle effects must follow water so it
                                         // cannot paint over their additive light.
                                         Model::Actor(
-                                            203
-                                            | 213
-                                            | 214
+                                            RHEAIRD_EXHAUST
+                                            | SHIP_WAKE
+                                            | SHIP_TRAVEL_EFFECT
                                             | effects::BARRIER_MODEL
                                             | effects::PORTAL_MODEL,
                                         ) => 4 << 20,
@@ -868,7 +1261,16 @@ fn bind(
                                         _ => 2 << 20,
                                     },
                             ),
-                            instance.landmark.map_or(0, usize::from),
+                            instance
+                                .landmark
+                                .as_ref()
+                                .and_then(|key| {
+                                    scene
+                                        .landmarks
+                                        .keys()
+                                        .position(|candidate| candidate == key)
+                                })
+                                .unwrap_or(0),
                             0,
                         )
                     };
@@ -902,6 +1304,12 @@ fn bind(
             return;
         }
     }
+    if let Some(warm) = &mut exit.warming
+        && warm.candidate
+    {
+        warm.assets_ready = ready;
+        return;
+    }
     if ready
         && owner.get().is_some_and(|scene| {
             scene.session.events.world.field_transition.is_none()
@@ -926,25 +1334,23 @@ fn terrain_order(
     direction: Vec2,
     draws: &mut Query<(&TerrainDraw, &mut super::draw_order::DrawOrder)>,
 ) {
-    let mut tiles: Vec<_> = scene
-        .models
-        .keys()
-        .filter_map(|model| match model {
-            Model::Tile(index, false) => {
-                let center = Position::from_map([
-                    (index % 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
-                    (index / 12) as f32 * TILE_SIZE + TILE_SIZE / 2.,
-                    0.,
-                ])
-                .unwrap();
-                let [x, y] = origin.displacement_to(center);
-                // Submit complete tiles from far to near. Interleaving
-                // their material priorities lets a translucent tree edge write
-                // depth before the neighboring ground, leaving sky-colored holes.
-                let depth = -x.hypot(y) * (x * direction[0] + y * direction[1]);
-                Some((*index, depth))
-            }
-            _ => None,
+    let state = scene.session.travel.state();
+    let mut tiles: Vec<_> = scene.package.definition.worlds[state.world.index()]
+        .iter()
+        .enumerate()
+        .map(|(index, tile)| {
+            let center = Position::from_map([
+                f32::from(tile.column) * TILE_SIZE + TILE_SIZE / 2.,
+                f32::from(tile.row) * TILE_SIZE + TILE_SIZE / 2.,
+                0.,
+            ])
+            .unwrap();
+            let [x, y] = origin.displacement_to(center);
+            // Submit complete tiles from far to near. Interleaving
+            // their material priorities lets a translucent tree edge write
+            // depth before the neighboring ground, leaving sky-colored holes.
+            let depth = -x.hypot(y) * (x * direction[0] + y * direction[1]);
+            (index, depth)
         })
         .collect();
     tiles.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
@@ -998,7 +1404,9 @@ fn pose(
     mut residency: ResMut<ResidencyStats>,
 ) {
     residency.skipped_publications = 0;
-    let Some(scene) = owner.get() else { return };
+    let Some((scene, source)) = owner.scene_with_tick() else {
+        return;
+    };
     let Some(art) = art.filter(|a| a.ready) else {
         return;
     };
@@ -1008,12 +1416,7 @@ fn pose(
         .filter(|next| interpolation::continuous(scene, next));
     let sleep_hidden = warming.is_none();
     let key = interpolation::Key {
-        source: owner
-            .live
-            .as_ref()
-            .map(|s| s.last_changed())
-            .or_else(|| owner.capture.as_ref().map(|s| s.last_changed()))
-            .unwrap(),
+        source,
         prediction: future.map(|_| prediction.counts()[0]),
         clock: clock.0.tick(),
     };
@@ -1146,11 +1549,7 @@ fn pose(
         }
         shadows::update_range(scene, &instance, &mut shadow_layers);
         let session = &scene.session;
-        let character = match instance.model {
-            Model::Actor(id @ 1..=9) => Some(u32::from(id)),
-            Model::Actor(id @ 204..=212) => Some(u32::from(id - 203)),
-            _ => None,
-        };
+        let character = scene.character_role(&instance.model);
         let hidden = character.and_then(|character| {
             resonance_content::appearance::hidden_accessory(
                 character,
@@ -1205,11 +1604,8 @@ fn model_pose(
             symphonia_script::Width::S32,
         )
         .expect("angel progress is a valid global");
-    let character = match instance.model {
-        Model::Actor(id @ 1..=9) => Some(u32::from(id)),
-        Model::Actor(id @ 204..=212) => Some(u32::from(id - 203)),
-        _ => None,
-    };
+    let character = scene.character_role(&instance.model);
+    let marker_policy = scene.marker_policy(&instance.model);
     let mut visible = true;
     let mut slot = None;
     let mut heading = 0.;
@@ -1248,7 +1644,7 @@ fn model_pose(
             visible &= portal_age.is_some();
             scale = Vec3::ONE;
             slot = portal_age.map(|_| 0);
-        } else if instance.model == Model::Actor(203) {
+        } else if instance.model == Model::Actor(RHEAIRD_EXHAUST) {
             let fraction = session.travel.speed_fraction();
             scale *= Vec3::new(
                 0.5 + 0.5 * fraction,
@@ -1265,7 +1661,8 @@ fn model_pose(
     } else if let Some(index) = instance.enemy {
         if let Some(symbol) = session.enemies.get(index) {
             alpha = f32::from(session.travel.enemy_opacity(symbol.position)) / 255.;
-            visible = instance.model == Model::Actor(100 + u16::from(symbol.variant)) && alpha > 0.;
+            visible = instance.model == Model::Actor(ENEMY_SYMBOL_0 + u16::from(symbol.variant))
+                && alpha > 0.;
             heading = symbol.display_heading();
             slot = Some(symbol.animation);
             symbol.position
@@ -1273,26 +1670,30 @@ fn model_pose(
             visible = false;
             state.position
         }
-    } else if let Some(id) = instance.landmark {
+    } else if let Some(id) = &instance.landmark {
         visible = session
             .locations
             .appearance(id)
             .is_some_and(|a| match a.marker {
-                Marker::Model(id) => instance.model == Model::Marker(id),
+                Marker::Model(key) => instance.model == Model::Marker(key),
                 Marker::FieldPoint => {
-                    matches!(instance.model, Model::Actor(99) | Model::Marker(17))
+                    (instance.model == Model::Actor(FIELD_POINT)
+                        || marker_policy == MarkerPresentation::FieldPoint)
                         && a.interaction != resonance_content::overworld::Interaction::Disabled
                 }
                 _ => false,
             });
-        visible |= instance.model == Model::Actor(99)
+        visible |= instance.model == Model::Actor(FIELD_POINT)
             && session
                 .discovery()
                 .is_some_and(|(location, _)| location == id);
-        if part.spec.autoplay || matches!(instance.model, Model::Actor(99) | Model::Marker(1)) {
+        if part.spec.autoplay
+            || (instance.model == Model::Actor(FIELD_POINT)
+                || marker_policy == MarkerPresentation::Portal)
+        {
             slot = Some(0);
         }
-        if instance.model == Model::Marker(17) {
+        if marker_policy == MarkerPresentation::FieldPoint {
             let [near, far] = scene
                 .package
                 .definition
@@ -1300,23 +1701,23 @@ fn model_pose(
                 .camera_distances
                 .for_view(state.alternate_perspective);
             alpha = ((far - session.travel.camera_distance()) / (far - near)).clamp(0., 1.);
-            visible &= !mount.long_range() && alpha > 0.;
+            visible &= !uses_long_range(mount) && alpha > 0.;
         }
-        if instance.model == Model::Marker(1) {
+        if marker_policy == MarkerPresentation::Portal {
             let landmark = session.locations.definition(id).unwrap();
-            let position = scene.landmarks[&id];
+            let position = scene.landmarks[id];
             // The portal archive also contains reference spheres more than
             // 22,000 units from its origin. Gate this
             // model at 10,000 + entrance radius, before mesh culling.
             visible &= origin.distance_to(position) < 10000. + landmark.radius;
             Position::from_map([position.map()[0], position.map()[1], 0.]).unwrap()
         } else {
-            scene.landmarks[&id]
+            scene.landmarks[id]
         }
     } else {
         match instance.model {
             Model::Sky(variant) => {
-                visible = variant == scene.sky && cinema.is_none_or(|c| !matches!(c.id, 521 | 526));
+                visible = variant == scene.sky && cinema.is_none_or(|c| c.definition.sky);
                 cinema.map_or_else(
                     || Position::from_map([origin.map()[0], origin.map()[1], -100.]).unwrap(),
                     cinematic::sky_position,
@@ -1334,38 +1735,56 @@ fn model_pose(
                 ])
                 .unwrap()
             }
+            Model::Character(ref owner, rider) => {
+                heading = state.heading;
+                let leader = owner == scene.leader();
+                visible = if rider {
+                    mount == Mount::Rheairds && formation.iter().take(4).any(|key| key == owner)
+                } else {
+                    matches!(mount, Mount::Foot | Mount::Noishe) && leader
+                        || mount == Mount::Ship && state.mount == Mount::Foot && leader
+                };
+                slot = Some(if rider {
+                    0
+                } else if let Some(animation) = &scene.animation
+                    && leader
+                {
+                    animation.slot
+                } else if mount == Mount::Noishe && leader {
+                    4
+                } else {
+                    locomotion_slot(mount, session.travel.speed())
+                });
+                if rider {
+                    formation
+                        .iter()
+                        .take(4)
+                        .position(|key| key == owner)
+                        .map(|member| flight_position(session, member).0)
+                        .unwrap_or(state.position)
+                } else {
+                    Position::from_map([
+                        state.position.map()[0],
+                        state.position.map()[1],
+                        state.altitude,
+                    ])
+                    .unwrap()
+                }
+            }
             Model::Actor(id) => {
                 heading = state.heading;
                 visible = match mount {
-                    Mount::Foot => id == scene.leader(),
-                    Mount::Noishe => id == scene.leader() || id == 202,
-                    Mount::Rheairds => {
-                        (204..=212).contains(&id)
-                            && formation.iter().take(4).any(|&c| u16::from(c) + 203 == id)
-                    }
-                    Mount::Ship => {
-                        id == 201
-                            || id == 214
-                            || (state.mount == Mount::Foot && id == scene.leader())
-                    }
+                    Mount::Noishe => id == NOISHE,
+                    Mount::Ship => id == SHIP || id == SHIP_TRAVEL_EFFECT,
+                    _ => false,
                 };
-                slot = Some(
-                    if let Some(animation) = &scene.animation
-                        && id == scene.leader()
-                    {
-                        animation.slot
-                    } else if mount == Mount::Noishe && id == scene.leader() {
-                        4
-                    } else {
-                        locomotion_slot(mount, session.travel.speed())
-                    },
-                );
-                if id == 201 {
+                slot = Some(locomotion_slot(mount, session.travel.speed()));
+                if id == SHIP {
                     let (position, size) =
                         session.travel.ship_pose().unwrap_or((state.position, 0.));
                     scale = Vec3::splat(size);
                     Position::from_map([position.map()[0], position.map()[1], 0.]).unwrap()
-                } else if id == 214 {
+                } else if id == SHIP_TRAVEL_EFFECT {
                     visible &= state.mount == Mount::Ship && session.travel.player_has_control();
                     let fraction = session.travel.speed_fraction();
                     scale = Vec3::splat(0.3 * (1. + fraction));
@@ -1374,12 +1793,6 @@ fn model_pose(
                     slot = Some(0);
                     Position::from_map([state.position.map()[0], state.position.map()[1], 0.])
                         .unwrap()
-                } else if mount == Mount::Rheairds && (204..=212).contains(&id) {
-                    let member = formation
-                        .iter()
-                        .position(|&c| u16::from(c) + 203 == id)
-                        .unwrap_or(0);
-                    flight_position(session, member).0
                 } else {
                     Position::from_map([
                         state.position.map()[0],
@@ -1403,21 +1816,24 @@ fn model_pose(
             Model::Marker(_) => unreachable!(),
         }
     };
-    let fading_vehicle = matches!(instance.model, Model::Actor(200 | 203 | 204..=212));
+    let fading_vehicle = matches!(
+        instance.model,
+        Model::Actor(RHEAIRD | RHEAIRD_EXHAUST) | Model::Character(_, true)
+    );
     if fading_vehicle {
         alpha *= portal.map_or(1., |p| f32::from(p.vehicle_opacity()) / 255.);
         visible &= alpha > 0.;
     }
     let delta = origin.displacement_to(position);
-    if instance.model == Model::Actor(99) {
+    if instance.model == Model::Actor(FIELD_POINT) {
         // Keep discoveries visible across the same ground horizon as other
         // landmarks; the contact radius must not become their draw distance.
         // Long-range vehicle travel still suppresses their interaction/model.
         let distance = delta[0].hypot(delta[1]);
         alpha *= ((10000. - distance) / 2000.).clamp(0., 1.);
-        visible &= !mount.long_range() && alpha > 0.;
+        visible &= !uses_long_range(mount) && alpha > 0.;
     }
-    if matches!(instance.model, Model::Actor(_)) && cinema.is_some() {
+    if matches!(instance.model, Model::Actor(_) | Model::Character(..)) && cinema.is_some() {
         visible = false;
     }
     // Cull the mesh bounds and place each part relative to the actor.
@@ -1493,7 +1909,7 @@ fn model_pose(
                 offset = Vec4::new(0., uv[0], 0., uv[1]);
             } else if instance.model == Model::Actor(effects::BARRIER_MODEL) {
                 offset = Vec4::new(0., uv_offset, 0., 0.);
-            } else if instance.model == Model::Marker(17) {
+            } else if marker_policy == MarkerPresentation::FieldPoint {
                 let scroll = (tick & 127) as f32 / 128.;
                 offset = Vec4::new(scroll, 0., scroll, 0.);
             } else if let Model::Cinematic(actor) = instance.model {
@@ -1520,7 +1936,7 @@ fn model_pose(
             let tint = part.spec.outline_color_for(binding).map_or(Vec4::ONE, |c| {
                 Vec4::from_array(c.map(|v| f32::from(v) / 255.))
             }) * Vec4::new(brightness, brightness, brightness, alpha);
-            let vehicle_blend = if instance.model == Model::Actor(203) {
+            let vehicle_blend = if instance.model == Model::Actor(RHEAIRD_EXHAUST) {
                 Some(Blend::Additive)
             } else {
                 (alpha < 1. || binding.blend).then_some(Blend::Alpha)
@@ -1538,38 +1954,44 @@ fn model_pose(
             });
         }
     }
-    transform.rotation = if instance.barrier.is_some() {
-        Quat::from_rotation_z(heading)
-    } else if instance.landmark.is_none()
-        && instance.enemy.is_none()
-        && matches!(instance.model, Model::Actor(_))
-    {
-        match mount {
-            Mount::Rheairds => flight_rotation(
+    transform.rotation =
+        if instance.barrier.is_some() || instance.landmark.is_some() || instance.enemy.is_some() {
+            Quat::from_rotation_z(heading)
+        } else {
+            travel_rotation(
+                &instance.model,
+                mount,
+                heading,
                 state.camera_yaw,
                 session.travel.pitch(),
                 session.travel.bank(),
-            ),
-            Mount::Ship => Quat::from_rotation_z(
-                std::f32::consts::PI
-                    - state.camera_yaw
-                    - (0.75 * session.travel.bank()).to_radians(),
-            ),
-            _ => Quat::from_rotation_z(heading),
-        }
-    } else {
-        Quat::from_rotation_z(heading)
-    };
+            )
+        };
     out.transform = transform;
     out.visible = visible;
     out.slot = slot;
 }
 
-fn flight_rotation(yaw: f32, pitch: f32, bank: f32) -> Quat {
-    // Pitch and roll belong to the craft's local axes, before world heading.
-    Quat::from_rotation_z(std::f32::consts::PI - yaw - (0.5 * bank).to_radians())
-        * Quat::from_rotation_y(-0.015 * bank)
-        * Quat::from_rotation_x((pitch / 3.).to_radians())
+fn travel_rotation(
+    model: &Model,
+    mount: Mount,
+    heading: f32,
+    yaw: f32,
+    pitch: f32,
+    bank: f32,
+) -> Quat {
+    // Rider meshes are separate roots authored in the craft's local axes.
+    match (mount, model) {
+        (Mount::Rheairds, Model::Actor(_) | Model::Character(_, true)) => {
+            Quat::from_rotation_z(std::f32::consts::PI - yaw - (0.5 * bank).to_radians())
+                * Quat::from_rotation_y(-0.015 * bank)
+                * Quat::from_rotation_x((pitch / 3.).to_radians())
+        }
+        (Mount::Ship, Model::Actor(_)) => {
+            Quat::from_rotation_z(std::f32::consts::PI - yaw - (0.75 * bank).to_radians())
+        }
+        _ => Quat::from_rotation_z(heading),
+    }
 }
 
 /// Native flight formation expands as the craft lifts clear of the terrain.
@@ -1648,11 +2070,11 @@ fn animation_sample<'a>(
             return None;
         };
         (wake.age as f32 / resonance_content::ANIMATION_HZ * effects::WAKE_RATE).min(duration)
-    } else if instance.model == Model::Actor(99) {
+    } else if instance.model == Model::Actor(FIELD_POINT) {
         scene
             .session
             .discovery()
-            .filter(|(id, _)| Some(*id) == instance.landmark)
+            .filter(|(id, _)| Some(*id) == instance.landmark.as_ref())
             .map_or(0., |(_, start)| {
                 (scene.session.events.tick().saturating_sub(start) as f32
                     / resonance_content::ANIMATION_HZ)
@@ -1664,9 +2086,7 @@ fn animation_sample<'a>(
         } else {
             elapsed.min(duration)
         }
-    } else if let Model::Actor(actor) = instance.model
-        && let Some(gait) = scene.effects.particles.gait_elapsed(actor, slot)
-    {
+    } else if let Some(gait) = scene.effects.particles.gait_elapsed(&instance.model, slot) {
         gait / resonance_content::ANIMATION_HZ
     } else {
         resonance_events::AnimationClip::from(&part.spec.clips[index])
@@ -1775,7 +2195,7 @@ fn camera_pose(
     let lead = scene.session.camera.lead(state.alternate_perspective);
     let target = -direction * lead + Vec3::Z * (state.altitude * 0.75 + 85.);
     let eye = target + direction * distance * angle.cos() + Vec3::Z * distance * angle.sin();
-    let bank = if scene.session.travel.displayed_mount().airborne() {
+    let bank = if is_airborne(scene.session.travel.displayed_mount()) {
         scene.session.travel.bank() / 400.
     } else {
         0.
@@ -1787,7 +2207,11 @@ fn camera_pose(
         let mut target = Vec3::from_array(camera.target);
         let mut rotation = Quat::from_array(camera.orientation);
         let center = Vec3::new(eye.x, eye.y, 0.);
-        if playback.id == 520 || (playback.id == 517 && playback.ticks() >= 1620) {
+        if playback
+            .definition
+            .camera_shake
+            .is_some_and(|start| playback.ticks() >= start)
+        {
             // Cosmetic shake is deterministic without consuming encounter RNG.
             let jitter = |axis: u32| {
                 let value = playback
@@ -1921,7 +2345,6 @@ fn camera(
 fn ui(
     mut commands: Commands,
     owner: State,
-    warming: Option<Res<warm::Draws>>,
     mut art: Option<ResMut<Art>>,
     mut prediction: ResMut<crate::field_view::Prediction>,
     display: Res<super::display::Display>,
@@ -1931,7 +2354,7 @@ fn ui(
     mut exit: Failures,
     prompt_device: Res<crate::input_icons::DeviceTracker>,
 ) {
-    let Some(scene) = owner.get().filter(|_| warming.is_none()) else {
+    let Some(scene) = owner.get().filter(|_| exit.warming.is_none()) else {
         return;
     };
     let Some(ui) = art.as_mut().and_then(|a| a.ui.as_mut()) else {
@@ -1955,6 +2378,7 @@ fn ui(
         &mut commands,
         &mut images,
         &mut materials,
+        &server,
     ) {
         exit.fail("World interface failed", error);
     }
@@ -2019,6 +2443,14 @@ mod tests {
 
     #[test]
     fn flight_pitch_and_bank_follow_local_axes_at_every_heading() {
+        let rider = Model::Character(CharacterKey::new("characters/lloyd").unwrap(), true);
+        let flight_rotation = |yaw, pitch, bank| {
+            let pose =
+                |model: &Model| travel_rotation(model, Mount::Rheairds, 0.7, yaw, pitch, bank);
+            let craft = pose(&Model::Actor(RHEAIRD));
+            assert_eq!(pose(&rider), craft, "rider must turn with the craft");
+            craft
+        };
         for yaw in [0., std::f32::consts::FRAC_PI_2, std::f32::consts::PI] {
             let pitch = flight_rotation(yaw, 30., 0.);
             assert!(

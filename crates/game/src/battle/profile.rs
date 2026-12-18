@@ -9,7 +9,7 @@ use resonance_content::battle_profile;
 /// their owning preparation step.
 pub fn apply(
     recoil: &Parameters,
-    profile: &battle_profile::Profile,
+    profile: &battle_profile::ProfileBody,
     actor: &mut Actor,
 ) -> Result<()> {
     super::conditions::apply_profile(profile, &mut actor.conditions)?;

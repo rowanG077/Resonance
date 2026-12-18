@@ -1,4 +1,5 @@
 //! World view pitch and terrain clearance.
+use super::travel::is_airborne;
 use super::{Position, collision::Terrain, travel::Travel};
 use anyhow::Result;
 #[cfg(test)]
@@ -41,7 +42,7 @@ impl Camera {
         } else {
             800.
         };
-        let height = if mount.airborne() {
+        let height = if is_airborne(mount) {
             state.altitude - 100.
         } else if mount == super::travel::Mount::Ship {
             157.
@@ -202,7 +203,11 @@ mod tests {
             camera.step(&travel, &water, near)?;
         }
         assert!((camera.angle() - MINIMUM_ANGLE).abs() < 0.001);
-        locations.appearances.get_mut(&266).unwrap().interaction = Interaction::Disabled;
+        locations
+            .appearances
+            .get_mut(&crate::overworld::landmarks::tests::location(266))
+            .unwrap()
+            .interaction = Interaction::Disabled;
         assert_eq!(
             locations.camera_angle_bound(World::TetheAlla, position, Mount::Ship),
             None

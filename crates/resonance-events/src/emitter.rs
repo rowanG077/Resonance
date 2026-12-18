@@ -22,7 +22,8 @@ use crate::{
     },
 };
 
-pub(crate) const PHASE_PROPERTY: i32 = 33;
+pub(crate) const PHASE_PROPERTY: i32 =
+    symphonia_constants::ActorProperty::EmitterPhase.raw() as i32;
 
 #[derive(Default)]
 pub(crate) struct Assets {
@@ -395,11 +396,13 @@ impl Emitter {
                     *remaining -= 1;
                 }
                 if *phase < 2 {
-                    out.push_model(crate::model_particle::ModelParticle::streak(
-                        actor.resource,
-                        actor.position,
-                        velocity[1].atan2(velocity[0]).to_degrees(),
-                    ));
+                    if let Some(resource) = actor.resource {
+                        out.push_model(crate::model_particle::ModelParticle::streak(
+                            resource,
+                            actor.position,
+                            velocity[1].atan2(velocity[0]).to_degrees(),
+                        ));
+                    }
                     *phase = if *remaining <= 0 { 2 } else { 1 };
                 }
             }
@@ -726,9 +729,12 @@ impl Emitter {
                         actor.position[i] += flight.velocity[i];
                     }
                 }
-                if *afterimages && flight.remaining.is_multiple_of(3) && actor.resource != 0 {
+                if *afterimages
+                    && flight.remaining.is_multiple_of(3)
+                    && let Some(resource) = actor.resource
+                {
                     out.push_model(crate::model_particle::ModelParticle::afterimage(
-                        actor.resource,
+                        resource,
                         actor.position,
                         flight.heading,
                     ));
@@ -1131,6 +1137,7 @@ impl GameWorld {
             result?;
         }
         let direction = normalized([camera[0], camera[1], 0.]);
+        let mut slots = None;
         for birth in output.items {
             match birth {
                 Birth::Sprite(mut p, tint) => {
@@ -1150,7 +1157,8 @@ impl GameWorld {
                         }
                         _ => {}
                     }
-                    let id = self.emit_billboard(p)?;
+                    let slots = slots.get_or_insert_with(|| self.effect_slots(|_| self.tick));
+                    let id = self.emit_billboard_in(p, slots)?;
                     for (channel, color) in self.billboards.get_mut(&id).unwrap().rgba[..3]
                         .iter_mut()
                         .zip(tint)
@@ -1164,7 +1172,8 @@ impl GameWorld {
                     self.emit_model_particle(p, self.tick)?;
                 }
                 Birth::Refraction(p) => {
-                    self.emit_refraction(p)?;
+                    let slots = slots.get_or_insert_with(|| self.effect_slots(|_| self.tick));
+                    self.emit_refraction_in(p, slots)?;
                 }
             }
         }

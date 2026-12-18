@@ -1,8 +1,9 @@
 //! One model-local set of shared textures, motions and dynamics. Each ordered
 //! part may override a value, including an explicit empty array. No file lookup
 //! or recursive inheritance is involved; preparation receives ordinary parts.
-use serde::{Deserialize, Serialize, de::DeserializeOwned, ser::SerializeMap};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Map, Value};
+use symphonia_script::schema::{AssetSchema, Graph, Shape, TypeId};
 
 const SETTINGS: [&str; 3] = ["textures", "clips", "secondary_motion"];
 
@@ -17,6 +18,62 @@ pub fn deserialize<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
     deserializer: D,
 ) -> Result<Vec<P>, D::Error> {
     deserialize_named(deserializer, "parts")
+}
+
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+struct Parts<P> {
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[asset_schema(as = "Shared")]
+    shared: Map<String, Value>,
+    #[asset_schema(as = "Vec<Part<P>>")]
+    parts: Vec<P>,
+}
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+struct Layers<P> {
+    #[serde(default, skip_serializing_if = "Map::is_empty")]
+    #[asset_schema(as = "Shared")]
+    shared: Map<String, Value>,
+    #[asset_schema(as = "Vec<Part<P>>")]
+    layers: Vec<P>,
+}
+
+struct Part<P>(std::marker::PhantomData<P>);
+
+impl<P: AssetSchema> AssetSchema for Part<P> {
+    fn register(graph: &mut Graph) -> TypeId {
+        graph.declare::<Self>(|graph| {
+            let part = graph.register::<P>();
+            let mut fields = graph.fields(part);
+            for field in &mut fields {
+                if SETTINGS.contains(&field.name.as_str()) {
+                    // Absence inherits the shared value. An explicit empty array overrides it.
+                    field.optional = true;
+                    field.default = None;
+                }
+            }
+            Shape::Record(fields)
+        })
+    }
+}
+
+struct Shared;
+
+impl AssetSchema for Shared {
+    fn register(graph: &mut Graph) -> TypeId {
+        graph.declare::<Self>(|graph| {
+            let part = graph.register::<Part<crate::ScenePart>>();
+            let mut fields = graph.fields(part);
+            fields.retain(|field| SETTINGS.contains(&field.name.as_str()));
+            Shape::Record(fields)
+        })
+    }
+}
+
+pub struct Wire;
+impl<P: AssetSchema + Serialize> symphonia_script::schema::Wire<Vec<P>> for Wire {
+    fn register(graph: &mut Graph) -> TypeId {
+        graph.register::<Parts<P>>()
+    }
 }
 
 fn serialize_named<S: serde::Serializer, P: Serialize>(
@@ -44,37 +101,36 @@ fn serialize_named<S: serde::Serializer, P: Serialize>(
             }
         }
     }
-    let mut map = serializer.serialize_map(None)?;
-    if !shared.is_empty() {
-        map.serialize_entry("shared", &shared)?;
+    let parts = std::mem::take(parts)
+        .into_iter()
+        .map(|part| {
+            let Value::Object(part) = part else {
+                unreachable!("serialized model part")
+            };
+            part
+        })
+        .collect();
+    if name == "parts" {
+        Parts { shared, parts }.serialize(serializer)
+    } else {
+        Layers {
+            shared,
+            layers: parts,
+        }
+        .serialize(serializer)
     }
-    map.serialize_entry(name, parts)?;
-    map.end()
 }
 
 fn deserialize_named<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
     deserializer: D,
     name: &str,
 ) -> Result<Vec<P>, D::Error> {
-    // Typed fields let serde's flattened struct consume these keys. A generic
-    // map would leave them visible to the parent's deny_unknown_fields check.
-    #[derive(Deserialize)]
-    struct Parts {
-        #[serde(default)]
-        shared: Map<String, Value>,
-        parts: Vec<Map<String, Value>>,
-    }
-    #[derive(Deserialize)]
-    struct Layers {
-        #[serde(default)]
-        shared: Map<String, Value>,
-        layers: Vec<Map<String, Value>>,
-    }
+    // Typed fields let Serde's flattened struct consume exactly these wire keys.
     let (shared, parts) = if name == "parts" {
-        let value = Parts::deserialize(deserializer)?;
+        let value = Parts::<Map<String, Value>>::deserialize(deserializer)?;
         (value.shared, value.parts)
     } else {
-        let value = Layers::deserialize(deserializer)?;
+        let value = Layers::<Map<String, Value>>::deserialize(deserializer)?;
         (value.shared, value.layers)
     };
     for key in shared.keys() {
@@ -98,6 +154,13 @@ fn deserialize_named<'de, D: serde::Deserializer<'de>, P: DeserializeOwned>(
 /// Battle attachments call the same ordered parts `layers`.
 pub mod layers {
     use super::*;
+    pub struct Wire;
+    impl<P: AssetSchema + Serialize> symphonia_script::schema::Wire<Vec<P>> for Wire {
+        fn register(graph: &mut Graph) -> TypeId {
+            graph.register::<Layers<P>>()
+        }
+    }
+
     pub fn serialize<S: serde::Serializer, P: Serialize>(
         parts: &[P],
         serializer: S,
@@ -133,7 +196,12 @@ mod tests {
     #[test]
     fn shared_settings_expand_without_changing_part_order_or_clip_targets() -> anyhow::Result<()> {
         let before = model();
-        let prepared: Model = serde_json::from_value(before.clone())?;
+        let mut graph = Graph::default();
+        let schema = graph.register::<Model>();
+        let selected = graph
+            .normalize(schema, before.clone())
+            .map_err(anyhow::Error::msg)?;
+        let prepared: Model = serde_json::from_value(selected)?;
         assert_eq!(prepared.parts.len(), 2);
         assert_eq!(prepared.parts[0].resource, 0);
         assert_eq!(prepared.parts[1].resource, 1);
@@ -157,11 +225,21 @@ mod tests {
 
     #[test]
     fn edits_to_shared_settings_propagate_and_empty_overrides_stay_empty() -> anyhow::Result<()> {
-        let mut source = model();
-        source["shared"]["textures"][0] = "model/modded.ktx2".into();
-        source["parts"][1]["clips"] = serde_json::json!([]);
-        source["parts"][1]["secondary_motion"] = serde_json::json!([]);
-        let prepared: Model = serde_json::from_value(source)?;
+        let files = crate::library::tests::Fixture::new();
+        let key = crate::field::document::ModelKey::new("models/field/test")?;
+        files.publish("base", &key.entry_path(), model());
+        files.write(
+            "mod/models/field/test/model.patch.sym",
+            br#"script assets; use assets::FieldModel;
+                fn clear(part: FieldModel::Part) -> FieldModel::Part {
+                    let mut p = part; p.clips = []; p.secondary_motion = []; return p;
+                }
+                pub fn patch(original: FieldModel) -> FieldModel {
+                    let mut m = original; m.shared.textures[0] = "model/modded.ktx2";
+                    m.parts[1] = clear(m.parts[1]); return m;
+                }"#,
+        );
+        let prepared = files.open(&["mod"])?.snapshot().capture_resource(&key)?;
         assert!(
             prepared
                 .parts
@@ -212,6 +290,16 @@ mod tests {
             source["shared"] = value;
             assert!(serde_json::from_value::<Model>(source).is_err());
         }
+        let mut source = model();
+        let mut graph = Graph::default();
+        let schema = graph.register::<Model>();
+        source["parts"][0]["misspelled"] = 15.into();
+        assert!(
+            graph
+                .normalize(schema, source)
+                .unwrap_err()
+                .contains("misspelled")
+        );
         let mut source = model();
         source["unused"] = true.into();
         assert!(serde_json::from_value::<Model>(source).is_err());

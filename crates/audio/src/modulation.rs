@@ -1,7 +1,7 @@
 //! Periodic pitch and volume controls.
 use anyhow::{Result, ensure};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
 pub struct Tables {
     #[serde(with = "crate::package::array")]
     pub sine: [i16; 1024],

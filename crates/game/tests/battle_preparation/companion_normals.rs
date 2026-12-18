@@ -1,35 +1,30 @@
 use super::*;
 use crate::prepare_party_fixture;
 use resonance_battle::{Activity, ControlInput, Cue, NormalAttack, Playback};
-use resonance_content::session::SessionData;
 
 #[test]
 #[ignore = "requires current party and weapon publications; no devices"]
 fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
-    let root = common::asset_root();
-
-    let files = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
+    let (files, session, menu) = super::installed_session()?;
     let weapons = [135, 159, 175, 190, 205, 228, 242, 258, 228];
-    let menu: resonance_content::menu_data::MenuData =
-        resonance_content::menu_data::MenuData::load(&files)?;
-    let session: SessionData = resonance_content::session::SessionData::load(&files)?;
     let mut party = resonance_events::party::Party::new(&session, Default::default())
         .map_err(anyhow::Error::msg)?;
     let mut missed_contacts = Vec::new();
     for character in 1..=9 {
         let index = usize::from(character - 1);
         let name = format!("{:?}", battle::party::Character::try_from(character)?);
-        party.formation = vec![character];
+        let key = native_key::<resonance_content::characters::Entry>(&files, u32::from(character))?;
+        party.formation = vec![key.clone()];
+        party.field_leader = Some(key.clone());
         party.settings.battle_controls[0] = 0;
-        let member = &mut party.members[index];
-        member.equipment = [0; 6];
-        member.equipment[0] = weapons[index];
-        member.ex_skills = [0; 4];
+        let member_index = party.member_index(&key).map_err(anyhow::Error::msg)?;
+        let member = &mut party.members[member_index];
+        member.equipment = Default::default();
+        member.equipment[0] = Some(native_key::<resonance_content::items::Entry>(
+            &files,
+            weapons[index],
+        )?);
+        member.ex_skills = Default::default();
         member.compound_ex_skills.clear();
         member.hp = 1;
         member.tp = 0;
@@ -63,14 +58,13 @@ fn all_nine_characters_normal_attacks_hit_and_finish() -> Result<()> {
         if character == 5 {
             owner.equipment.base_element = Some(resonance_battle::Element::Fire);
         }
-        let (bindings, _) = super::normal_attack::resources(&files, character, &model)?;
+        let (bindings, control) = super::normal_attack::resources(&files, character, &model)?;
         // Contacts require a recipient with complete reaction resources.
-        let enemy = prepare_enemy_fixture(&files, menu.monsters()?.records[36].id, 0, 2)?;
+        let enemy = prepare_enemy_fixture(&files, 36, 0, 2)?;
         let mut target = enemy.actor;
         target.position = [0., 0., 100.];
         target.hp = 10000;
         target.equipment.max_hp = 10000;
-        let control = super::normal_attack::control(&files, character, &model)?;
         let mut playable = std::collections::BTreeSet::new();
         for airborne in [false, true] {
             for x in [-127, 0, 127] {

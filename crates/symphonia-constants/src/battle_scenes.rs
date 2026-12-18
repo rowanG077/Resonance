@@ -1,8 +1,21 @@
 //! Stored spell and skill sequences.
 //! Publication names are independent of localized battle captions.
 
+// Battle camera commands start at 2. Commands 0 and 1 serve other purposes.
+ids! { pub enum BattleCameraCommand: u8 {
+    SetPose = 2, MoveTo = 3, MoveBy = 4, PitchTo = 5, PitchBy = 6,
+    HeadingTo = 7, HeadingBy = 8, MoveInHeading = 9, SetFovTenths = 10,
+} }
+// Control preferences follow one-based formation slots. An invalid slot
+// reads the first slot's preference without changing it.
+ids! { pub enum BattleControlSlot: u8 { Slot1 = 1, Slot2 = 2, Slot3 = 3, Slot4 = 4 } }
+// The new game menu offers Manual, Semi-Auto and Auto.
+ids! { pub enum BattleControlMode: i32 { Query = -1, Manual = 0, SemiAuto = 1, Auto = 2 } }
+
 ids! {
-    pub enum BattleSceneId: u16 {
+    /// Stored action sequence for a spell, summon, or unison attack.
+    /// ArenaId identifies the battlefield where the sequence plays.
+    pub enum BattleSequenceId: u16 {
         Spread = 201 => "spread-0201",
         TidalWave = 202 => "tidal-wave-0202",
         AquaLaser = 203 => "aqua-laser-0203",
@@ -71,7 +84,9 @@ ids! {
         SummonDarkness = 291 => "summon-darkness-0291",
         SummonBirth = 292 => "summon-birth-0292",
         SummonOrigin = 293 => "summon-origin-0293",
-        Scene = 296 => "scene-0296",
+        /// Sequence for Colette's technique 251. Its battle cut-in
+        /// reveals the name Holy Judgment.
+        HolyJudgment = 296 => "scene-0296",
         PowBlade = 301 => "pow-blade-0301",
         CrossThrust = 302 => "cross-thrust-0302",
         MirageThrustAndPowerThrust = 303 => "mirage-thrust-and-power-thrust-0303",
@@ -104,7 +119,9 @@ ids! {
     pub enum BattleEventId: u16 {
         VidarrOpening = 2 => "vidarr-opening",
         VidarrRescue = 3 => "vidarr-rescue",
-        UnidentifiedEvent4 = 4 => "unidentified-event-0004",
+        /// Either dialogue choice awards Soul Eater. Once the notice closes,
+        /// the party receives credit for both the quest and the Devil's Arm.
+        SoulEaterReward = 4 => "unidentified-event-0004",
         UnidentifiedEvent5 = 5 => "unidentified-event-0005",
         UnidentifiedEvent6 = 6 => "unidentified-event-0006",
         UnidentifiedEvent7 = 7 => "unidentified-event-0007",

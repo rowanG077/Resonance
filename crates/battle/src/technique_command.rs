@@ -32,127 +32,14 @@ pub struct PreparedTechnique {
     pub element: Option<crate::Element>,
 }
 
-#[cfg(test)]
-mod elemental_tests {
-    use super::*;
-    use crate::{ActionKey, ActionRequest, BattleInput, Side};
-    use resonance_content::arte::{Catalogue, elemental};
-    use std::sync::Arc;
-
-    #[test]
-    fn elemental_use_learns_at_fifty_and_remains_available_without_equipment() -> Result<()> {
-        for enabled in [false, true] {
-            for variant in elemental::VARIANTS {
-                let mut owner = crate::tests::actor(Side::Party);
-                owner.control = crate::Control::Auto;
-                owner.equipment.base_element = Some(variant.element);
-                let mut target = crate::tests::actor(Side::Enemy);
-                target.position[0] = 100.;
-                let definition = crate::ActionDefinition {
-                    normal: None,
-                    tp_cost: 7,
-                    execution: crate::ActionExecution::Attack(crate::tests::attack(1)),
-                };
-                let catalogue = Catalogue {
-                    definitions: vec![Default::default(); usize::from(variant.id) + 1],
-                    learning: vec![vec![variant.base, variant.id]],
-                };
-                let member = crate::learning::LearningCatalogue::new(Arc::new(catalogue))
-                    .with_elemental_learning(enabled)
-                    .prepare_member(crate::learning::LearningEntry {
-                        character: crate::Character::Lloyd,
-                        level: 1,
-                        balance: 0,
-                        story_unlocked: true,
-                        current: [TechniqueId(variant.base)].into_iter().collect(),
-                        counts: [
-                            (TechniqueId(variant.base), 199),
-                            (TechniqueId(variant.id), 49),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    })?;
-                let mut battle = PreparedBattle::new(
-                    vec![
-                        (
-                            owner,
-                            crate::ActorSetup {
-                                techniques: vec![
-                                    crate::tests::technique(ActionKey(0), variant.base),
-                                    crate::tests::technique(ActionKey(1), variant.id),
-                                ],
-                                ..Default::default()
-                            },
-                        ),
-                        (target, Default::default()),
-                    ],
-                    vec![definition.clone(), definition].into(),
-                    1,
-                )?
-                .with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
-                    actor: ActorId(0),
-                    member,
-                }])?
-                .finish()?;
-                let request = ActionRequest {
-                    actor: ActorId(0),
-                    target: ActorId(1),
-                    action: ActionKey(0),
-                };
-                battle.record_unison_use(ActorId(0), ActionKey(1))?;
-                assert_eq!(
-                    battle.technique_uses(ActorId(0), TechniqueId(variant.id)),
-                    Some(49)
-                );
-                battle.start(request, &mut vec![])?;
-                let (&id, action) = battle.sequences().next().expect("elemental action starts");
-                assert_eq!(action.action, ActionKey(1));
-                assert_eq!(
-                    battle.technique_uses(ActorId(0), TechniqueId(variant.base)),
-                    Some(200)
-                );
-                assert_eq!(
-                    battle.technique_uses(ActorId(0), TechniqueId(variant.id)),
-                    Some(50)
-                );
-                assert_eq!(battle.actors[0].proficiency, 4);
-                assert_eq!(battle.technique_acquisitions().len(), usize::from(enabled));
-                while battle.timed_hold_remaining().is_some() {
-                    battle.step(BattleInput::default())?;
-                }
-                battle.step(BattleInput {
-                    interrupt: vec![id],
-                    ..Default::default()
-                })?;
-                battle.actors[0].equipment.base_element = None;
-                assert_eq!(
-                    battle.learned_technique(ActorId(0), ActionKey(1)).is_some(),
-                    enabled
-                );
-                if enabled {
-                    battle.start(
-                        ActionRequest {
-                            action: ActionKey(1),
-                            ..request
-                        },
-                        &mut vec![],
-                    )?;
-                    assert_eq!(
-                        battle.technique_uses(ActorId(0), TechniqueId(variant.id)),
-                        Some(51)
-                    );
-                    assert_eq!(battle.actors[0].proficiency, 4);
-                    assert_eq!(battle.technique_acquisitions().len(), 1);
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
 pub type AssistShortcuts = [Option<(ActorId, crate::ActionKey)>; 2];
 
 impl crate::prepare::BattleResources {
+    pub(crate) fn elemental_base(&self, variant: TechniqueId) -> Option<TechniqueId> {
+        self.elemental_variants
+            .iter()
+            .find_map(|(&(base, _), &id)| (id == variant).then_some(base))
+    }
     pub(crate) fn technique(
         &self,
         actor: ActorId,
@@ -167,13 +54,45 @@ impl crate::prepare::BattleResources {
 }
 
 impl PreparedBattle {
+    pub fn with_elemental_variants(
+        mut self,
+        variants: impl IntoIterator<Item = (TechniqueId, crate::Element, TechniqueId)>,
+    ) -> Result<Self> {
+        for (base, element, variant) in variants {
+            ensure!(
+                base != variant
+                    && self.resources.elemental_base(variant).is_none()
+                    && self
+                        .resources
+                        .elemental_variants
+                        .insert((base, element), variant)
+                        .is_none(),
+                "ambiguous elemental arte relationship"
+            );
+        }
+        Ok(self)
+    }
     pub(crate) fn validate_actor_techniques(&self) -> Result<()> {
+        for (&(base, element), &variant) in &self.resources.elemental_variants {
+            let mut admitted = false;
+            for setup in &self.resources.actor_setup {
+                if let Some(row) = setup.techniques.iter().find(|row| row.catalogue == variant) {
+                    ensure!(
+                        row.element == Some(element)
+                            && setup.techniques.iter().any(|row| row.catalogue == base),
+                        "elemental variant has no prepared base or matching element"
+                    );
+                    admitted = true;
+                }
+            }
+            ensure!(admitted, "elemental variant is not prepared");
+        }
         for (index, setup) in self.resources.actor_setup.iter().enumerate() {
             ensure!(
                 setup.techniques.is_empty() || self.actors[index].side == crate::Side::Party,
                 "techniques require a party actor"
             );
-            if let Some(rule) = setup.cast_replacement {
+            if let Some(rule) = &setup.cast_replacement {
                 ensure!(
                     rule.input != rule.output
                         && !matches!(
@@ -194,7 +113,6 @@ impl PreparedBattle {
             let mut actions = std::collections::BTreeSet::new();
             let mut catalogues = std::collections::BTreeSet::new();
             for row in &setup.techniques {
-                ensure!(row.catalogue.0 > 0, "invalid technique catalogue identity");
                 ensure!(
                     row.capabilities.target != TechniqueTarget::Unavailable,
                     "technique target is unavailable"
@@ -266,22 +184,22 @@ impl Battle {
             .saturating_add(1);
         let owner = &self.actors[actor.index()];
         let element = crate::damage::resolve_element(crate::HitElement::Inherited, owner);
-        let Some(variant) = elemental::VARIANTS.iter().find(|variant| {
-            variant.base == base.0
-                && element == Some(variant.element)
-                && uses >= elemental::ACTIVATION_USES
-        }) else {
+        let Some(variant) = element
+            .and_then(|element| self.prepared.elemental_variants.get(&(base, element)))
+            .copied()
+            .filter(|_| uses >= elemental::ACTIVATION_USES)
+        else {
             return (action, None);
         };
         let Some(replacement) = self
-            .prepared_technique(actor, TechniqueId(variant.id))
+            .prepared_technique(actor, variant)
             .map(|row| row.action)
         else {
             return (action, None);
         };
         // Pow Hammer's lucky Toss Hammer takes precedence over its ice variant.
         // Select its existing inline track here so the luck roll happens once.
-        if variant.id == elemental::ICE_HAMMER
+        if element == Some(crate::Element::Ice)
             && let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
             && let Some((0, crate::AttackEvent::ChooseHammer(variants))) = attack.events.first()
         {
@@ -499,9 +417,9 @@ impl Battle {
         };
         let accepted = self.begin_approach(
             crate::ActionRequest {
-                actor: actor,
-                target: target,
-                action: action,
+                actor,
+                target,
+                action,
             },
             None,
             parameters,
@@ -557,6 +475,117 @@ impl Battle {
         })? {
             let count = &mut self.ledger.achievements[owner.index()].assist_commands;
             *count = count.saturating_add(1).min(10);
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod elemental_tests {
+    use super::*;
+    use crate::{ActionKey, ActionRequest, BattleInput, Side};
+    use resonance_content::arte::elemental;
+    use std::sync::Arc;
+
+    #[test]
+    fn elemental_use_learns_at_fifty_and_remains_available_without_equipment() -> Result<()> {
+        for enabled in [false, true] {
+            for variant in elemental::VARIANTS {
+                let mut owner = crate::tests::actor(Side::Party);
+                owner.control = crate::Control::Auto;
+                owner.equipment.base_element = Some(variant.element);
+                owner.tp = 8;
+                let mut target = crate::tests::actor(Side::Enemy);
+                target.position[0] = 100.;
+                let definition = |tp_cost| crate::ActionDefinition {
+                    normal: None,
+                    tp_cost,
+                    execution: crate::ActionExecution::Attack(crate::tests::attack(1)),
+                };
+                // Runtime catalogue positions deliberately differ from every native selector.
+                let catalogue = crate::tests::learning_catalogue(2, &[0, 1]);
+                let member = crate::learning::LearningCatalogue::new(Arc::new(catalogue.build()))?
+                    .with_elemental_artes([crate::tests::arte_key(1)])?
+                    .with_elemental_learning(enabled)
+                    .prepare_member(crate::learning::LearningEntry {
+                        character: crate::tests::learning_owner(),
+                        level: 1,
+                        balance: 0,
+                        story_unlocked: true,
+                        current: [TechniqueId(0)].into_iter().collect(),
+                        counts: [(TechniqueId(0), 199), (TechniqueId(1), 49)]
+                            .into_iter()
+                            .collect(),
+                    })?;
+                let mut promoted = crate::tests::technique(ActionKey(1), 1);
+                promoted.element = Some(variant.element);
+                let mut battle = PreparedBattle::new(
+                    vec![
+                        (
+                            owner,
+                            crate::ActorSetup {
+                                techniques: vec![
+                                    crate::tests::technique(ActionKey(0), 0),
+                                    promoted,
+                                ],
+                                ..Default::default()
+                            },
+                        ),
+                        (target, Default::default()),
+                    ],
+                    vec![definition(7), definition(12)].into(),
+                    1,
+                )?
+                .with_elemental_variants([(TechniqueId(0), variant.element, TechniqueId(1))])?
+                .with_technique_learning_members(vec![crate::learning::TechniqueLearningMember {
+                    actor: ActorId(0),
+                    member,
+                }])?
+                .finish()?;
+                let request = ActionRequest {
+                    actor: ActorId(0),
+                    target: ActorId(1),
+                    action: ActionKey(0),
+                };
+                battle.record_unison_use(ActorId(0), ActionKey(1))?;
+                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(49));
+                battle.start(request, &mut vec![])?;
+                let (&id, action) = battle.sequences().next().expect("elemental action starts");
+                assert_eq!(action.action, ActionKey(1));
+                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(0)), Some(200));
+                assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(50));
+                assert_eq!(battle.actors[0].proficiency, 4);
+                assert_eq!(battle.technique_acquisitions().len(), usize::from(enabled));
+                while battle.timed_hold_remaining().is_some() {
+                    battle.step(BattleInput::default())?;
+                }
+                battle.step(BattleInput::default())?;
+                assert_eq!(battle.actors[0].tp, if enabled { 8 } else { 1 });
+                battle.step(BattleInput {
+                    interrupt: vec![id],
+                    ..Default::default()
+                })?;
+                battle.actors[0].equipment.base_element = None;
+                assert_eq!(
+                    battle.learned_technique(ActorId(0), ActionKey(1)).is_some(),
+                    enabled
+                );
+                if enabled {
+                    battle.actors[0].tp = 15;
+                    battle.start(
+                        ActionRequest {
+                            action: ActionKey(1),
+                            ..request
+                        },
+                        &mut vec![],
+                    )?;
+                    assert_eq!(battle.technique_uses(ActorId(0), TechniqueId(1)), Some(51));
+                    assert_eq!(battle.actors[0].proficiency, 4);
+                    assert_eq!(battle.technique_acquisitions().len(), 1);
+                    battle.step(BattleInput::default())?;
+                    assert_eq!(battle.actors[0].tp, 3);
+                }
+            }
         }
         Ok(())
     }

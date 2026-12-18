@@ -5,33 +5,34 @@ use resonance_battle::{
     Element, PreparedSpell, RecoveryTargets, SpellBenefit, SpellOrigin, SpellRecovery,
     conditions::Buff,
 };
-use resonance_content::{arte::Catalogue, battle_effect::Tints};
+use resonance_content::battle_effect::Tints;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::TechniqueId;
 
-pub(super) fn native(catalogue: u16) -> Option<u16> {
-    match catalogue {
-        137 | 229..=231 => Some(276),
-        138 | 232..=234 => Some(277),
-        _ => None,
-    }
+pub(super) fn supports(technique: TechniqueId) -> bool {
+    matches!(
+        technique,
+        TechniqueId::SSealFire
+            | TechniqueId::SSealWater
+            | TechniqueId::SSealWind
+            | TechniqueId::SSealLight
+            | TechniqueId::TSealEarth
+            | TechniqueId::TSealIce
+            | TechniqueId::TSealLightning
+            | TechniqueId::TSealDarkness
+    )
 }
 
 pub(super) fn prepare(
-    catalogue: u16,
-    techniques: &Catalogue,
+    element: Option<Element>,
     bank: &EffectResource,
     tints: &Tints,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let index = techniques.definition(usize::from(catalogue))?.element;
-    let element = index
-        .checked_sub(1)
-        .and_then(|index| Element::ALL.get(usize::from(index)))
-        .copied()
-        .context("elemental seal has no enchantment element")?;
-    const ENCHANT_EFFECT: u16 = 47;
-    let effect = resources.effect_member(bank, ENCHANT_EFFECT)?;
+    let element = element.context("elemental seal has no enchantment element")?;
+    let effect = resources.effect_member(bank, TechniqueEffect::ElementalSeal.raw())?;
     let tint = tints
-        .effect(usize::from(index))
+        .effect(element as usize + 1)
         .context("missing elemental seal colors")?;
     let [r, g, b, _] = tints.actors.buff;
     Ok(PreparedSpell {

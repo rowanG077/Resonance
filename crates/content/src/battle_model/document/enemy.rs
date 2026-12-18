@@ -1,13 +1,13 @@
 //! Enemy model references keep native component slots and explicit shared bodies.
 use super::*;
-use crate::model_preview::{ModelPreview, document as previews};
+use crate::model_preview::ModelPreview;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub attachment_nodes: BTreeMap<u8, String>,
-    pub model: String,
+    pub model: crate::model_preview::Key,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secondary_body: Option<Secondary>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -24,7 +24,7 @@ pub struct Definition {
     pub trails: BTreeMap<u8, TrailDefinition>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Secondary {
     pub model_slot: u8,
@@ -32,7 +32,7 @@ pub struct Secondary {
     pub model: Model,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Variant {
     pub model: Model,
@@ -55,15 +55,22 @@ pub fn capture(
     null_motions: &BTreeSet<u16>,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
-) -> Result<Captured> {
+) -> Result<Option<Captured>> {
     ensure!(!cancelled(), "enemy model preparation cancelled");
-    let mut preview = previews::read(&definition.model, |resource| {
-        snapshot.read(resource, JSON_LIMIT)
-    })?;
+    let mut preview: ModelPreview = snapshot.capture_resource(&definition.model)?;
+    let model_path = definition.model.entry_path();
     for part in &mut preview.parts {
-        capture_scene(
+        // A failed preview mesh can be omitted. Once decoded, the declared
+        // rig and its attachment nodes must agree with the actual model.
+        let mesh = diagnostics.preload(&model_path, cancelled, || {
+            prepare_scene_mesh(snapshot, &model_path, &mut part.scene, cancelled)
+        })?;
+        if mesh.is_none() {
+            return Ok(None);
+        }
+        capture_scene_assets(
             snapshot,
-            &definition.model,
+            &model_path,
             &mut part.scene,
             diagnostics,
             cancelled,
@@ -162,7 +169,7 @@ pub fn capture(
         snapshot.read(path, JSON_LIMIT)
     })?;
     ensure!(!cancelled(), "enemy model preparation cancelled");
-    Ok(Captured {
+    Ok(Some(Captured {
         preview,
         source: Enemy {
             body,
@@ -174,5 +181,5 @@ pub fn capture(
             weapon_variants,
             trails,
         },
-    })
+    }))
 }

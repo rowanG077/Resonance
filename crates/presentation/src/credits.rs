@@ -55,12 +55,7 @@ impl Artwork {
         let mut images = Vec::new();
         let mut surfaces = Vec::new();
         for picture in &manifest.pictures {
-            let image = server
-                .load_builder()
-                .with_settings(|s: &mut ImageLoaderSettings| {
-                    s.is_srgb = false;
-                })
-                .load(picture.path.clone());
+            let image = server.load(picture.path.clone());
             surfaces.push(materials.add(Surface {
                 source: image.clone(),
                 sampling: image.clone(),

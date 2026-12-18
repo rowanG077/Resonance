@@ -3,10 +3,10 @@ pub(crate) mod defaults;
 pub mod diagnostics;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
+pub mod action;
 pub mod animation;
 pub mod appearance;
 pub mod arte;
-pub mod authoring;
 pub mod battle_action;
 pub mod battle_audio;
 pub mod battle_conditions;
@@ -33,13 +33,14 @@ pub mod camera_motion;
 pub mod characters;
 mod collision_mesh;
 pub mod cooking;
+pub mod costumes;
 pub mod credits;
 pub mod effect;
 pub mod ex_skills;
 pub mod field;
 pub mod field_audio;
 pub mod figurine;
-pub mod flac;
+pub use resonance_audio::flac;
 pub mod font;
 pub mod foraging;
 pub mod game_over;
@@ -61,20 +62,21 @@ pub mod physical_scene;
 pub mod preparation;
 pub mod prepared;
 pub mod random;
-pub mod resource;
+pub mod resources;
+pub mod scenario;
 pub(crate) mod scene_clips;
 mod scene_materials;
 pub mod secondary_motion;
 pub mod session;
 pub mod skit;
-pub mod source;
+pub mod sound;
 pub mod startup;
+mod text;
 pub mod texture;
 mod texture_timeline;
 pub mod titles;
 mod ui_art;
 
-pub const CONTENT_VERSION: u32 = library::VERSION;
 pub const WIDTH: u32 = 640;
 pub const HEIGHT: u32 = 480;
 /// Authored animation time unit; simulation runs at its separate NTSC cadence.
@@ -100,7 +102,7 @@ pub fn validate_asset_path(name: &str) -> anyhow::Result<()> {
 
 pub type TitleAssets = Vec<startup::Artwork>;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ScenePart {
     #[serde(default, skip_serializing_if = "defaults::is_default")]
     pub resource: u16,
@@ -146,10 +148,16 @@ pub struct ScenePart {
     pub secondary_motion: secondary_motion::Definition,
 }
 
+pub(crate) type MotionSources =
+    std::collections::BTreeMap<String, (Arc<[u8]>, animation::NamedMotion)>;
+type PreparedClip = (SceneClip, Arc<[u8]>, Arc<animation::Motion>);
+
+type BoundMotion = (Arc<[u8]>, Arc<animation::Motion>);
+
 #[derive(Debug)]
 pub struct PreparedMotions {
     bones: Vec<String>,
-    clips: Vec<Option<(SceneClip, Arc<[u8]>, Arc<animation::Motion>)>>,
+    clips: Vec<Option<PreparedClip>>,
     _sources: Vec<Arc<animation::NamedMotion>>,
 }
 
@@ -190,10 +198,9 @@ impl ScenePart {
             .iter()
             .map(|bone| &bone.name)
             .eq(&self.bone_names)
+            && let Some(motion) = self.prepared_motion(index, bytes)
         {
-            if let Some(motion) = self.prepared_motion(index, bytes) {
-                return Ok(motion);
-            }
+            return Ok(motion);
         }
         let clip = self
             .clips
@@ -212,29 +219,53 @@ impl ScenePart {
             .collect()
     }
 
-    /// Every supplied curve has been validated against this part's bone names.
-    pub(crate) fn retain_motions(
+    /// Bind required motions once for both gameplay timing and rendering.
+    pub(crate) fn prepare_motions(
         &mut self,
-        motions: Vec<Option<(Arc<[u8]>, Arc<animation::Motion>)>>,
-    ) {
+        mut read: impl FnMut(&str) -> anyhow::Result<Arc<[u8]>>,
+        context: &str,
+    ) -> anyhow::Result<()> {
+        use anyhow::Context;
+        let mut sources = MotionSources::new();
+        let mut motions = Vec::with_capacity(self.clips.len());
+        for clip in &self.clips {
+            let bound = clip
+                .bind_captured(read(&clip.motion)?, &self.bone_names, &mut sources)
+                .with_context(|| format!("{context} {}", clip.motion))?;
+            motions.push(Some(bound));
+        }
+        self.retain_motions(motions);
+        Ok(())
+    }
+
+    /// Every supplied curve has been validated against this part's bone names.
+    pub(crate) fn retain_motions(&mut self, motions: Vec<Option<BoundMotion>>) {
         self.retain_motions_with_sources(motions, Vec::new());
     }
 
     pub(crate) fn retain_motions_with_sources(
         &mut self,
-        motions: Vec<Option<(Arc<[u8]>, Arc<animation::Motion>)>>,
+        motions: Vec<Option<BoundMotion>>,
         sources: Vec<Arc<animation::NamedMotion>>,
     ) {
         assert_eq!(motions.len(), self.clips.len());
+        if motions.is_empty() {
+            self.prepared_motions = None;
+            return;
+        }
         self.prepared_motions = Some(Arc::new(PreparedMotions {
             bones: self.bone_names.clone(),
             _sources: sources,
             clips: self
                 .clips
-                .iter()
-                .cloned()
+                .iter_mut()
                 .zip(motions)
-                .map(|(clip, data)| data.map(|(bytes, motion)| (clip, bytes, motion)))
+                .map(|(clip, data)| {
+                    data.map(|(bytes, motion)| {
+                        clip.duration_seconds = motion.duration_frames / animation::FRAME_HZ;
+                        (clip.clone(), bytes, motion)
+                    })
+                })
                 .collect(),
         }));
     }
@@ -258,7 +289,7 @@ impl ScenePart {
 }
 
 /// Optional vertical atlas channels supplied by character model metadata.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct AppearanceTextures {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eyes: Option<usize>,
@@ -279,14 +310,16 @@ impl AppearanceTextures {
         })
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct AtlasChannel {
     pub texture: usize,
     pub frames: u8,
 }
 
 /// Sampled UV translations at the scene's 60 Hz clock, with an optional intro.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct TextureAnimation<Texture = usize> {
     #[serde(default, skip_serializing_if = "texture_timeline::no_target")]
     pub texture: Texture,
@@ -303,7 +336,9 @@ pub struct TextureAnimation<Texture = usize> {
     pub interpolation: TextureInterpolation,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureInterpolation {
     Step,
@@ -351,7 +386,7 @@ impl<Texture> TextureAnimation<Texture> {
 /// Joint maps are immutable across aliases; editors copy only when changing one.
 pub type JointMap = Arc<std::collections::BTreeMap<String, Option<String>>>;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SceneClip {
     /// Shared authored curves, independent of the geometry and scene instance.
@@ -371,6 +406,25 @@ pub struct SceneClip {
     pub pose_chains: Vec<String>,
 }
 impl SceneClip {
+    pub(crate) fn bind_captured(
+        &self,
+        bytes: Arc<[u8]>,
+        bones: &[String],
+        sources: &mut MotionSources,
+    ) -> anyhow::Result<BoundMotion> {
+        if !sources
+            .get(&self.motion)
+            .is_some_and(|(old, _)| same_bytes(old, &bytes))
+        {
+            sources.insert(
+                self.motion.clone(),
+                (bytes.clone(), animation::NamedMotion::decode(&bytes)?),
+            );
+        }
+        let motion = sources[&self.motion].1.bind_shared(bones, &self.joints)?;
+        Ok((bytes, motion))
+    }
+
     pub fn decode_for_skeleton(
         &self,
         bytes: &[u8],
@@ -404,8 +458,8 @@ impl SceneClip {
 }
 
 /// Ordinary material recipes. Original GPU command words stay in the importer.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SceneMaterial<Order: Default + PartialEq = u32> {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct SceneMaterial {
     #[serde(default, skip_serializing_if = "SceneImage::is_palette")]
     pub image: SceneImage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,28 +480,29 @@ pub struct SceneMaterial<Order: Default + PartialEq = u32> {
     pub depth_write: bool,
     #[serde(default, skip_serializing_if = "is_back_cull")]
     pub cull: CullFace,
-    /// Runtime draws carry their priority; grouped authored surfaces use `()`
-    /// because their mesh assignments carry each draw's priority separately.
-    #[serde(default, skip_serializing_if = "defaults::is_default")]
-    pub draw_order: Order,
+    /// Derived from each mesh assignment in the grouped material wire.
+    #[serde(skip)]
+    pub draw_order: u32,
 }
 
-impl<Order: Default + PartialEq> SceneMaterial<Order> {
-    pub(crate) fn with_draw_order<T: Default + PartialEq>(self, draw_order: T) -> SceneMaterial<T> {
-        SceneMaterial {
-            image: self.image,
-            color: self.color,
-            multiply: self.multiply,
-            vertex_color: self.vertex_color,
-            blend: self.blend,
-            depth_write: self.depth_write,
-            cull: self.cull,
-            draw_order,
-        }
+impl SceneMaterial {
+    pub(crate) fn with_draw_order(mut self, draw_order: u32) -> Self {
+        self.draw_order = draw_order;
+        self
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SceneImage {
     #[default]
@@ -460,7 +515,18 @@ impl SceneImage {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum CullFace {
     #[default]
@@ -472,7 +538,7 @@ fn is_back_cull(cull: &CullFace) -> bool {
     *cull == CullFace::Back
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct TextureBinding {
     pub texture: usize,
     #[serde(default, skip_serializing_if = "defaults::is_default")]
@@ -509,7 +575,17 @@ impl TextureBinding {
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TextureWrap {
     Clamp,
@@ -518,7 +594,7 @@ pub enum TextureWrap {
     Mirror,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CameraKey {
     pub time: f32,
     pub position: [f32; 3],

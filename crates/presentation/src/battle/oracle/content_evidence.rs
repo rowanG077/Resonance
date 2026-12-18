@@ -6,6 +6,36 @@ use resonance_content::{battle_effect, battle_scene, diagnostics::Diagnostics};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Current rules and their selected dependencies retain separate identities.
+#[derive(Serialize)]
+pub(super) struct EnemyEvidence {
+    pub rules: resonance_content::battle_enemy::document::Rules,
+    pub actions: BTreeMap<resonance_content::action::Key, resonance_content::action::Definition>,
+    pub native_executions: BTreeMap<
+        resonance_content::action::Key,
+        Arc<resonance_content::battle_action::EnemyExecution>,
+    >,
+}
+
+impl EnemyEvidence {
+    pub fn native_execution(
+        &self,
+        row: usize,
+    ) -> Result<Option<&resonance_content::battle_action::EnemyExecution>> {
+        let row = self
+            .rules
+            .actions
+            .rows
+            .get(row)
+            .context("missing enemy action row")?;
+        Ok(row
+            .execution
+            .as_ref()
+            .and_then(|key| self.native_executions.get(key))
+            .map(AsRef::as_ref))
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -16,6 +46,8 @@ pub(super) struct Evidence {
     pub entry: String,
     files: BTreeMap<String, Pin>,
     source: Pin,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_inputs: BTreeMap<String, Pin>,
     /// Observer-only original pool selections, indexed by the current prepared template.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     effect_templates: Option<Vec<Vec<usize>>>,
@@ -48,6 +80,9 @@ impl Evidence {
         for path in evidence.files.keys() {
             resonance_content::library::validate_path(path)?;
         }
+        for pin in evidence.source_inputs.values() {
+            pin.read_bytes()?;
+        }
         Ok(evidence)
     }
 
@@ -79,7 +114,14 @@ impl Evidence {
     }
 
     pub fn scene(&self) -> Result<(battle_scene::Scene, battle_effect::SourceBank)> {
-        battle_scene::document::read(&self.entry, &Diagnostics::new(true), |path| self.read(path))
+        let (scene, bank) =
+            battle_scene::document::read(&self.entry, &Diagnostics::new(true), |path| {
+                self.read(path)
+            })?;
+        Ok((
+            scene,
+            bank.context("native scene evidence requires its declared effects bank")?,
+        ))
     }
 
     pub fn current_template(&self, original: usize) -> Result<u64> {
@@ -128,31 +170,73 @@ impl Evidence {
         self.effects()
     }
 
-    fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
-        Ok(serde_json::from_slice(&self.read(path)?)?)
+    pub(super) fn json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        resonance_content::library::decode(&self.read(path)?)
+    }
+
+    pub fn formation(&self, original: u16) -> Result<resonance_content::battle_rules::Formation> {
+        let bindings: resonance_content::resources::NativeBindings<
+            resonance_content::battle_rules::Formation,
+        > = self.json("bindings/formations.jsonc")?;
+        ensure!(
+            bindings.target(original.into())?.entry_path() == self.entry,
+            "formation evidence does not match original selector"
+        );
+        self.json(&self.entry)
     }
 
     pub fn enemy(
         &self,
         id: u8,
     ) -> Result<(
-        resonance_content::battle_enemy::Definition,
+        EnemyEvidence,
         resonance_content::model_preview::ModelPreview,
     )> {
         use resonance_content::{
             battle_enemy::document as enemy, battle_model, model_preview::document as previews,
         };
-        let mappings: resonance_content::library::Mappings = self.json(enemy::MAPPINGS)?;
+        let mappings: resonance_content::resources::NativeBindings<enemy::Entry> =
+            self.json(enemy::MAPPINGS)?;
         ensure!(
-            mappings.resolve(enemy::MAPPINGS, u32::from(id), Some("enemy.json"))? == self.entry,
+            mappings.target(u32::from(id))?.entry_path() == self.entry,
             "enemy evidence does not match its machine ID"
         );
         let entry: enemy::Entry = self.json(&self.entry)?;
-        let artwork = entry
-            .decode_artwork()?
-            .context("enemy evidence has no artwork")?;
+        let artwork = entry.artwork.context("enemy evidence has no artwork")?;
         let rules = entry.rules;
-        let mut preview = previews::read(&artwork.model, |path| self.read(path))?;
+        let mut actions = BTreeMap::new();
+        let mut native_executions = BTreeMap::new();
+        for key in rules
+            .actions
+            .rows
+            .iter()
+            .filter_map(|row| row.execution.as_ref())
+        {
+            if actions.contains_key(key) {
+                continue;
+            }
+            let action: resonance_content::action::Definition = self.json(&key.entry_path())?;
+            if let resonance_content::action::Execution::NativeEnemy {
+                original_enemy,
+                attack,
+            } = &action.execution
+            {
+                let bindings: resonance_content::resources::NativeBindings<enemy::NativeActions> =
+                    self.json(enemy::NATIVE_ACTIONS)?;
+                let native: enemy::NativeActions =
+                    self.json(&bindings.target(u32::from(*original_enemy))?.entry_path())?;
+                native_executions.insert(
+                    key.clone(),
+                    native
+                        .0
+                        .get(attack)
+                        .context("missing selected native enemy execution")?
+                        .clone(),
+                );
+            }
+            actions.insert(key.clone(), action);
+        }
+        let mut preview = previews::read(&artwork.model.entry_path(), |path| self.read(path))?;
         previews::prepare(&mut preview, |path| self.read(path))?;
         preview.validate()?;
         battle_model::Rig::from_glb(
@@ -167,7 +251,14 @@ impl Evidence {
                 .all(|clip| !rules.null_motions.contains(&clip.resource_slot)),
             "enemy evidence declares a populated motion as empty"
         );
-        Ok((rules.into_definition()?, preview))
+        Ok((
+            EnemyEvidence {
+                rules,
+                actions,
+                native_executions,
+            },
+            preview,
+        ))
     }
 
     pub fn recoil(&self) -> Result<serde_json::Value> {
@@ -175,13 +266,8 @@ impl Evidence {
             self.entry == resonance_content::battle_recoil::PATH,
             "wrong current recoil entry"
         );
-        let mut files = resonance_content::prepared::Files::default();
-        files.insert(self.entry.clone(), self.read(&self.entry)?);
-        let characters = resonance_content::battle_model::document::PARTY;
-        files.insert(characters.into(), self.read(characters)?);
-        Ok(serde_json::to_value(
-            resonance_content::battle_rules::recoil(&files)?,
-        )?)
+        let declaration: resonance_content::battle_rules::Recoil = self.json(&self.entry)?;
+        Ok(serde_json::to_value(declaration.prepare()?)?)
     }
 
     pub fn projectiles(&self) -> Result<serde_json::Value> {
@@ -189,15 +275,23 @@ impl Evidence {
             self.entry == resonance_content::battle_projectile::PATH,
             "wrong current projectile entry"
         );
-        let mut files = resonance_content::prepared::Files::default();
-        files.insert(self.entry.clone(), self.read(&self.entry)?);
-        Ok(serde_json::to_value(
-            resonance_content::battle_rules::projectiles(&files)?,
-        )?)
+        let table: resonance_content::battle_projectile::Table = self.json(&self.entry)?;
+        ensure!(
+            table.version == resonance_content::battle_projectile::VERSION,
+            "unsupported observed projectile table"
+        );
+        Ok(serde_json::to_value(table)?)
     }
 
     /// A subresource proof must refer to the same captured current documents.
     pub fn includes(&self, child: &Self) -> Result<()> {
+        ensure!(
+            self.source_inputs.iter().all(|(path, pin)| child
+                .source_inputs
+                .get(path)
+                .is_some_and(|other| pin.sha256 == other.sha256)),
+            "evidence metadata generations differ"
+        );
         for (path, pin) in &child.files {
             ensure!(
                 self.files
@@ -238,7 +332,7 @@ pub(super) fn registered_scene(
     )?;
     let (document, bank) = scene.scene()?;
     ensure!(
-        document.effects == effects.entry,
+        document.effects.as_deref() == Some(effects.entry.as_str()),
         "registered effects do not belong to the current scene"
     );
     Ok((document, bank))
@@ -251,16 +345,52 @@ pub(super) fn effect_value(bank: battle_effect::SourceBank) -> Result<serde_json
     Ok(serde_json::json!({"programs": bank.programs, "actors": bank.actors, "art": art}))
 }
 
-pub(super) fn action_catalogue(trace: &super::Trace) -> Result<serde_json::Value> {
+pub(super) fn enemy_rules(
+    trace: &super::Trace,
+) -> Result<resonance_content::battle_enemy::document::Rules> {
+    ensure!(
+        trace.case.starts_with("enemy:"),
+        "enemy rules require an original enemy binding"
+    );
     let pin: Pin = serde_json::from_value(trace.setup["catalogue"].clone())?;
     let bytes = pin.read_bytes()?;
-    if trace.case.starts_with("enemy:") {
-        let entry: resonance_content::battle_enemy::document::Entry =
-            serde_json::from_slice(&bytes)?;
-        Ok(serde_json::to_value(entry.rules.into_definition()?)?)
-    } else {
-        Ok(serde_json::from_slice(&bytes)?)
-    }
+    let entry: resonance_content::battle_enemy::document::Entry =
+        resonance_content::library::decode(&bytes)?;
+    Ok(entry.rules)
+}
+
+pub(super) fn technique(trace: &super::Trace, original: u16) -> Result<serde_json::Value> {
+    let evidence = Evidence::parse(&trace.setup["technique_content"])?;
+    let bindings: resonance_content::resources::NativeBindings<
+        resonance_content::arte::document::Entry,
+    > = evidence.json("bindings/artes.jsonc")?;
+    let entry: serde_json::Value =
+        evidence.json(&bindings.target(original.into())?.entry_path())?;
+    Ok(entry["rules"].clone())
+}
+
+pub(super) fn enemy_execution(
+    trace: &super::Trace,
+    row: usize,
+) -> Result<Option<serde_json::Value>> {
+    let id = trace
+        .case
+        .split(':')
+        .nth(1)
+        .context("missing enemy selector")?
+        .parse()?;
+    let evidence = Evidence::parse(&trace.setup["enemy_content"])?;
+    let pin: Pin = serde_json::from_value(trace.setup["catalogue"].clone())?;
+    ensure!(
+        pin.read_bytes()?.as_slice() == evidence.read(&evidence.entry)?.as_ref(),
+        "enemy catalogue and selected dependencies disagree"
+    );
+    let (enemy, _) = evidence.enemy(id)?;
+    enemy
+        .native_execution(row)?
+        .map(serde_json::to_value)
+        .transpose()
+        .map_err(Into::into)
 }
 
 /// Native constants identify observed behaviors; the editable bank uses local names.

@@ -1,0 +1,256 @@
+// Ghost Wolf vapor; the sole root program uses the named templates below.
+{
+  "templates": {
+    "ground-vapor": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 19,
+        "fade": [
+          0,
+          0,
+          0,
+          6
+        ],
+        "fade_from": 3,
+        "state": {
+          "offset": [
+            0,
+            9,
+            -10
+          ],
+          "colors": [
+            [
+              52,
+              80,
+              108,
+              92
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                18,
+                38,
+                0
+              ],
+              "velocity": [
+                0.65,
+                1.3,
+                0
+              ]
+            }
+          },
+          "uv": [
+            226,
+            2,
+            60,
+            60
+          ],
+          "velocity": [
+            0,
+            0.65,
+            -0.8
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    },
+    "ground-glimmer": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 10,
+        "fade": [
+          0,
+          0,
+          0,
+          19
+        ],
+        "fade_from": 1,
+        "state": {
+          "offset": [
+            0,
+            8,
+            -8
+          ],
+          "colors": [
+            [
+              90,
+              165,
+              225,
+              155
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                4,
+                9,
+                0
+              ],
+              "velocity": [
+                -0.12,
+                -0.25,
+                0
+              ]
+            }
+          },
+          "uv": [
+            141,
+            100,
+            16,
+            30
+          ],
+          "velocity": [
+            0,
+            1.5,
+            -0.8
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    }
+  },
+  "programs": [
+    [
+      {
+        "kind": "spawn",
+        "particle": "ground-vapor",
+        "birth": {
+          "offset": [
+            -12,
+            8,
+            -8
+          ],
+          "velocity": [
+            -0.75,
+            0.5,
+            -0.75
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "ground-vapor",
+        "birth": {
+          "offset": [
+            13,
+            7,
+            2
+          ],
+          "velocity": [
+            0.65,
+            0.6,
+            0.3
+          ],
+          "size": [
+            14,
+            29,
+            0
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "ground-glimmer",
+        "birth": {
+          "offset": [
+            -17,
+            6,
+            4
+          ],
+          "velocity": [
+            -0.7,
+            1.5,
+            0.3
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "ground-glimmer",
+        "at": 1,
+        "birth": {
+          "offset": [
+            12,
+            8,
+            -4
+          ],
+          "velocity": [
+            0.6,
+            1.9,
+            -0.4
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "ground-vapor",
+        "at": 3,
+        "birth": {
+          "offset": [
+            0,
+            9,
+            -12
+          ],
+          "size": [
+            12,
+            27,
+            0
+          ],
+          "velocity": [
+            0,
+            0.4,
+            -0.6
+          ]
+        }
+      }
+    ]
+  ],
+  "artwork": {
+    "textures": {
+      "bank-0": [
+        {
+          "images": [
+            {
+              "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2",
+              "size": [
+                512,
+                512
+              ]
+            }
+          ],
+          "sampler": {
+            "wrap": [
+              "clamp",
+              "clamp"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

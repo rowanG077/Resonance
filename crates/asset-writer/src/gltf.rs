@@ -1,5 +1,5 @@
 //! glTF buffer/accessor construction and binary container encoding.
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use serde_json::{Value, json};
 use std::ops::Range;
 
@@ -98,6 +98,43 @@ fn bounds(points: &[[f32; 3]]) -> ([f32; 3], [f32; 3]) {
     } else {
         (min, max)
     }
+}
+
+/// The leading JSON chunk is enough for skeleton and node queries. Only readers
+/// that use embedded geometry require the following BIN chunk.
+pub struct Glb<'a> {
+    pub json: &'a [u8],
+    remaining: &'a [u8],
+}
+
+impl<'a> Glb<'a> {
+    pub fn read(bytes: &'a [u8]) -> Result<Self> {
+        let (header, chunks) = bytes
+            .split_first_chunk::<12>()
+            .context("truncated GLB header")?;
+        ensure!(&header[..8] == b"glTF\x02\0\0\0", "unsupported GLB header");
+        let length = u32::from_le_bytes(header[8..].try_into()?) as usize;
+        ensure!(length == bytes.len(), "invalid GLB length");
+        let (json, remaining) = chunk(chunks, b"JSON")?;
+        Ok(Self { json, remaining })
+    }
+
+    pub fn binary(&self) -> Result<&'a [u8]> {
+        Ok(chunk(self.remaining, b"BIN\0")?.0)
+    }
+}
+
+fn chunk<'a>(bytes: &'a [u8], kind: &[u8; 4]) -> Result<(&'a [u8], &'a [u8])> {
+    let (header, bytes) = bytes
+        .split_first_chunk::<8>()
+        .context("truncated GLB chunk")?;
+    ensure!(&header[4..] == kind, "unexpected GLB chunk type");
+    let size = u32::from_le_bytes(header[..4].try_into()?) as usize;
+    bytes.split_at_checked(size).context("truncated GLB chunk")
+}
+
+pub fn glb_json(bytes: &[u8]) -> Result<Value> {
+    Ok(serde_json::from_slice(Glb::read(bytes)?.json)?)
 }
 
 pub fn pack_glb(gltf: &Value, binary: &[u8]) -> Result<Vec<u8>> {

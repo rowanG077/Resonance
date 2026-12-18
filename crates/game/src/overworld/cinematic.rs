@@ -1,10 +1,11 @@
-//! Native numbered world scenes have their own clock and retire their caller.
+//! Selected world scenes have their own clock and retire their caller.
+use super::travel::is_airborne;
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     CameraKey,
     overworld::{Cinematic, CinematicAudio},
 };
-use resonance_events::{AudioCommand, SceneDestination};
+use resonance_events::{AudioCommand, EventRuntime, SceneDestination};
 use std::sync::Arc;
 
 #[cfg(test)]
@@ -12,20 +13,35 @@ mod tests;
 
 #[derive(Clone)]
 pub struct Playback {
-    pub id: u16,
+    pub key: resonance_content::overworld::document::cinematics::Key,
+    pub original: Option<u16>,
+    completed: bool,
     pub definition: Arc<Cinematic>,
     pub following: SceneDestination,
     ticks: u32,
     camera: CameraKey,
 }
 impl Playback {
-    pub fn new(id: u16, definition: Arc<Cinematic>, following: SceneDestination) -> Result<Self> {
-        ensure!((513..=526).contains(&id), "invalid numbered world scene");
+    pub fn new(
+        key: resonance_content::overworld::document::cinematics::Key,
+        original: Option<u16>,
+        definition: Arc<Cinematic>,
+        following: SceneDestination,
+    ) -> Result<Self> {
+        if let Some(state) = &definition.return_state {
+            state.validate_shape()?;
+            ensure!(
+                state.world == definition.world,
+                "cinematic return state belongs to another world"
+            );
+        }
         definition.camera.validate()?;
         let camera = definition.camera.sample(0.)?;
         definition.presentation.validate(&definition.actors)?;
         Ok(Self {
-            id,
+            key,
+            original,
+            completed: false,
             definition,
             following,
             ticks: 0,
@@ -80,6 +96,9 @@ impl Playback {
             .collect()
     }
     pub fn step(&mut self, audio: &mut Vec<AudioCommand>) -> Result<bool> {
+        if self.completed {
+            return Ok(true);
+        }
         self.ticks += 1;
         self.camera = self.definition.camera.sample(self.ticks as f32 * 0.5)?;
         let complete =
@@ -94,9 +113,12 @@ impl Playback {
                         .dialogue
                         .iter()
                         .filter(|line| line.tick == self.ticks)
-                        .map(|line| AudioCommand::Voice {
-                            resource: line.voice,
-                            completion: None,
+                        .map(|line| {
+                            AudioCommand::Named(resonance_events::NamedAudioCommand::Voice {
+                                sound: line.voice.clone(),
+                                sample_rate: None,
+                                completion: None,
+                            })
                         }),
                 );
             }
@@ -125,59 +147,115 @@ impl Playback {
 }
 
 fn audio_command(action: &CinematicAudio) -> AudioCommand {
-    match *action {
+    match action {
         CinematicAudio::Sound {
-            id,
+            sound,
             pan,
             volume,
             slot,
-            repeat: true,
-        } => AudioCommand::RepeatSound {
-            id,
-            pan,
-            volume,
-            slot: slot.expect("validated cinematic loop slot"),
-        },
-        CinematicAudio::Sound {
-            id,
-            pan,
-            volume,
-            slot,
-            repeat: false,
-        } => AudioCommand::Sound {
-            id,
-            pan,
-            volume,
-            slot,
-        },
+            repeat,
+        } => AudioCommand::Named(resonance_events::NamedAudioCommand::Sound {
+            sound: sound.clone(),
+            pan: *pan,
+            volume: *volume,
+            slot: *slot,
+            repeat: *repeat,
+        }),
         CinematicAudio::Volume { slot, volume } => AudioCommand::SoundVolume {
-            slot: u16::from(slot),
-            volume,
+            slot: u16::from(*slot),
+            volume: *volume,
         },
-        CinematicAudio::Stop { slot } => AudioCommand::StopSound(u16::from(slot)),
+        CinematicAudio::Stop { slot } => AudioCommand::StopSound(u16::from(*slot)),
     }
+}
+
+fn stage_effects(
+    effects: &[resonance_content::overworld::document::cinematics::CompletionEffect],
+    persistent: &mut resonance_events::PersistentState,
+    movement: &resonance_content::overworld::MovementParameters,
+) -> Result<()> {
+    use resonance_content::overworld::document::cinematics::CompletionEffect;
+    for effect in effects {
+        match effect {
+            CompletionEffect::SetGlobal { index, value } => {
+                resonance_events::EventRuntime::validate_global_in(&persistent.memory, *index)?;
+                persistent
+                    .memory
+                    .write(index * 4, symphonia_script::Width::S32, *value)?;
+            }
+            CompletionEffect::SetReturnMount { mount } => {
+                let state = persistent
+                    .party
+                    .as_mut()
+                    .context("cinematic party missing")?
+                    .travel
+                    .overworld
+                    .as_mut()
+                    .context("cinematic mount effect has no return position")?;
+                state.mount = *mount;
+                state.altitude = state.position.map()[2]
+                    + if is_airborne(*mount) {
+                        movement.flight_clearance
+                    } else {
+                        0.
+                    };
+                state.validate_shape()?;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl super::Session {
     pub fn play_cinematic(
-        assets: Arc<super::Assets>,
+        prepared: &super::Prepared,
         request: &resonance_events::WorldTransition,
         definition: Arc<Cinematic>,
-        persistent: resonance_events::PersistentState,
+        mut persistent: resonance_events::PersistentState,
         play_time: crate::clock::PlayTime,
     ) -> Result<Self> {
-        ensure!(
-            definition.world == assets.world,
-            "wrong world cinematic terrain"
-        );
-        let playback = Playback::new(
-            request.location,
-            definition,
-            request
-                .following
-                .clone()
-                .context("world cinematic continuation missing")?,
-        )?;
+        let resonance_events::WorldTarget::Cinematic {
+            key,
+            original,
+            following,
+        } = &request.target
+        else {
+            anyhow::bail!("world request is not a cinematic");
+        };
+        let party = persistent
+            .party
+            .as_mut()
+            .context("cinematic party missing")?;
+        if matches!(following, SceneDestination::ResumeWorld) && party.travel.overworld.is_none() {
+            party.travel.overworld = definition.return_state.clone();
+        }
+        // Simulate the finite completion closure against private data before activation.
+        // No scene VM or gameplay service runs during this validation.
+        let mut staged = resonance_events::PersistentState {
+            party: persistent.party.clone(),
+            event_flags: persistent.event_flags.clone(),
+            script_state: persistent.script_state.clone(),
+            ..Default::default()
+        };
+        staged
+            .memory
+            .copy_from(&persistent.memory, EventRuntime::PERSISTENT_MEMORY)?;
+        let mut seen = std::collections::BTreeSet::new();
+        let mut next = Some(key.clone());
+        while let Some(key) = next {
+            ensure!(seen.insert(key.clone()), "cyclic cinematic continuation");
+            let source = prepared.files.resource(&key)?;
+            stage_effects(
+                &source.completion.effects,
+                &mut staged,
+                &prepared.definition.movement,
+            )?;
+            next = source.completion.next.clone();
+        }
+        prepared.validate_destination(following, &staged)?;
+        let assets = prepared.assets(definition.world, &persistent)?;
+        let playback = Playback::new(key.clone(), *original, definition, following.clone())?;
+        // This is the native cinematic's physical presentation anchor, never a return destination.
         let state = super::travel::State {
             world: assets.world,
             position: super::Position::from_map([38400., 28800., 0.])?,
@@ -188,7 +266,7 @@ impl super::Session {
             mount: super::travel::Mount::Foot,
             altitude: 0.,
         };
-        let mut session = Self::construct(assets, state, persistent, play_time, false)?;
+        let mut session = Self::construct(assets, state, persistent, play_time, false, true)?;
         session.events.world.input_enabled = false;
         session.events.world.audio_commands = playback.initial_audio();
         session.cinematic = Some(playback);
@@ -196,40 +274,45 @@ impl super::Session {
     }
     pub(super) fn step_cinematic(&mut self) -> Result<()> {
         let playback = self.cinematic.as_mut().unwrap();
+        if playback.completed {
+            return Ok(());
+        }
         self.events.world.tick += 1;
         if !playback.step(&mut self.events.world.audio_commands)? {
             return Ok(());
         }
-        if playback.id == 516 {
-            self.events.set_global(20, 1)?;
+        let completion = playback.definition.completion.clone();
+        let following = playback.following.clone();
+        let mut staged = self.events.persistent_state()?;
+        stage_effects(&completion.effects, &mut staged, &self.assets.movement)?;
+        // Reserve and publish first; a failed reservation leaves every completion effect untouched.
+        if let Some(key) = completion.next {
             self.events
                 .world
-                .request_world(517, 0, Some(playback.following.clone()))
+                .request_world_target(
+                    resonance_events::WorldTarget::Cinematic {
+                        key,
+                        original: None,
+                        following,
+                    },
+                    &self.assets.resources,
+                )
                 .map_err(anyhow::Error::msg)?;
         } else {
-            if playback.id == 518 {
-                let mut state = self
-                    .events
-                    .world
-                    .party
-                    .as_ref()
-                    .and_then(|p| p.travel.overworld.clone())
-                    .unwrap_or_else(|| self.travel.state().clone());
-                state.mount = super::travel::Mount::Rheairds;
-                state.altitude = state.position.map()[2] + self.assets.movement.flight_clearance;
-                self.events
-                    .world
-                    .party
-                    .as_mut()
-                    .context("cinematic party missing")?
-                    .travel
-                    .overworld = Some(state);
-            }
             self.events
                 .world
-                .request_destination(playback.following.clone())
+                .request_destination(following, &self.assets.resources)
                 .map_err(anyhow::Error::msg)?;
         }
+        for effect in completion.effects {
+            if let resonance_content::overworld::document::cinematics::CompletionEffect::SetGlobal {index,value} = effect {
+                // The cinematic owns this memory while running; its VM never writes between validation and commit.
+                self.events.set_global(index,value).expect("validated cinematic global write");
+            }
+        }
+        self.events.world.party.as_mut().unwrap().travel.overworld =
+            staged.party.unwrap().travel.overworld;
+        self.cinematic.as_mut().unwrap().completed = true;
         Ok(())
     }
 }

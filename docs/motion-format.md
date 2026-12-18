@@ -11,26 +11,27 @@ Follow an actor's `model` reference, then its animation bindings. Shared field
 motions belong to their known character or other logical owner:
 
 ```text
-animations/
-  mappings.json
-  characters/
-    lloyd/
-      motion-e221.glb
-      motion-e221.json
-fields/
-  iselia-0332/
-    animations/             # only genuinely local performances
-meshes/
-  characters/
-    lloyd/
-      model.json
-      animations/idle.glb   # intrinsic model motions
+models/field/characters/lloyd/
+  model.jsonc
+  meshes/body.glb
+  animations/idle.glb
+animations/characters/lloyd/
+  motion-e221.glb
+fields/iselia-0332/
+  field.jsonc
+  actors.jsonc
+  animations/                 # genuinely field-local performances
+bindings/
+  animations.jsonc           # original bank selector to named animation identity
+  animation-targets.jsonc    # receiving model keys, parts, motions and joint maps
 ```
 
-The adjacent JSON selects actor/part/gameplay requests; all animation curves and
-timing live in the GLB. There is one shared performance, even when several
-fields, costumes or model parts use it. Unknown action labels remain neutral
-numbers until their meaning is established.
+Follow the current `model.jsonc`/`actors.jsonc` and explicit bindings for the
+selected GLB. Native bank numbers belong to those adapters; authored references
+use full resource keys and action-local motion names without allocating IDs.
+Curves and timing live in the GLB, not an adjacent per-motion JSON curve file.
+A shared performance can serve several fields, costumes or parts through explicit
+references. Unknown action labels remain neutral until their meaning is established.
 
 A GLB contains one animation and named joints. Known character motions include
 a reference rig for editing; target models retain their own hierarchy and rest
@@ -51,12 +52,12 @@ playback. Battle equipment uses ordinary attraction. Chain definitions and
 their GLB joint references live on the model, with one gravity/damping value or
 an explicit per-joint array. Ordinary animated limbs and facial joints need no such metadata.
 
-The owning model's small JSON bindings select a clip for a gameplay ID. IDs
-remain scoped to their model or animation bank. Dynamic animation resource IDs
-point directly to GLBs. Each clip owns its joints and curve bindings through
+The owning model's JSONC clip bindings select performances for explicit local
+request slots. Original animation resources resolve through typed native bindings
+and their receiving-model targets; authored action motions use local names. Each clip owns its joints and curve bindings through
 standard glTF skin and animation data; there is no JSON curve data or second skeleton to synchronize.
 
-Model GLBs also own their joint names; `model.json` has no duplicate joint list.
+Model GLBs also own their joint names; `model.jsonc` has no duplicate joint list.
 When editing a **model**, retain its `resonance_bone` node custom properties and
 enable custom-property export. These indices bind gameplay attachments and node
 visibility, including rigid parts without skins. The animation-only workflow

@@ -10,8 +10,6 @@ use resonance_battle::{
 use resonance_content::{battle_scene::Scene, prepared::Files};
 use std::sync::Arc;
 
-pub const CATALOGUE: u16 = 250;
-pub const HOLY_LANCE: u16 = 115;
 const LIFETIME: u16 = 210;
 const RING_RADIUS: f32 = 325.;
 const RING_HEIGHT: f32 = 300.;
@@ -19,6 +17,7 @@ const AIM_HEIGHT: f32 = 80.;
 
 pub(super) fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     scene: &Scene,
     bank: &EffectResource,
     resources: &mut ActionResources,
@@ -26,7 +25,6 @@ pub(super) fn prepare(
     let mut required = bank.clone();
     required.members = vec![1, 2, 3];
     resources.effect(required)?;
-    let recoil = recoil::Parameters::load(files)?;
     let mut definitions = Vec::new();
     for index in [1, 2] {
         let source = scene
@@ -38,7 +36,7 @@ pub(super) fn prepare(
             files,
             &source.projectile,
             rule,
-            &recoil,
+            recoil,
             bank,
             &[(0, bank), (2, bank), (6, bank)],
         )?;

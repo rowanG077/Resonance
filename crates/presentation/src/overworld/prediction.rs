@@ -11,6 +11,8 @@ pub(super) fn update(
     mut prediction: ResMut<crate::field_view::Prediction>,
 ) {
     if prediction.alpha <= 0.
+        || owner.candidate.is_some()
+        || owner.capture.is_some()
         || resident.battle.load(Ordering::Acquire)
         || owner.live.as_ref().is_some_and(|s| s.audio.is_some())
         || !resident.active.load(Ordering::Acquire)
@@ -19,7 +21,7 @@ pub(super) fn update(
     {
         return;
     }
-    let Some(scene) = owner.get().filter(|_| owner.capture.is_none()) else {
+    let Some((scene, source)) = owner.scene_with_tick() else {
         return;
     };
     if scene.session.events.battle_pending() {
@@ -29,27 +31,27 @@ pub(super) fn update(
     if scene.session.menu.is_some() {
         input.menu = input.menu.for_menu_prediction();
     }
-    let key = crate::field_view::prediction::Key::World(
-        owner.live.as_ref().unwrap().last_changed(),
-        input,
-    );
+    let key = crate::field_view::prediction::Key::World(source, input);
     prediction.predict(key, || {
         let _timer = crate::performance::smoothing_profile::Timer::start(0);
         let mut fork = resonance_events::OperationFork::default();
         let mut next = Scene {
             session: scene.session.fork_for_prediction(&mut fork),
             package: scene.package.clone(),
-            models: scene.models.clone(),
+            selected_models: scene.selected_models.clone(),
+            marker_presentations: scene.marker_presentations.clone(),
             alternates: scene.alternates.clone(),
             sky: scene.sky,
             generation: scene.generation.clone(),
             landmarks: scene.landmarks.clone(),
+            pending_step: None,
             animation: scene.animation.clone(),
             effects: scene.effects.clone(),
         };
         next.step(input)?;
         Ok(
-            if !next.session.events.battle_pending()
+            if next.pending_step.is_none()
+                && !next.session.events.battle_pending()
                 && next.session.events.world.field_transition.is_none()
                 && next.session.events.world.world_transition.is_none()
                 && next.session.world_destination().is_none()

@@ -9,7 +9,8 @@ use bevy::render::{
     renderer::{RenderDevice, RenderQueue},
     texture::GpuImage,
 };
-use resonance_content::skit::{MAX_PORTRAITS, PortraitAsset, PortraitTile, SkitCatalog, TILE_SIZE};
+use resonance_content::skit::document::portraits::{PixelRun as Run, pixel_runs};
+use resonance_content::skit::{MAX_PORTRAITS, PortraitAsset, PortraitTile, SkitCatalog};
 use std::sync::Arc;
 
 pub(super) fn install(app: &mut App) {
@@ -31,15 +32,6 @@ struct Composition {
     format: TextureFormat,
     sources: Arc<[AssetId<Image>]>,
     runs: Arc<[Run]>,
-}
-
-/// Adjacent tiles of one source row, in stored pixels.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct Run {
-    image: usize,
-    from: [u32; 2],
-    to: [u32; 2],
-    size: [u32; 2],
 }
 
 fn composite(
@@ -119,48 +111,35 @@ struct Canvas {
     image: Handle<Image>,
     surface: Handle<Surface>,
     layout: Option<([u32; 2], TextureFormat)>,
-    painted: Option<(u32, Vec<PortraitTile>)>,
 }
 
 #[derive(Clone)]
 pub(super) struct Artwork {
-    catalog: Arc<SkitCatalog>,
-    images: BTreeMap<u32, Vec<Handle<Image>>>,
+    images: BTreeMap<u32, BTreeMap<String, Handle<Image>>>,
+    shown: Option<Vec<Selection>>,
     canvases: Vec<Canvas>,
     generation: u64,
-    background: Handle<Surface>,
     font: Handle<Surface>,
     pub layers: Vec<Layer>,
     pub warm: Vec<Layer>,
 }
+#[derive(Clone, PartialEq, Eq)]
+enum PortraitImages {
+    State(Handle<Image>),
+    Tiles(Vec<Handle<Image>>, Vec<PortraitTile>),
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Selection {
+    slot: u8,
+    resource: u32,
+    images: PortraitImages,
+}
 impl Artwork {
-    pub fn load(
-        catalog: Arc<SkitCatalog>,
-        server: &AssetServer,
+    pub fn new(
         materials: &mut Assets<Surface>,
         font: &Handle<Surface>,
         image_assets: &mut Assets<Image>,
-    ) -> Result<Self> {
-        catalog.validate()?;
-        let mut images = BTreeMap::new();
-        for (&id, portrait) in &catalog.portraits {
-            images.insert(
-                id,
-                portrait
-                    .images
-                    .iter()
-                    .map(|source| {
-                        server
-                            .load_builder()
-                            .with_settings(|settings: &mut ImageLoaderSettings| {
-                                settings.is_srgb = false;
-                                settings.asset_usage = RenderAssetUsages::RENDER_WORLD;
-                            })
-                            .load(source.texture.clone())
-                    })
-                    .collect(),
-            );
-        }
+    ) -> Self {
         // Each slot keeps one canvas and material. A canvas takes the size and
         // format of the portrait it shows, so its sampler clamps at the portrait's
         // own edges and no other material pipeline appears during playback.
@@ -182,51 +161,99 @@ impl Artwork {
                 image,
                 surface,
                 layout: None,
-                painted: None,
             });
         }
-        Ok(Self {
-            catalog,
-            images,
+        Self {
+            images: BTreeMap::new(),
+            shown: None,
             canvases,
             generation: 0,
-            background: font.clone(),
             font: font.clone(),
             layers: Vec::new(),
             warm: Vec::new(),
-        })
+        }
     }
-    pub fn ready(
-        &self,
-        playback: Option<&resonance_game::field::SkitPlayback>,
+
+    /// Keep images for each active resource resident as its expressions cycle.
+    fn selection(
+        &mut self,
+        playback: &resonance_game::skit::Playback,
+        images: &Assets<Image>,
+        server: &AssetServer,
+    ) -> Result<Option<Vec<Selection>>> {
+        let scene = playback
+            .events
+            .world
+            .skit
+            .as_ref()
+            .context("skit has no portrait scene")?;
+        let catalog = portrait_catalog(playback)?;
+        self.images.retain(|id, _| {
+            scene
+                .portraits
+                .values()
+                .any(|portrait| portrait.resource == *id)
+        });
+        let mut ready = true;
+        let mut selected = Vec::with_capacity(scene.portraits.len());
+        for (&slot, portrait) in &scene.portraits {
+            let asset = catalog
+                .portraits
+                .get(&portrait.resource)
+                .context("portrait is not prepared")?;
+            let handles = self.images.entry(portrait.resource).or_default();
+            let mut request =
+                |source: &resonance_content::skit::PortraitImage| -> Result<Handle<Image>> {
+                    let handle = handles
+                        .entry(source.texture.clone())
+                        .or_insert_with(|| load_image(server, &source.texture));
+                    ready &= crate::field_view::image_ready(server, images, handle)?;
+                    Ok(handle.clone())
+                };
+            let sources = if let Some(source) = portrait.selected_image(asset)? {
+                PortraitImages::State(request(source)?)
+            } else {
+                ensure!(
+                    !asset.images.is_empty(),
+                    "portrait has no native/layered representation"
+                );
+                PortraitImages::Tiles(
+                    asset.images.iter().map(request).collect::<Result<_>>()?,
+                    portrait.tiles.clone(),
+                )
+            };
+            selected.push(Selection {
+                slot,
+                resource: portrait.resource,
+                images: sources,
+            });
+        }
+        Ok(ready.then_some(selected))
+    }
+
+    pub fn ready_for_update(
+        &mut self,
+        playback: Option<&resonance_game::skit::Playback>,
         images: &Assets<Image>,
         server: &AssetServer,
     ) -> Result<bool> {
-        let Some(scene) = playback.and_then(|playback| playback.events.world.skit.as_ref()) else {
+        let Some(playback) = playback else {
+            self.images.clear();
+            self.shown = None;
             return Ok(true);
         };
-        let mut ready = true;
-        for portrait in scene.portraits.values() {
-            for image in self
-                .images
-                .get(&portrait.resource)
-                .context("uncooked skit portrait")?
-            {
-                ready &= crate::field_view::image_ready(server, images, image)?;
-            }
-        }
-        Ok(ready)
+        // A newly loaded one-tick state must be drawn before its script can advance.
+        Ok(self
+            .selection(playback, images, server)?
+            .is_some_and(|next| self.shown.as_ref() == Some(&next)))
     }
     pub fn prepare(&mut self, commands: &mut Commands) {
         if !self.layers.is_empty() {
             return;
         }
-        // New layers carry no block map yet.
-        for canvas in &mut self.canvases {
-            canvas.painted = None;
-        }
+        self.shown = None;
         let mut allocate = |material, depth| Layer::new(material, depth, commands);
-        self.layers.push(allocate(self.background.clone(), 4.));
+        self.layers.push(allocate(self.font.clone(), 4.));
         self.layers.push(allocate(self.font.clone(), 9.));
         for (index, canvas) in self.canvases.iter().enumerate() {
             self.layers
@@ -237,19 +264,29 @@ impl Artwork {
     #[allow(clippy::too_many_arguments)] // Scene, layout and the drawing resources it updates.
     pub fn render(
         &mut self,
-        playback: Option<&resonance_game::field::SkitPlayback>,
-        future: Option<(&resonance_game::field::SkitPlayback, f32)>,
+        playback: Option<&resonance_game::skit::Playback>,
+        future: Option<(&resonance_game::skit::Playback, f32)>,
         font: &BitmapFont,
         resolution: crate::Resolution,
         commands: &mut Commands,
         images: &mut Assets<Image>,
         materials: &mut Assets<Surface>,
-    ) -> Result<()> {
+        server: &AssetServer,
+    ) -> Result<bool> {
         let Some(playback) = playback else {
+            self.images.clear();
+            self.shown = None;
+            for canvas in &mut self.canvases {
+                bind_image(materials, &canvas.surface, &canvas.image)?;
+            }
             for layer in &mut self.layers {
+                commands.entity(layer.entity).remove::<Composition>();
                 layer.show(false, commands);
             }
-            return Ok(());
+            return Ok(true);
+        };
+        let Some(selected) = self.selection(playback, images, server)? else {
+            return Ok(false);
         };
         ensure!(
             self.layers.len() == MAX_PORTRAITS + 2,
@@ -261,12 +298,13 @@ impl Artwork {
             .skit
             .as_ref()
             .context("skit has no portrait scene")?;
+        let catalog = portrait_catalog(playback)?;
         ensure!(
             scene.portraits.len() <= MAX_PORTRAITS,
             "too many skit portraits to render"
         );
         let tick = playback.events.tick();
-        let future = future.filter(|(p, _)| p.id == playback.id);
+        let future = future.filter(|(p, _)| p.key == playback.key);
         let next_scene = future.and_then(|(p, a)| {
             p.events
                 .world
@@ -325,49 +363,45 @@ impl Artwork {
         self.layers[1].show(true, commands);
         for (index, layer) in self.layers[2..].iter_mut().enumerate() {
             let Some(portrait) = scene.portraits.values().nth(index) else {
+                let canvas = &mut self.canvases[index];
+                bind_image(materials, &canvas.surface, &canvas.image)?;
+                commands.entity(layer.entity).remove::<Composition>();
                 layer.show(false, commands);
                 continue;
             };
-            let asset = self
-                .catalog
-                .portraits
-                .get(&portrait.resource)
-                .context("uncooked skit portrait")?;
+            let selection = &selected[index];
             let canvas = &mut self.canvases[index];
-            if canvas.painted.as_ref().is_none_or(|(resource, tiles)| {
-                *resource != portrait.resource || *tiles != portrait.tiles
-            }) {
-                let sources = &self.images[&portrait.resource];
-                let format = source_format(asset, sources, images)?;
-                let size = std::array::from_fn(|axis| asset.size[axis] * asset.scale[axis]);
-                let runs = tile_runs(asset, &portrait.tiles, format)?;
-                if canvas.layout != Some((size, format)) {
-                    // A new image, not a resized one: the material can then
-                    // never keep the previous texture bound.
-                    canvas.image = images.add(canvas_image(size, format));
-                    let surface = &mut *materials
-                        .get_mut(&canvas.surface)
-                        .context("portrait material missing")?;
-                    for image in [
-                        &mut surface.source,
-                        &mut surface.sampling,
-                        &mut surface.frame_mask,
-                        &mut surface.color_mask,
-                    ] {
-                        *image = canvas.image.clone();
-                    }
-                    canvas.layout = Some((size, format));
+            match &selection.images {
+                PortraitImages::State(handle) => {
+                    bind_image(materials, &canvas.surface, handle)?;
+                    commands.entity(layer.entity).remove::<Composition>();
                 }
-                self.generation += 1;
-                commands.entity(layer.entity).insert(Composition {
-                    target: canvas.image.id(),
-                    generation: self.generation,
-                    size,
-                    format,
-                    sources: sources.iter().map(Handle::id).collect(),
-                    runs: runs.into(),
-                });
-                canvas.painted = Some((portrait.resource, portrait.tiles.clone()));
+                PortraitImages::Tiles(sources, _)
+                    if self.shown.as_ref().and_then(|shown| shown.get(index))
+                        != Some(selection) =>
+                {
+                    let asset = &catalog.portraits[&portrait.resource];
+                    let format = source_format(asset, sources, images)?;
+                    let size = std::array::from_fn(|axis| asset.size[axis] * asset.scale[axis]);
+                    let runs = tile_runs(asset, &portrait.tiles, format)?;
+                    if canvas.layout != Some((size, format)) {
+                        // A new image, not a resized one: the material can then
+                        // never keep the previous texture bound.
+                        canvas.image = images.add(canvas_image(size, format));
+                        canvas.layout = Some((size, format));
+                    }
+                    bind_image(materials, &canvas.surface, &canvas.image)?;
+                    self.generation += 1;
+                    commands.entity(layer.entity).insert(Composition {
+                        target: canvas.image.id(),
+                        generation: self.generation,
+                        size,
+                        format,
+                        sources: sources.iter().map(Handle::id).collect(),
+                        runs: runs.into(),
+                    });
+                }
+                PortraitImages::Tiles(..) => {}
             }
             let next = next_scene.and_then(|(s, _, a)| {
                 let id = scene.portraits.keys().nth(index)?;
@@ -406,8 +440,55 @@ impl Artwork {
             layer.update(batch, [1, 1]);
             layer.show(true, commands);
         }
-        Ok(())
+        self.shown = Some(selected);
+        Ok(true)
     }
+}
+
+fn portrait_catalog(playback: &resonance_game::skit::Playback) -> Result<&SkitCatalog> {
+    playback
+        .events
+        .resources()
+        .skits
+        .as_deref()
+        .context("active skit has no selected portrait scope")
+}
+
+fn load_image(server: &AssetServer, path: &str) -> Handle<Image> {
+    server
+        .load_builder()
+        .with_settings(|settings: &mut ImageLoaderSettings| {
+            settings.asset_usage = RenderAssetUsages::RENDER_WORLD;
+        })
+        .load(path.to_owned())
+}
+fn bind_image(
+    materials: &mut Assets<Surface>,
+    surface: &Handle<Surface>,
+    image: &Handle<Image>,
+) -> Result<()> {
+    let current = materials
+        .get(surface)
+        .context("portrait material is absent")?;
+    if [
+        &current.source,
+        &current.sampling,
+        &current.frame_mask,
+        &current.color_mask,
+    ]
+    .into_iter()
+    .all(|handle| handle.id() == image.id())
+    {
+        return Ok(());
+    }
+    let mut surface = materials
+        .get_mut(surface)
+        .context("portrait material is absent")?;
+    surface.source = image.clone();
+    surface.sampling = image.clone();
+    surface.frame_mask = image.clone();
+    surface.color_mask = image.clone();
+    Ok(())
 }
 
 fn canvas_image(size: [u32; 2], format: TextureFormat) -> Image {
@@ -453,66 +534,19 @@ fn source_format(
     Ok(format.unwrap())
 }
 
-/// Plan the persistent block map as texture copies, in stored pixels. Drawing
-/// patches as separate alpha-blended quads would change transparent pixels and
-/// filter across unrelated neighbours in their source images.
 fn tile_runs(
     asset: &PortraitAsset,
     tiles: &[PortraitTile],
     format: TextureFormat,
 ) -> Result<Vec<Run>> {
-    let columns = asset.size[0].div_ceil(TILE_SIZE);
-    ensure!(
-        columns > 0 && tiles.len() == (columns * asset.size[1].div_ceil(TILE_SIZE)) as usize,
-        "incomplete portrait block map"
-    );
-    let scale = asset.scale;
-    let block = format.block_dimensions();
-    let mut runs = Vec::<Run>::new();
-    for (index, tile) in tiles.iter().enumerate() {
-        let image = usize::from(tile.image);
-        let [source_width, source_height] = asset
-            .images
-            .get(image)
-            .context("portrait block image is absent")?
-            .size;
-        let source_columns = source_width.div_ceil(TILE_SIZE);
-        let sx = tile.block % source_columns * TILE_SIZE;
-        let sy = tile.block / source_columns * TILE_SIZE;
-        let dx = index as u32 % columns * TILE_SIZE;
-        let dy = index as u32 / columns * TILE_SIZE;
-        let w = TILE_SIZE.min(asset.size[0] - dx);
-        let h = TILE_SIZE.min(asset.size[1] - dy);
-        ensure!(
-            sx + w <= source_width && sy + h <= source_height,
-            "portrait block requests uncooked source padding"
-        );
-        let run = Run {
-            image,
-            from: [sx * scale[0], sy * scale[1]],
-            to: [dx * scale[0], dy * scale[1]],
-            size: [w * scale[0], h * scale[1]],
-        };
-        ensure!(
-            [run.from, run.to, run.size]
-                .iter()
-                .all(|v| v[0] % block.0 == 0 && v[1] % block.1 == 0),
-            "portrait tiles must cover whole texture blocks"
-        );
-        match runs.last_mut() {
-            Some(last)
-                if last.image == image
-                    && last.from[1] == run.from[1]
-                    && last.to[1] == run.to[1]
-                    && last.from[0] + last.size[0] == run.from[0]
-                    && last.to[0] + last.size[0] == run.to[0] =>
-            {
-                last.size[0] += run.size[0];
-            }
-            _ => runs.push(run),
-        }
-    }
-    Ok(runs)
+    let (w, h) = format.block_dimensions();
+    pixel_runs(
+        asset.size,
+        tiles,
+        |i| asset.images.get(i).map(|image| image.size),
+        asset.scale,
+        [w, h],
+    )
 }
 
 pub(super) fn centered(
@@ -588,6 +622,11 @@ mod tests {
             size: [24, 16],
             scale: [2; 2],
             images: vec![image([24, 16]), image([8, 8])],
+            states: Default::default(),
+            native_states: Default::default(),
+            initial: String::new(),
+            tracks: Default::default(),
+            layers: Default::default(),
         };
         let tile = |image, block| PortraitTile { image, block };
         let mut tiles = vec![
@@ -622,9 +661,23 @@ mod tests {
             size: [6, 6],
             scale: [1; 2],
             images: vec![image([6, 6])],
+            ..asset
         };
         assert!(tile_runs(&odd, &[tile(0, 0)], TextureFormat::Rgba8Unorm).is_ok());
         assert!(tile_runs(&odd, &[tile(0, 0)], TextureFormat::Bc7RgbaUnorm).is_err());
+        // Only the first column of the second tile is stored in this nine-pixel source.
+        let edge = PortraitAsset {
+            size: [9, 8],
+            scale: [2, 3],
+            images: vec![image([9, 16])],
+            ..odd
+        };
+        let format = TextureFormat::Rgba8Unorm;
+        assert!(tile_runs(&edge, &[tile(0, 1), tile(0, 0)], format).is_err());
+        assert_eq!(
+            tile_runs(&edge, &[tile(0, 0), tile(0, 1)], format)?,
+            [run(0, [0, 0], [0, 0], [18, 24])]
+        );
         Ok(())
     }
 

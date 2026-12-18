@@ -1,7 +1,10 @@
 //! Learning rules evaluated after a technique use. Only prepared actions can be published.
 use crate::TechniqueId;
 use anyhow::{Context, Result, ensure};
-use resonance_content::arte::{Catalogue, LearningRoute, LearningRules};
+use resonance_content::{
+    arte::{Catalogue, LearningRoute, LearningRules, document::Key},
+    characters::Key as CharacterKey,
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -12,18 +15,110 @@ const MIN_SUCCESSOR_CHANCE_PERCENT: u32 = 5;
 
 #[derive(Debug, Clone)]
 pub struct LearningCatalogue {
-    data: Arc<Catalogue>,
+    data: Arc<LearningData>,
+    elemental: BTreeSet<TechniqueId>,
     learn_elemental_artes: bool,
     learn_both_arte_paths: bool,
 }
+#[derive(Debug)]
+struct LearningData {
+    entries: resonance_content::resources::Catalogue<resonance_content::arte::document::Entry>,
+    definitions: Vec<LearningRow>,
+    learning: BTreeMap<CharacterKey, Vec<TechniqueId>>,
+}
+#[derive(Debug)]
+struct LearningRow {
+    learning: LearningRules<TechniqueId>,
+    required_level: u16,
+    capabilities: resonance_content::arte::TechniqueCapabilities,
+}
 
 impl LearningCatalogue {
-    pub fn new(catalogue: Arc<Catalogue>) -> Self {
-        Self {
-            data: catalogue,
+    pub fn new(catalogue: Arc<Catalogue>) -> Result<Self> {
+        // Every prepared arte handle must fit, including entries no rule references.
+        ensure!(
+            catalogue.entries().len() <= usize::from(u16::MAX) + 1,
+            "too many techniques"
+        );
+        let id = |key: &Key| -> Result<TechniqueId> {
+            Ok(TechniqueId(u16::try_from(
+                catalogue.entries().resolve(key)?,
+            )?))
+        };
+        let definitions = catalogue
+            .entries()
+            .values()
+            .map(|entry| {
+                let source = &entry.rules;
+                let rule = &source.learning;
+                Ok(LearningRow {
+                    required_level: source.required_level,
+                    capabilities: source.capabilities,
+                    learning: LearningRules {
+                        route: rule.route,
+                        parent: rule.parent.as_ref().map(id).transpose()?,
+                        technical_successor: rule
+                            .technical_successor
+                            .as_ref()
+                            .map(id)
+                            .transpose()?,
+                        strike_successor: rule.strike_successor.as_ref().map(id).transpose()?,
+                        parent_uses: rule.parent_uses,
+                        prerequisites: rule
+                            .prerequisites
+                            .iter()
+                            .map(|group| {
+                                Ok(resonance_content::arte::LearningPrerequisite {
+                                    any_of: group.any_of.iter().map(id).collect::<Result<_>>()?,
+                                    minimum_uses: group.minimum_uses,
+                                })
+                            })
+                            .collect::<Result<_>>()?,
+                        excludes: rule.excludes.iter().map(id).collect::<Result<_>>()?,
+                        requires_story_unlock: rule.requires_story_unlock,
+                    },
+                })
+            })
+            .collect::<Result<_>>()?;
+        let learning = catalogue
+            .learning()
+            .keys()
+            .map(|owner| {
+                Ok((
+                    owner.clone(),
+                    catalogue
+                        .battle_candidates(owner)?
+                        .into_iter()
+                        .map(id)
+                        .collect::<Result<_>>()?,
+                ))
+            })
+            .collect::<Result<_>>()?;
+        Ok(Self {
+            data: Arc::new(LearningData {
+                entries: catalogue.entries().clone(),
+                definitions,
+                learning,
+            }),
+            elemental: BTreeSet::new(),
             learn_elemental_artes: false,
             learn_both_arte_paths: false,
-        }
+        })
+    }
+    pub fn technique_id(&self, key: &Key) -> Result<TechniqueId> {
+        Ok(TechniqueId(u16::try_from(
+            self.data
+                .entries
+                .resolve(key)
+                .with_context(|| format!("unknown learning arte {key}"))?,
+        )?))
+    }
+    pub fn with_elemental_artes(mut self, keys: impl IntoIterator<Item = Key>) -> Result<Self> {
+        self.elemental = keys
+            .into_iter()
+            .map(|key| self.technique_id(&key))
+            .collect::<Result<_>>()?;
+        Ok(self)
     }
 
     pub fn with_elemental_learning(mut self, enabled: bool) -> Self {
@@ -39,21 +134,23 @@ impl LearningCatalogue {
     pub fn prepare_member(&self, mut entry: LearningEntry) -> Result<LearningMember> {
         let allowed: BTreeSet<TechniqueId> = self
             .data
-            .validate_learning(entry.character as u8)?
+            .learning
+            .get(&entry.character)
+            .context("missing character learning list")?
             .iter()
             .copied()
-            .map(TechniqueId)
             .collect();
         ensure!(
             entry.level != 0 && entry.current.is_subset(&allowed),
             "invalid learning member"
         );
+        // Saved usage can outlive an arte's place on this character's learning list.
+        entry.counts.retain(|id, _| allowed.contains(id));
         ensure!(
             entry
                 .counts
-                .iter()
-                .all(|(id, count)| allowed.contains(id)
-                    && *count <= resonance_content::arte::MAX_USES),
+                .values()
+                .all(|count| *count <= resonance_content::arte::MAX_USES),
             "invalid technique usage history"
         );
         for &id in &entry.current {
@@ -66,14 +163,14 @@ impl LearningCatalogue {
         })
     }
 
-    fn row(&self, id: TechniqueId) -> &resonance_content::arte::Definition {
+    fn row(&self, id: TechniqueId) -> &LearningRow {
         &self.data.definitions[id.index()]
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct LearningEntry {
-    pub character: crate::Character,
+    pub character: CharacterKey,
     pub level: u8,
     pub balance: i8,
     pub story_unlocked: bool,
@@ -152,7 +249,7 @@ impl LearningMember {
                 == attempt.airborne
     }
 
-    /// Select from eligible rules before consuming randomness. Candidate order is stable by ID.
+    /// Visit candidates in battle priority order, consuming a roll for each eligible rule.
     pub fn select_after_count(
         &self,
         attempt: LearningAttempt,
@@ -167,7 +264,7 @@ impl LearningMember {
                 return Ok(None);
             }
             if self.catalogue.learn_elemental_artes
-                && resonance_content::arte::elemental::find(current.0).is_some()
+                && self.catalogue.elemental.contains(&current)
                 && !self.learned(current)
                 && self.count(current) >= resonance_content::arte::elemental::LEARNING_USES
                 && available(current)
@@ -176,13 +273,13 @@ impl LearningMember {
             }
             let (next, opposite) = if self.entry.balance <= 0 {
                 (
-                    row.learning.technical_successor.map(TechniqueId),
-                    row.learning.strike_successor.map(TechniqueId),
+                    row.learning.technical_successor,
+                    row.learning.strike_successor,
                 )
             } else {
                 (
-                    row.learning.strike_successor.map(TechniqueId),
-                    row.learning.technical_successor.map(TechniqueId),
+                    row.learning.strike_successor,
+                    row.learning.technical_successor,
                 )
             };
             let both_paths = self.catalogue.learn_both_arte_paths;
@@ -194,11 +291,8 @@ impl LearningMember {
                 if !available(next)
                     || !self.eligible(next, attempt)
                     || self.count(current) < requirements.parent_uses
-                    || if both_paths {
-                        !self.base_eligible(requirements)
-                    } else {
-                        opposite.is_some_and(|id| self.learned(id))
-                    }
+                    || (!both_paths && opposite.is_some_and(|id| self.learned(id)))
+                    || !self.meets_arte_requirements(requirements)
                 {
                     continue;
                 }
@@ -212,7 +306,7 @@ impl LearningMember {
                 return Ok(None);
             }
         }
-        for &id in &self.allowed {
+        for &id in &self.catalogue.data.learning[&self.entry.character] {
             let row = self.catalogue.row(id);
             if available(id)
                 && row.learning.parent.is_none()
@@ -227,27 +321,29 @@ impl LearningMember {
         Ok(None)
     }
 
-    fn base_eligible(&self, rule: &LearningRules) -> bool {
+    fn base_eligible(&self, rule: &LearningRules<TechniqueId>) -> bool {
         let route_matches = match rule.route {
             Some(LearningRoute::Technical) => self.entry.balance <= 0,
             Some(LearningRoute::Strike) => self.entry.balance > 0,
             None => true,
         };
         (route_matches || self.catalogue.learn_both_arte_paths)
-            && !rule.excludes.iter().any(|&id| {
-                let id = TechniqueId(id);
-                let opposite_path = rule
-                    .route
-                    .zip(self.catalogue.row(id).learning.route)
-                    .is_some_and(|(candidate, excluded)| candidate != excluded);
-                self.learned(id) && !(self.catalogue.learn_both_arte_paths && opposite_path)
-            })
-            && rule.prerequisites.iter().all(|group| {
-                group.any_of.iter().any(|&id| {
-                    self.learned(TechniqueId(id))
-                        && self.count(TechniqueId(id)) >= group.minimum_uses
-                })
-            })
+            && self.meets_arte_requirements(rule)
+    }
+
+    fn meets_arte_requirements(&self, rule: &LearningRules<TechniqueId>) -> bool {
+        !rule.excludes.iter().any(|&id| {
+            let opposite_path = rule
+                .route
+                .zip(self.catalogue.row(id).learning.route)
+                .is_some_and(|(candidate, excluded)| candidate != excluded);
+            self.learned(id) && !(self.catalogue.learn_both_arte_paths && opposite_path)
+        }) && rule.prerequisites.iter().all(|group| {
+            group
+                .any_of
+                .iter()
+                .any(|&id| self.learned(id) && self.count(id) >= group.minimum_uses)
+        })
     }
 }
 
@@ -315,8 +411,8 @@ impl crate::Battle {
             .find(|row| row.actor == actor)
             .and_then(|row| row.member.catalogue.data.definitions.get(arte.index()))
             .is_some_and(|row| {
-                row.learning.technical_successor == Some(next.0)
-                    || row.learning.strike_successor == Some(next.0)
+                row.learning.technical_successor == Some(next)
+                    || row.learning.strike_successor == Some(next)
             })
     }
 

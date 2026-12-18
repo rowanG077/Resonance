@@ -1,0 +1,22 @@
+{
+  "motions": {
+    "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
+    "strike": { "file": "meshes/monsters/golem-0058/animations/motion-30.glb" },
+    "wind": { "file": "meshes/monsters/golem-0058/animations/motion-31.glb" }
+  },
+  "execution": {
+    "kind": "martial",
+    "duration": 83,
+    "recovery": 15,
+    "events": [
+      [0, {"reaction_armor": 20}],
+      [0, {"pose": {"clip": "strike", "rate": 0.075, "blend": 3}}],
+      [0, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
+      [18, {"pose": {"clip": "strike", "rate": 0.37, "blend": 2, "start": 1.5}}],
+      [21, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
+      [36, {"pose": {"clip": "wind", "rate": 0.38, "blend": 4}}],
+      [42, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
+      [58, {"pose": {"clip": "rest", "rate": 0.5, "blend": 18, "repeat": true}}]
+    ]
+  }
+}

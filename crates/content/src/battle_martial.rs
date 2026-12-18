@@ -3,62 +3,25 @@ use crate::{battle_action::ActionPose, battle_normal::Event};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-
-pub mod document;
-
-/// A mod-authored arte owns its timeline and optional motion/effect bank.
-/// Motion slots are local to the character; conflicting declarations are errors.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct AuthoredAction {
-    #[serde(deserialize_with = "read_authored_attack")]
-    pub attack: Attack,
-    #[serde(default)]
-    pub motions: BTreeMap<u16, String>,
-    #[serde(default)]
-    pub effects: Option<String>,
-    pub unison: crate::battle_unison::Placement,
-}
-
-fn read_authored_attack<'de, D>(deserializer: D) -> Result<Attack, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let attack = Attack::deserialize(deserializer)?;
-    // Native recipes use specialized preparers; the generic timeline runner
-    // must not silently discard their additional behavior.
-    for (field, present) in [
-        ("flight", attack.flight.is_some()),
-        ("hammer", attack.hammer.is_some()),
-        ("steal", attack.steal.is_some()),
-        ("fierce_fang", attack.fierce_fang.is_some()),
-        ("hurricane_hit", attack.hurricane_hit.is_some()),
-        ("callback_hits", !attack.callback_hits.is_empty()),
-    ] {
-        if present {
-            return Err(serde::de::Error::custom(format!(
-                "authored actions do not support native recipe field `{field}`"
-            )));
-        }
-    }
-    Ok(attack)
-}
+use symphonia_constants::MartialActionId;
 
 /// Every common action is cooked independently of the characters using it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Catalogue {
     pub members: BTreeMap<u16, Member>,
     pub bindings: BTreeMap<u16, BTreeMap<u8, Binding>>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Member {
     pub variants: BTreeMap<u8, crate::battle_scene::SceneAction>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Binding {
     pub member: u16,
     pub variant: u8,
@@ -68,12 +31,36 @@ impl Binding {
     pub fn enemy(member: u16) -> Self {
         Self {
             member,
-            variant: u8::from(matches!(member, 1 | 2 | 4)),
+            variant: u8::from(matches!(
+                MartialActionId::try_from(member),
+                Ok(MartialActionId::DemonFang
+                    | MartialActionId::DoubleDemonFang
+                    | MartialActionId::FierceDemonFang)
+            )),
         }
     }
 }
 
 impl Catalogue {
+    pub fn validate_bindings(&self) -> Result<()> {
+        for rows in self.bindings.values() {
+            for binding in rows.values() {
+                let member = self
+                    .members
+                    .get(&binding.member)
+                    .context("missing native martial member")?;
+                if member.unsupported_reason.is_none() {
+                    anyhow::ensure!(
+                        member.variants.contains_key(&binding.variant),
+                        "missing native martial variant {}",
+                        binding.variant
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn attack(&self, catalogue: u16, character: u8) -> Result<&Attack> {
         let binding = self
             .bindings
@@ -127,7 +114,7 @@ pub fn gameplay_tick(
         .context("martial gameplay timeline exceeds limit")
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(bound(deserialize = "E: Deserialize<'de>"), deny_unknown_fields)]
 pub struct Attack<E = Event> {
     pub duration: u16,
@@ -137,6 +124,7 @@ pub struct Attack<E = Event> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effect: Option<u16>,
     pub events: Vec<(u16, E)>,
+    #[asset_schema(as = "BTreeMap<u8, crate::battle_action::ActionHit>")]
     #[serde(
         default,
         skip_serializing_if = "BTreeMap::is_empty",
@@ -223,34 +211,37 @@ where
         .collect()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PoseStep {
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(bound = "M: crate::battle_motion::Label")]
+pub struct PoseStep<M = u16> {
     pub start: PoseStart,
-    pub pose: ActionPose,
+    pub pose: ActionPose<M>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum PoseStart {
     At(u16),
     AfterPrevious,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct ProjectileFeedback {
     pub effect: u16,
     pub sound: u16,
     pub on_guard: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FierceFang {
     /// Ordinary shockwave and Earth projectile damage.
     pub hits: [crate::battle_action::ActionHit; 2],
 }
 
 /// An aerial strike changes gravity at launch and finishes on the floor.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Flight {
     pub gravity_at: u16,
     pub gravity: f32,
@@ -258,7 +249,7 @@ pub struct Flight {
 }
 
 /// Hammer contacts share one template; each launch pattern owns its motion.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Hammer<E = Event> {
     pub pattern: HammerPattern<E>,
     /// Plain, Ice, and Toss Hammer contacts, in selection order.
@@ -267,7 +258,7 @@ pub struct Hammer<E = Event> {
     pub impact_sound: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HammerPattern<E = Event> {
     Single {
@@ -291,7 +282,7 @@ pub enum HammerPattern<E = Event> {
 }
 
 /// Item Thief changes only its remaining track after a successful transaction.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Steal<E = Event> {
     pub attempt_at: u16,
     pub bonus_at: u16,
@@ -367,25 +358,49 @@ mod authored_tests {
 
     fn action_document() -> serde_json::Value {
         serde_json::json!({
-            "attack": {
-                "duration": 20,
-                "chain_at": 16,
-                "recovery": 4,
-                "effect": 0,
-                "events": [[6, {"forward": 2.0}]],
-                "pose_sequence": [{"start": {"at": 0}, "pose": {"clip": "slot-110"}}]
-            },
-            "motions": {"110": "battle/artes/example/motion.glb"},
-            "effects": "battle/artes/example/effects.json",
-            "unison": {"native_id": 1000, "altitude": 0, "distance": 80, "duration": 24}
+            "motions": {"strike": {"file": "battle/artes/example/motion.glb", "joints": {}}},
+            "execution": {
+                "kind": "martial", "duration": 20, "chain_at": 16, "recovery": 4,
+                "events": [[0, {"effect": "battle/effects/example"}], [6, {"forward": 2.0}]],
+                "pose_sequence": [{"start": {"at": 0}, "pose": {"clip": "strike"}}]
+            }
         })
     }
 
     #[test]
     fn authored_actions_preserve_generic_timeline_and_resources() -> Result<()> {
+        let root = tempfile::tempdir()?;
         let document = action_document();
-        let action: AuthoredAction = serde_json::from_value(document.clone())?;
+        for (path, value) in [
+            (
+                crate::library::DESCRIPTOR,
+                serde_json::json!({
+                "version":crate::library::VERSION,"game":crate::library::GAME}),
+            ),
+            ("battle/artes/example/action.jsonc", document.clone()),
+            (
+                "battle/effects/example/effect.jsonc",
+                serde_json::json!({"programs":[[]]}),
+            ),
+        ] {
+            let path = root.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            std::fs::write(path, serde_json::to_vec(&value)?)?;
+        }
+        let library = crate::library::Library::open(root.path(), &[])?;
+        let action = library
+            .catalogue::<crate::action::Definition>()?
+            .get(&crate::action::Key::new("battle/artes/example")?)?;
         assert_eq!(serde_json::to_value(action)?, document);
+        for frame in [-1., f32::NAN, f32::INFINITY] {
+            let mut invalid = action.clone();
+            invalid.motions.get_mut("strike").unwrap().reference =
+                Some(crate::action::MotionReference {
+                    file: "battle/artes/example/reference.glb".into(),
+                    frame,
+                });
+            assert!(crate::resources::Resource::validate(&invalid).is_err());
+        }
         Ok(())
     }
 
@@ -423,14 +438,16 @@ mod authored_tests {
             ("callback_hits", serde_json::json!({"0": hit})),
         ];
         for (field, value) in recipes {
+            let mut native = serde_json::json!({"duration":20,"recovery":4,"events":[]});
+            native[field] = value.clone();
+            let _: Attack = serde_json::from_value(native)?;
             let mut document = action_document();
-            document["attack"][field] = value;
-            let _: Attack = serde_json::from_value(document["attack"].clone())?;
-            let error = serde_json::from_value::<AuthoredAction>(document).unwrap_err();
+            document["execution"][field] = value;
+            let error = serde_json::from_value::<crate::action::Definition>(document).unwrap_err();
             assert!(
                 error
                     .to_string()
-                    .contains(&format!("native recipe field `{field}`")),
+                    .contains(&format!("unknown field `{field}`")),
                 "unexpected rejection for {field}: {error}"
             );
         }
@@ -439,17 +456,104 @@ mod authored_tests {
 
     #[test]
     fn ghost_wolf_assets_are_editable_with_imported_artwork() -> Result<()> {
+        use crate::{
+            action,
+            library::{DESCRIPTOR, Descriptor, Library},
+            resources::Key,
+        };
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../mods/ghost-wolf");
-        let example: serde_json::Value =
-            serde_json::from_slice(&std::fs::read(root.join("example.json"))?)?;
-        let technique: crate::arte::document::Entry =
-            serde_json::from_value(example["technique"].clone())?;
+        let base = tempfile::tempdir()?;
+        let publish = |path: &str, value: serde_json::Value| -> Result<()> {
+            let path = base.path().join(path);
+            std::fs::create_dir_all(path.parent().unwrap())?;
+            Ok(std::fs::write(path, serde_json::to_vec(&value)?)?)
+        };
+        publish(
+            DESCRIPTOR,
+            serde_json::to_value(Descriptor {
+                version: crate::library::VERSION,
+                game: crate::library::GAME.into(),
+            })?,
+        )?;
+        publish(
+            "characters/lloyd/character.jsonc",
+            serde_json::json!({"name":"Lloyd"}),
+        )?;
+        publish("characters/lloyd/learning.jsonc", serde_json::json!({}))?;
+        publish(
+            "audio/sounds/speech/battle/lloyd/voice-0104/sound.jsonc",
+            serde_json::json!({
+                "kind":"voice", "source":{"silence":{"frames":1,"sample_rate":22050,"channels":1}}
+            }),
+        )?;
+        publish(
+            "audio/sounds/effects/cue-0060/sound.jsonc",
+            serde_json::json!({"kind":"effect","file":"fixture.flac"}),
+        )?;
+        publish(
+            "battle/unison.jsonc",
+            serde_json::json!({
+                "host":{"placement":[[0,0,0],[0,0,0],[0,0,0],[0,0,0]], "minimum_distance":1,
+                    "short_weapon_penalty":0,"restore_height":0,"windup_rate":1,"windup_color":[255,255,255],
+                    "prelude":{"first_x":0,"spacing":1,"camera_eye":[0,0,1],"camera_target":[0,0,0],"color":[255,255,255]}},
+                "members":{}, "combinations":[]
+            }),
+        )?;
+        let imported_artwork = "battle/effects/common/textures/atlas-0-0-palette-0.ktx2";
+        let path = base.path().join(imported_artwork);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        std::fs::write(
+            path,
+            resonance_asset_writer::ktx2::encode_rgba8(1, 1, &[255; 4])?,
+        )?;
+        let reference_path = "battle/party/lloyd/default/animations/idle.glb";
+        let path = base.path().join(reference_path);
+        std::fs::create_dir_all(path.parent().unwrap())?;
+        let mut node = crate::animation::NodeTrack::new(Default::default());
+        node.translation = Some(crate::animation::Channel {
+            interpolation: crate::animation::Interpolation::Step,
+            times: vec![0.],
+            values: vec![[10., 20., 30.]],
+        });
+        node.scale = Some(crate::animation::Channel {
+            interpolation: crate::animation::Interpolation::Step,
+            times: vec![0.],
+            values: vec![[2., 3., 4.]],
+        });
+        let reference = crate::animation::Motion {
+            duration_frames: 30.,
+            tracks: vec![crate::animation::Track {
+                bone: 0,
+                nodes: vec![node.into()],
+            }],
+        };
+        std::fs::write(
+            path,
+            reference.encode(&crate::animation::Skeleton::single("mo6-hips"))?,
+        )?;
+        assert!(!root.join(imported_artwork).exists());
+        let library = Library::open_paths(base.path(), std::slice::from_ref(&root))?;
+        let key = Key::new("battle/artes/ghost-wolf")?;
+        let technique = library
+            .catalogue::<crate::arte::document::Entry>()?
+            .get(&key)?;
         assert_eq!(technique.text["name"], "Ghost Wolf");
-        let action: AuthoredAction = serde_json::from_slice(&std::fs::read(
-            root.join(technique.rules.action.as_ref().context("action missing")?),
-        )?)?;
-        for (&slot, path) in &action.motions {
-            let bytes = std::fs::read(root.join(path))?;
+        assert_eq!(
+            library
+                .catalogue::<crate::characters::Learning>()?
+                .get(&Key::new("characters/lloyd")?)?[&key],
+            260000
+        );
+        let unison = library.document::<crate::battle_rules::Unison>("battle/unison.jsonc")?;
+        assert_eq!(unison.ingredient(&key).unwrap().0, &key);
+        let mut snapshot = library.snapshot();
+        let captured = action::capture(&mut snapshot, &technique.action, &|| false)?;
+        let action = captured.definition;
+        let action::Execution::Martial(attack) = &action.execution else {
+            anyhow::bail!("Ghost Wolf is not a martial action")
+        };
+        for (name, motion) in &action.motions {
+            let bytes = snapshot.read(&motion.file, crate::preparation::ASSET_LIMIT)?;
             let glb = gltf::Gltf::from_slice(&bytes)?;
             assert!(
                 glb.skins().len() == 0
@@ -460,11 +564,9 @@ mod authored_tests {
                 "the distributable motion must not bundle game models or artwork"
             );
             assert!(
-                glb.nodes().all(|node| {
-                    node.children().len() == 0
-                        && node.transform().matrix()
-                            == crate::animation::Transform::default().matrix()
-                }),
+                glb.nodes().all(|node| node.children().len() == 0
+                    && node.transform().matrix()
+                        == crate::animation::Transform::default().matrix()),
                 "the distributable motion must not bundle native hierarchy or rest transforms"
             );
             assert!(
@@ -475,12 +577,51 @@ mod authored_tests {
             let motion = crate::animation::NamedMotion::decode(&bytes)?;
             let bound = motion.bind(&motion.joints, &Default::default())?;
             assert!(!bound.tracks.is_empty());
-            let (at, pose) = action
-                .attack
+            let reference = action.motions[name]
+                .reference
+                .as_ref()
+                .context("missing explicit reference")?;
+            assert_eq!(reference.file, reference_path);
+            assert!(snapshot.contains_key(&reference.file));
+            let skeleton = crate::animation::Skeleton {
+                bones: motion
+                    .joints
+                    .iter()
+                    .map(|name| crate::animation::Skeleton::single(name).bones.remove(0))
+                    .collect(),
+            };
+            let pose = crate::animation::NamedMotion::decode(
+                &snapshot.read(&reference.file, crate::preparation::ASSET_LIMIT)?,
+            )?
+            .bind(&motion.joints, &Default::default())?;
+            let restored = bound.resolve_reference(&skeleton, &pose, reference.frame)?;
+            let hips = motion
+                .joints
+                .iter()
+                .position(|name| name == "mo6-hips")
+                .context("authored hips missing")?;
+            for frame in [0., bound.duration_frames] {
+                let delta = skeleton.sample(&bound, frame)?.local[hips];
+                let actual = skeleton.sample(&restored, frame)?.local[hips];
+                for axis in 0..3 {
+                    assert!(
+                        (actual.translation[axis]
+                            - delta.translation[axis]
+                            - [10., 20., 30.][axis])
+                            .abs()
+                            < 0.0001
+                    );
+                    assert!(
+                        (actual.scale[axis] - delta.scale[axis] - [2., 3., 4.][axis]).abs()
+                            < 0.0001
+                    );
+                }
+            }
+            let (at, pose) = attack
                 .events
                 .iter()
                 .find_map(|(at, event)| match event {
-                    Event::Pose(pose) if pose.clip == slot => Some((*at, pose)),
+                    action::Event::Pose(pose) if pose.clip == *name => Some((*at, pose)),
                     _ => None,
                 })
                 .context("authored motion is not played by the action")?;
@@ -488,34 +629,35 @@ mod authored_tests {
             let end = pose.end.unwrap_or(bound.duration_frames);
             assert!(end <= bound.duration_frames);
             let playback_updates = (end - pose.start) / pose.rate;
-            let available_updates = f32::from(action.attack.duration - at - u16::from(pose.blend));
+            let available_updates = f32::from(attack.duration - at - u16::from(pose.blend));
             assert!(
                 (playback_updates - available_updates).abs() < 1.001,
                 "the authored performance and its gameplay timeline must finish together"
             );
         }
-        let imported_artwork = ["battle/effects/common/textures/atlas-0-0-palette-0.ktx2"];
-        let mut requested = [false; 1];
-        // Exercise image preparation without bundling the imported game artwork.
-        let texture: std::sync::Arc<[u8]> =
-            resonance_asset_writer::ktx2::encode_rgba8(1, 1, &[255; 4])?.into();
-        let bank = crate::battle_effect::document::read(
-            action.effects.as_deref().context("effects missing")?,
-            &crate::diagnostics::Diagnostics::new(true),
-            |path| {
-                if let Some(index) = imported_artwork.iter().position(|&image| image == path) {
-                    requested[index] = true;
-                    Ok(texture.clone())
-                } else {
-                    Ok(std::fs::read(root.join(path))?.into())
-                }
-            },
-        )?;
-        assert!(requested.into_iter().all(|requested| requested));
-        for template in &bank.actors {
-            template.particle()?.validate()?;
+        assert!(snapshot.contains_key(imported_artwork));
+        std::fs::remove_file(base.path().join(reference_path))?;
+        let error = action::capture(&mut library.snapshot(), &technique.action, &|| false)
+            .err()
+            .context("missing reference must fail capture")?;
+        assert!(format!("{error:#}").contains(reference_path));
+        for (_, effect) in library.catalogue::<action::Effect>()?.iter() {
+            for template in &effect.0.templates {
+                template.particle()?.validate()?;
+            }
         }
-        assert!(bank.programs.len() >= 3);
+        assert!(
+            captured
+                .effects
+                .values()
+                .map(|bank| bank.programs.len())
+                .sum::<usize>()
+                >= 3
+        );
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "battle_martial/document/tests.rs"]
+mod native_codec_tests;

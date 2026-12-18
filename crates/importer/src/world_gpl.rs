@@ -2,11 +2,14 @@
 use crate::{dol, world_terrain_collision::section};
 use anyhow::{Context, Result, ensure};
 use resonance_asset_writer::gltf::{self, Attribute};
+use resonance_content::secondary_motion::{
+    ChainDefinition, Definition as SecondaryMotion, Parameter,
+};
 use resonance_content::{SceneImage, SceneMaterial, ScenePart, TextureBinding, TextureWrap};
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
     sync::OnceLock,
 };
@@ -15,6 +18,25 @@ pub(crate) fn is_model(bytes: &[u8]) -> bool {
     bytes.get(32..36).is_some_and(|word| {
         word == 0x005b_bc61_u32.to_be_bytes() || word == 0x00b7_49e0_u32.to_be_bytes()
     })
+}
+
+pub(crate) use resonance_asset_writer::gltf::glb_json;
+
+pub(crate) fn opaque_untextured(part: &mut ScenePart) {
+    for material in &mut part.materials {
+        if material.color.is_none() && material.multiply.is_none() {
+            material.blend = false;
+        }
+    }
+}
+
+pub(crate) fn outline(part: &mut ScenePart, order: u32) {
+    part.outline_color = Some([0, 0, 0, 127]);
+    for material in &mut part.materials {
+        material.cull = resonance_content::CullFace::Front;
+        material.blend = true;
+        material.draw_order += order;
+    }
 }
 
 fn joint_name(name: String) -> String {
@@ -245,21 +267,36 @@ fn indexed(list: &[u8], cursor: &mut usize, kind: u8) -> Result<usize> {
     })
 }
 
-fn display(
-    list: &[u8],
+struct DisplayList<'a> {
     source: usize,
     name: String,
-    object: &[u8],
-    position: &Array,
-    normal_array: Option<&Array>,
-    color_array: Option<&Array>,
-    uvs: &[Array],
+    object: &'a [u8],
+    position: &'a Array,
+    normal_array: Option<&'a Array>,
+    color_array: Option<&'a Array>,
+    uvs: &'a [Array],
     vcd: u32,
     mode: u32,
     textures: Vec<u32>,
-    texture_tables: &[Option<String>],
-    matrices: &[u32],
-) -> Result<Mesh> {
+    texture_tables: &'a [Option<String>],
+    matrices: &'a [u32],
+}
+
+fn display(list: &[u8], draw: DisplayList<'_>) -> Result<Mesh> {
+    let DisplayList {
+        source,
+        name,
+        object,
+        position,
+        normal_array,
+        color_array,
+        uvs,
+        vcd,
+        mode,
+        textures,
+        texture_tables,
+        matrices,
+    } = draw;
     let kind = |shift: u32| ((vcd >> shift) & 3) as u8;
     ensure!(
         vcd & !0x3fff == 0
@@ -526,18 +563,20 @@ fn geometry(resource: &[u8]) -> Result<Vec<Mesh>> {
             };
             meshes.push(display(
                 bytes(object, start, size)?,
-                index,
-                draw_name,
-                object,
-                &position,
-                normal_array.as_ref(),
-                color_array.as_ref(),
-                &uvs,
-                vcd.context("terrain draw has no vertex layout")?,
-                mode.context("terrain draw has no material mode")?,
-                textures.clone(),
-                &texture_tables,
-                &matrices,
+                DisplayList {
+                    source: index,
+                    name: draw_name,
+                    object,
+                    position: &position,
+                    normal_array: normal_array.as_ref(),
+                    color_array: color_array.as_ref(),
+                    uvs: &uvs,
+                    vcd: vcd.context("terrain draw has no vertex layout")?,
+                    mode: mode.context("terrain draw has no material mode")?,
+                    textures: textures.clone(),
+                    texture_tables: &texture_tables,
+                    matrices: &matrices,
+                },
             )?);
             draw += 1;
         }
@@ -702,139 +741,78 @@ pub(crate) fn animation_target_bindings(bindings: Vec<(u16, String)>) -> Vec<(u1
     names
 }
 
-pub(crate) fn noishe_hair(
-    resource: &[u8],
-) -> Result<resonance_content::secondary_motion::Definition> {
-    use resonance_content::secondary_motion::{ChainDefinition, Definition, Parameter};
-    let nodes = model(resource)?;
-    let roots: Vec<_> = nodes
-        .iter()
-        .enumerate()
-        .filter(|(_, node)| node.source_name.starts_with("AB_ROOT"))
-        .collect();
-    let [(first, root)] = roots.as_slice() else {
-        anyhow::bail!("Noishe needs one native hair chain");
+/// World-model chains use uniform dynamics encoded on their native root joint.
+fn uniform_chain(nodes: &[Node], root: usize, label: &str) -> Result<ChainDefinition> {
+    let source = &nodes[root].source_name;
+    let parameter = |tag| {
+        crate::character_dynamics::tag_value(source, tag)?
+            .with_context(|| format!("{label} is missing {tag}"))
     };
-    let mut index = *first;
-    ensure!(
-        root.source_name.contains("_kami00_"),
-        "unexpected Noishe hair root"
-    );
-    let parameter = |tag: &str| -> Result<f32> {
-        let value = root
-            .source_name
-            .split_once(tag)
-            .with_context(|| format!("Noishe hair is missing {tag}"))?
-            .1
-            .chars()
-            .take_while(|character| {
-                character.is_ascii_digit() || matches!(character, '-' | '+' | 'e' | '.')
-            })
-            .map(|character| if character == 'e' { '.' } else { character })
-            .collect::<String>()
-            .parse::<f32>()?;
-        ensure!(value.is_finite(), "nonfinite Noishe hair parameter");
-        Ok(value)
-    };
+    let mut node = root;
     let mut joints = Vec::new();
     loop {
-        ensure!(joints.len() < 128, "oversized Noishe hair chain");
-        joints.push(nodes[index].name.clone());
-        let children: Vec<_> = nodes
+        ensure!(joints.len() < 128, "oversized {label} chain");
+        joints.push(nodes[node].name.clone());
+        let mut children = nodes
             .iter()
             .enumerate()
-            .filter(|(_, node)| node.parent == Some(index))
-            .collect();
-        match children.as_slice() {
-            [] => break,
-            [(next, _)] => index = *next,
-            _ => anyhow::bail!("branching Noishe hair chain"),
-        }
+            .filter(|(_, child)| child.parent == Some(node));
+        let Some((next, _)) = children.next() else {
+            break;
+        };
+        ensure!(children.next().is_none(), "branching {label} chain");
+        node = next;
     }
-    let names = nodes
-        .iter()
-        .map(|node| node.name.clone())
-        .collect::<Vec<_>>();
-    let definition = Definition {
-        chains: vec![ChainDefinition {
-            name: "hair-0".into(),
-            joints,
-            gravity: Parameter::Uniform(parameter("_Dt")?),
-            damping: Parameter::Uniform(parameter("_Bb")?),
-            attraction: parameter("_Pow")?,
-            pose_attraction: 0.2,
-            preserve_rotation: root.source_name.contains("_NR_"),
-            lock_rotation_x: false,
-            lock_rotation_y: false,
-            collision_plane: None,
-        }],
-    };
+    Ok(ChainDefinition {
+        name: label.into(),
+        joints,
+        gravity: Parameter::Uniform(parameter("_Dt")?),
+        damping: Parameter::Uniform(parameter("_Bb")?),
+        attraction: parameter("_Pow")?,
+        pose_attraction: 0.2,
+        preserve_rotation: source.contains("_NR_"),
+        lock_rotation_x: false,
+        lock_rotation_y: false,
+        collision_plane: None,
+    })
+}
+
+fn bind_uniform_chains(nodes: Vec<Node>, chains: Vec<ChainDefinition>) -> Result<SecondaryMotion> {
+    let names = nodes.into_iter().map(|node| node.name).collect::<Vec<_>>();
+    let definition = SecondaryMotion { chains };
     definition.prepare(&names)?;
     Ok(definition)
 }
 
-pub(crate) fn thoda_cape(
-    resource: &[u8],
-) -> Result<resonance_content::secondary_motion::Definition> {
-    use resonance_content::secondary_motion::{ChainDefinition, Definition, Parameter};
+pub(crate) fn noishe_hair(resource: &[u8]) -> Result<SecondaryMotion> {
+    let nodes = model(resource)?;
+    let mut roots = nodes
+        .iter()
+        .enumerate()
+        .filter(|(_, node)| node.source_name.starts_with("AB_ROOT"));
+    let (index, root) = roots.next().context("Noishe needs one native hair chain")?;
+    ensure!(roots.next().is_none(), "Noishe needs one native hair chain");
+    ensure!(
+        root.source_name.contains("_kami00_"),
+        "unexpected Noishe hair root"
+    );
+    let hair = uniform_chain(&nodes, index, "hair-0")?;
+    bind_uniform_chains(nodes, vec![hair])
+}
+
+pub(crate) fn thoda_cape(resource: &[u8]) -> Result<SecondaryMotion> {
     let nodes = model(resource)?;
     let mut chains = Vec::new();
     for (side, tag) in [("cape-left", "_manto_L"), ("cape-right", "_manto_R")] {
-        let (mut index, root) = nodes
+        let root = nodes
             .iter()
-            .enumerate()
-            .find(|(_, node)| {
+            .position(|node| {
                 node.source_name.starts_with("AB_ROOT") && node.source_name.contains(tag)
             })
             .with_context(|| format!("missing {side} source chain"))?;
-        let parameter = |tag: &str| -> Result<f32> {
-            let value = root
-                .source_name
-                .split_once(tag)
-                .with_context(|| format!("{side} is missing {tag}"))?
-                .1
-                .chars()
-                .take_while(|character| {
-                    character.is_ascii_digit() || matches!(character, '-' | '+' | 'e' | '.')
-                })
-                .map(|character| if character == 'e' { '.' } else { character })
-                .collect::<String>()
-                .parse::<f32>()?;
-            ensure!(value.is_finite(), "nonfinite cape parameter");
-            Ok(value)
-        };
-        let mut joints = Vec::new();
-        loop {
-            ensure!(joints.len() < 128, "oversized cape chain");
-            joints.push(nodes[index].name.clone());
-            let children = nodes
-                .iter()
-                .enumerate()
-                .filter(|(_, node)| node.parent == Some(index))
-                .collect::<Vec<_>>();
-            match children.as_slice() {
-                [] => break,
-                [(next, _)] => index = *next,
-                _ => anyhow::bail!("branching cape chain"),
-            }
-        }
-        chains.push(ChainDefinition {
-            name: side.into(),
-            joints,
-            gravity: Parameter::Uniform(parameter("_Dt")?),
-            damping: Parameter::Uniform(parameter("_Bb")?),
-            attraction: parameter("_Pow")?,
-            pose_attraction: 0.2,
-            preserve_rotation: root.source_name.contains("_NR_"),
-            lock_rotation_x: false,
-            lock_rotation_y: false,
-            collision_plane: None,
-        });
+        chains.push(uniform_chain(&nodes, root, side)?);
     }
-    let names = nodes.into_iter().map(|node| node.name).collect::<Vec<_>>();
-    let definition = Definition { chains };
-    definition.prepare(&names)?;
-    Ok(definition)
+    bind_uniform_chains(nodes, chains)
 }
 
 fn bind_transform(index: usize, nodes: &[Node]) -> Result<glam::Mat4> {
@@ -860,9 +838,9 @@ fn bind_transform(index: usize, nodes: &[Node]) -> Result<glam::Mat4> {
     Ok(matrix)
 }
 
-fn decode_resource(
-    resource: &[u8],
-) -> Result<(Vec<u8>, Vec<Mesh>, Vec<Node>, Vec<Option<usize>>, Vec<bool>)> {
+type DecodedModel = (Vec<u8>, Vec<Mesh>, Vec<Node>, Vec<Option<usize>>, Vec<bool>);
+
+fn decode_resource(resource: &[u8]) -> Result<DecodedModel> {
     let source_meshes = geometry(resource)?;
     let model = model(resource)?;
     let mut buffer = Vec::new();
@@ -914,9 +892,7 @@ fn decode_resource(
     let mut instance_parents = Vec::new();
     let mut instance_detached = Vec::new();
     for mesh in &source_meshes {
-        let parents = if mesh.joints.is_some() {
-            vec![None]
-        } else if model.is_empty() {
+        let parents = if mesh.joints.is_some() || model.is_empty() {
             vec![None]
         } else {
             model
@@ -1003,10 +979,7 @@ fn decode_resource(
     ))
 }
 
-fn decode(
-    tile: &[u8],
-    layer: usize,
-) -> Result<(Vec<u8>, Vec<Mesh>, Vec<Node>, Vec<Option<usize>>, Vec<bool>)> {
+fn decode(tile: &[u8], layer: usize) -> Result<DecodedModel> {
     ensure!(
         matches!(layer, 0 | 2),
         "terrain visual layer must be 0 or 2"
@@ -1059,12 +1032,11 @@ fn project(
             .is_some_and(|colors| colors.iter().any(|color| color[3] < 0.999))
     };
     for mesh in &meshes {
-        if vertex_blend(mesh) {
-            if let Some(image) = mesh.textures.first() {
-                if let Some(blend) = alpha.get_mut((image & 0x1fff) as usize) {
-                    *blend = true;
-                }
-            }
+        if vertex_blend(mesh)
+            && let Some(image) = mesh.textures.first()
+            && let Some(blend) = alpha.get_mut((image & 0x1fff) as usize)
+        {
+            *blend = true;
         }
     }
     let mut draw_order = vec![0; meshes.len()];
@@ -1285,8 +1257,9 @@ pub(crate) fn console_wrap(
     if axes.iter().all(|axes| *axes == [false; 2]) {
         return Ok(axes);
     }
-    let json_length = u32::from_le_bytes(glb[12..16].try_into()?) as usize;
-    let document: serde_json::Value = serde_json::from_slice(&glb[20..20 + json_length])?;
+    let chunks = gltf::Glb::read(glb)?;
+    let json_length = chunks.json.len();
+    let document: Value = serde_json::from_slice(chunks.json)?;
     // Instances of one object share their coordinates, which are scaled once.
     let mut accessors = BTreeMap::new();
     for (mesh, material) in part.materials.iter_mut().enumerate() {
@@ -1390,6 +1363,15 @@ pub(crate) fn unbound_model(resource: &[u8], mesh_path: &str) -> Result<(Vec<u8>
     ))
 }
 
+/// Resolve a layered GPL body and whether it supplies its own texture palette.
+pub(crate) fn layered_model<'a>(primary: &[u8], layer: &'a [u8]) -> Result<(Cow<'a, [u8]>, bool)> {
+    if dol::u32(layer, 0)? != 0 {
+        Ok((Cow::Borrowed(layer), true))
+    } else {
+        Ok((Cow::Owned(with_primary_palette(primary, layer)?), false))
+    }
+}
+
 pub(crate) fn with_primary_palette(primary: &[u8], secondary: &[u8]) -> Result<Vec<u8>> {
     ensure!(
         dol::u32(secondary, 0)? == 0,
@@ -1413,10 +1395,8 @@ pub(crate) fn with_primary_palette(primary: &[u8], secondary: &[u8]) -> Result<V
     Ok(combined)
 }
 
-pub fn cook_world_terrain_visual(source: &Path, output: &Path, layer: usize) -> Result<()> {
-    let glb = decode(&fs::read(source)?, layer)?.0;
-    crate::output::write(&output, &glb)?;
-    Ok(())
+pub fn cook(source: &Path, output: &Path, layer: usize) -> Result<()> {
+    crate::output::convert_file(source, output, |tile| Ok(decode(tile, layer)?.0))
 }
 
 #[cfg(test)]
@@ -1460,8 +1440,10 @@ mod tests {
             );
         }
         let stored: Vec<f32> = wrapped[wrapped.len() - 16..]
-            .chunks_exact(4)
-            .map(|bytes| f32::from_le_bytes(bytes.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|bytes| f32::from_le_bytes(*bytes))
             .collect();
         assert_eq!(stored, [0.46875, 129. / 256., 1.875, 4. * 129. / 256.]);
         // An axis that clamps keeps its size, and an untouched model its bytes.

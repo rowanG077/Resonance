@@ -2,7 +2,7 @@
 use crate::{dol, world_terrain_collision::section};
 use anyhow::{Context, Result, ensure};
 use resonance_asset_writer::texture::Pixels;
-use std::{collections::BTreeMap, fs, path::Path};
+use std::path::Path;
 
 fn rgb565(value: u16) -> [u8; 4] {
     let five = |value: u16| ((value << 3) | (value >> 2)) as u8;
@@ -58,7 +58,7 @@ fn cmpr_palette(block: &[u8]) -> Result<[[u8; 4]; 4]> {
     })
 }
 
-fn image(
+pub(crate) fn image(
     tpl: &[u8],
     width: usize,
     height: usize,
@@ -190,24 +190,9 @@ pub(crate) fn tpl_texture_palette(
     Ok((resonance_asset_writer::gpu::encode(&levels)?, alpha))
 }
 
-/// Encode an interface image whose coordinates are its pixels. Transparent
-/// padding completes its last blocks; the returned stored size is then its
-/// coordinate space. Such an image cannot repeat.
-pub(crate) fn tpl_interface_texture(
-    tpl: &[u8],
-    index: usize,
-    wrap: [resonance_content::TextureWrap; 2],
-) -> Result<(Vec<u8>, [u32; 2])> {
-    let mut levels = tpl_pixels(tpl, index, 0, false, true)?;
-    if !levels[0].width.is_multiple_of(4) || !levels[0].height.is_multiple_of(4) {
-        ensure!(
-            levels.len() == 1 && wrap == [resonance_content::TextureWrap::Clamp; 2],
-            "cannot pad a repeating or mipmapped {}×{} interface image",
-            levels[0].width,
-            levels[0].height
-        );
-        levels[0].pad_to_blocks();
-    }
+/// Preserve the interface image's native coordinate space and supplied mips.
+pub(crate) fn tpl_interface_texture(tpl: &[u8], index: usize) -> Result<(Vec<u8>, [u32; 2])> {
+    let levels = tpl_pixels(tpl, index, 0, false, true)?;
     let size = [levels[0].width, levels[0].height];
     Ok((resonance_asset_writer::gpu::encode(&levels)?, size))
 }
@@ -334,15 +319,8 @@ pub(crate) fn texture(tile: &[u8], layer: usize, index: usize) -> Result<(Vec<u8
     tpl_texture(tpl(tile, layer)?, index)
 }
 
-pub fn cook_world_terrain_texture(
-    source: &Path,
-    output: &Path,
-    layer: usize,
-    index: usize,
-) -> Result<()> {
-    let (bytes, _) = texture(&fs::read(source)?, layer, index)?;
-    crate::output::write(&output, &bytes)?;
-    Ok(())
+pub fn cook(source: &Path, output: &Path, layer: usize, index: usize) -> Result<()> {
+    crate::output::convert_file(source, output, |tile| Ok(texture(tile, layer, index)?.0))
 }
 
 pub(crate) fn sampler(
@@ -401,18 +379,4 @@ pub(crate) use resonance_asset_writer::texture::fingerprint as texture_key;
 
 pub(crate) fn has_alpha(rgba: &[u8]) -> bool {
     rgba.as_chunks::<4>().0.iter().any(|pixel| pixel[3] < 255)
-}
-
-/// The path already naming identical pixels, or a newly created texture's path.
-pub(crate) fn shared_path(
-    seen: &mut BTreeMap<[u8; 32], String>,
-    key: [u8; 32],
-    create: impl FnOnce() -> Result<String>,
-) -> Result<String> {
-    if let Some(path) = seen.get(&key) {
-        return Ok(path.clone());
-    }
-    let path = create()?;
-    seen.insert(key, path.clone());
-    Ok(path)
 }

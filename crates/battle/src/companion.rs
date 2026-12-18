@@ -19,13 +19,13 @@ pub struct StrategyRefresh {
 #[derive(Debug, Clone)]
 pub struct CompanionDefinition {
     /// Native admission has character-specific opening and combo rules.
-    pub character: crate::Character,
+    pub character: Option<crate::Character>,
     pub initial_policy: [u8; 3],
     pub defaults: [u8; 3],
     pub target_strategies: [crate::TargetPolicy; 8],
     pub positioning: resonance_content::battle_profile::CompanionPositioning,
     pub normal_selection: resonance_content::battle_profile::CompanionNormalSelection,
-    pub limits: [PolicyLimits; 9],
+    pub limits: [PolicyLimits; 8],
 }
 
 pub(crate) use resonance_content::strategy::PositionStrategy;
@@ -34,7 +34,7 @@ use resonance_content::strategy::{ResolvedChoices, TechniqueStrategy};
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ResolvedPolicy {
     raw: [u8; 3],
-    character: crate::Character,
+    character: Option<crate::Character>,
     normal_selection: resonance_content::battle_profile::CompanionNormalSelection,
     pub(crate) positioning: resonance_content::battle_profile::CompanionPositioning,
     pub(crate) target: crate::TargetPolicy,
@@ -82,7 +82,7 @@ impl CompanionDefinition {
                     | TechniqueStrategy::Heal
                     | TechniqueStrategy::Support
             ),
-            limits: self.limits[choices.techniques as usize],
+            limits: self.limits[choices.techniques as usize - 1],
         })
     }
 }

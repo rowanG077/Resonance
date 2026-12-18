@@ -3,9 +3,22 @@ use crate::{
     Actor, ActorId, Battle, BattleClock, CameraPose, Cue, ResourceId, Side, UnisonFeedback,
 };
 use anyhow::{Result, ensure};
-use resonance_content::battle_enemy::{
-    Entrance, EntranceCue, Opening as OpeningDefinition, Presentation,
-};
+use resonance_content::battle_enemy::EntranceCue;
+type Presentation = resonance_content::battle_enemy::Presentation<
+    resonance_content::characters::Key,
+    crate::Sound,
+    crate::EffectAppearance,
+>;
+type OpeningDefinition = resonance_content::battle_enemy::Opening<
+    resonance_content::characters::Key,
+    crate::Sound,
+    crate::EffectAppearance,
+>;
+type Entrance = resonance_content::battle_enemy::Entrance<
+    resonance_content::characters::Key,
+    crate::Sound,
+    crate::EffectAppearance,
+>;
 
 // Scene time is measured in fixed battle updates, independently of audio playback.
 const OPENING_TAIL: u16 = 30;
@@ -31,7 +44,6 @@ pub struct EnemyPresentation {
     pub actor: ActorId,
     pub definition: Presentation,
     pub model: ResourceId,
-    pub effects: ResourceId,
     pub speaker: Option<ActorId>,
     pub speaker_model: Option<ResourceId>,
 }
@@ -41,7 +53,6 @@ struct Opening {
     actor: ActorId,
     definition: OpeningDefinition,
     model: ResourceId,
-    effects: ResourceId,
     anchor: [f32; 3],
     speaker: Option<ActorId>,
     speaker_model: Option<ResourceId>,
@@ -131,7 +142,6 @@ impl State {
                 actor: prepared.actor,
                 definition: definition.clone(),
                 model: prepared.model,
-                effects: prepared.effects,
                 anchor,
                 speaker: prepared.speaker,
                 speaker_model: prepared.speaker_model,
@@ -514,14 +524,11 @@ impl Battle {
                 EntranceCue::ActiveExpression => self
                     .model_requests
                     .push(crate::ModelRequest::ActiveExpression { actor: id }),
-                EntranceCue::Effect(member) => {
+                EntranceCue::Effect(appearance) => {
                     cues.push(Cue::InitializedEffect(crate::EffectRequest {
                         owner: id,
                         target: id,
-                        appearance: crate::EffectAppearance {
-                            resource: opening.effects,
-                            member,
-                        },
+                        appearance,
                         origin: actor.position,
                         heading: actor.heading,
                         follow: Some(crate::EffectFollow::Actor(id)),
@@ -754,7 +761,7 @@ mod tests {
             ],
             camera,
             staging: Some(EntranceStaging {
-                character: 1,
+                character: resonance_content::characters::Key::new("characters/speaker")?,
                 party_positions: vec![[-300., 0., 0.], [-450., 0., 200.]],
                 enemy_position: [300., 0., 0.],
                 enemy_heading: None,
@@ -819,7 +826,6 @@ mod tests {
                     },
                 },
                 model: ResourceId(0),
-                effects: ResourceId(0),
                 speaker: Some(ActorId(1)),
                 speaker_model: None,
             }])
@@ -939,7 +945,6 @@ mod tests {
                     },
                 },
                 model: ResourceId(0),
-                effects: ResourceId(0),
                 speaker: None,
                 speaker_model: None,
             },

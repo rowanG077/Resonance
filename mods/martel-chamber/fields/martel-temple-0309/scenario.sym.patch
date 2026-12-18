@@ -1,0 +1,29 @@
+--- a/fields/martel-temple-0309/scenario.sym
++++ b/fields/martel-temple-0309/scenario.sym
+@@ -926,7 +926,7 @@
+ }
+ 
+ pub task spawned_1100() {
+-    native::preload_field(field_id: fields::FieldId::MartelTemple0307);
++    native::preload_field("fields/martel-chamber");
+     if (globals[story::GlobalId::Story] == story::StoryStage::ColetteOracleReceived) {
+         call sub_2FFC;
+     } else {
+@@ -935,15 +935,8 @@
+         call sub_0351;
+         native::yield_command(command: scenario::WaitCondition::Ticks, value: 60);
+         native::enable_mapped_input();
+-        result = native::select_camera(camera: scenario::CameraSelector::NextFieldEntry);
+-        result = native::set_camera_property(property: scenario::CameraProperty::PositionMinY, value: -520);
+-        result = native::set_camera_property(property: scenario::CameraProperty::TargetMinY, value: 617);
+-        result = native::set_camera_property(property: scenario::CameraProperty::PositionMinZ, value: 1396);
+-        result = native::set_camera_property(property: scenario::CameraProperty::TargetMinZ, value: -113);
+-        result = native::set_camera_property(property: scenario::CameraProperty::PositionMaxZ, value: 1396);
+-        result = native::set_camera_property(property: scenario::CameraProperty::TargetMaxZ, value: -113);
+-        native::set_camera_orbit(x_degrees: 307, y_degrees: 0, z_degrees: 0, distance: 1890);
+-        native::change_field(field_id: fields::FieldId::MartelTemple0307, x: 0, y: 2775, z: 0, yaw: 0);
++        native::set_event_bit("martel-chamber/in-transit");
++        native::change_field("fields/martel-chamber", 0, 6200, 480, 0);
+     }
+     end;
+ }

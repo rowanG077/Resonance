@@ -66,7 +66,9 @@ fn stereo_tones_reach_the_output_callback_at_device_rates() -> Result<()> {
             // Ignore filter startup and compare tone energy, including phase-independent
             // frequency correlation so rate errors and swapped channels cannot pass.
             let signal: Vec<_> = samples
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .skip(rate as usize / 20)
                 .map(|frame| f64::from(frame[channel]))
                 .collect();

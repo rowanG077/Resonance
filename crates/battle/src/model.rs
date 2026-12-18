@@ -10,7 +10,7 @@ pub use effect::{
 use resonance_content::animation::pose;
 mod secondary;
 mod weapon;
-use crate::{Actor, ActorId, ResourceId};
+use crate::{Actor, ActorId, MeleeAnchor, ResourceId};
 use anyhow::{Context, Result, ensure};
 use resonance_content::animation::{Matrix, Motion, Skeleton, Track};
 use std::{
@@ -207,11 +207,20 @@ impl Models {
         placement: Option<Matrix>,
     ) -> Option<[f32; 3]> {
         let model = self.models.get(actor.index())?.as_ref()?;
-        let weapon = model
+        let attachment = model
             .weapons
             .iter()
-            .find(|weapon| weapon.slot() == Some(slot))?;
-        let local = weapon.definition.attachment.map_or([0.; 3], |bone| {
+            .find(|weapon| weapon.slot() == Some(slot))
+            .map(|weapon| weapon.definition.attachment)
+            .or_else(|| {
+                model
+                    .definition
+                    .weapon_fallbacks
+                    .get(&slot.0)
+                    .copied()
+                    .map(Some)
+            })?;
+        let local = attachment.map_or([0.; 3], |bone| {
             let [x, y, z, _] = model.shown.bones[usize::from(bone)][3];
             [x, y, z]
         });
@@ -223,6 +232,19 @@ impl Models {
 
     pub(crate) fn anchor(&self, actor: ActorId, anchor: crate::MeleeAnchor) -> Result<[f32; 3]> {
         self.anchor_at(actor, anchor, None)
+    }
+
+    pub(crate) fn replacement_markers(
+        &self,
+        actor: ActorId,
+        anchor: MeleeAnchor,
+    ) -> Option<&[MeleeAnchor]> {
+        let model = self.models.get(actor.index())?.as_ref()?;
+        model
+            .replacement_markers
+            .as_ref()?
+            .get(&anchor)
+            .map(Vec::as_slice)
     }
 
     pub(crate) fn anchor_at(
@@ -243,69 +265,60 @@ impl Models {
                 usize::from(anchor.bone),
             )
         } else {
-            let original = model
-                .definition
-                .weapons
-                .iter()
-                .find(|weapon| weapon.primary_resource() == anchor.resource);
-            // A spare can move into another equipped slot. Prepared contact
-            // markers retain that slot while its geometry and bone order change.
-            let replacement = original.and_then(|original| {
-                model.weapons.iter().find(|weapon| {
-                    weapon.slot() == original.slot
-                        && weapon.definition.primary_resource() != anchor.resource
-                })
+            let live = model.weapons.iter().find_map(|weapon| {
+                weapon
+                    .frames()
+                    .find(|frame| frame.resource == anchor.resource)
+                    .map(|frame| (weapon, frame, usize::from(anchor.bone)))
             });
-            let (resource, bone) = if let Some(replacement) = replacement {
-                let original_bones = &original.unwrap().layers[0].skeleton.bones;
-                let selected = original_bones
+            // Sample live markers directly, even when a spare changed slots.
+            // A retained single attachment may still refer to the old weapon.
+            let (weapon, frame, bone) = if let Some(live) = live {
+                live
+            } else {
+                // A carried effect identifies its marker by resource and bone alone.
+                if let Some(marker) = model
+                    .replacement_markers
+                    .iter()
+                    .flatten()
+                    .find(|(old, _)| old.resource == anchor.resource && old.bone == anchor.bone)
+                    .and_then(|(_, markers)| markers.first())
+                {
+                    return self.anchor_at(actor, *marker, body_placement);
+                }
+                let original = model
+                    .definition
+                    .weapons
+                    .iter()
+                    .find(|weapon| weapon.primary_resource() == anchor.resource)
+                    .context("missing melee weapon")?;
+                let Some(weapon) = model
+                    .weapons
+                    .iter()
+                    .find(|weapon| weapon.slot() == original.slot)
+                else {
+                    return original
+                        .slot
+                        .and_then(|slot| self.weapon_hand(actor, slot, body_placement))
+                        .context("missing melee weapon");
+                };
+                let selected = original.layers[0]
+                    .skeleton
+                    .bones
                     .get(usize::from(anchor.bone))
                     .context("missing replaced melee bone")?;
-                let replacement_bones = &replacement.definition.layers[0].skeleton.bones;
-                let marker_group = |name: &str| {
-                    let name = name.as_bytes();
-                    if name
-                        .get(..2)
-                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"at"))
-                    {
-                        name.get(2).copied().filter(u8::is_ascii_digit)
-                    } else {
-                        None
-                    }
-                };
-                let bone = if let Some(group) = marker_group(&selected.name) {
-                    // Contact groups enumerate markers in skeleton order; their names
-                    // may differ, or repeat, across equipped weapons.
-                    let ordinal = original_bones[..usize::from(anchor.bone)]
-                        .iter()
-                        .filter(|bone| marker_group(&bone.name) == Some(group))
-                        .count();
-                    replacement_bones
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, bone)| marker_group(&bone.name) == Some(group))
-                        .nth(ordinal)
-                        .map(|(bone, _)| bone)
-                } else {
-                    replacement_bones
-                        .iter()
-                        .position(|bone| bone.name == selected.name)
-                }
-                .context("replacement weapon has no matching melee bone")?;
-                (replacement.definition.primary_resource(), bone)
-            } else {
-                (anchor.resource, usize::from(anchor.bone))
+                let bone = weapon.definition.layers[0]
+                    .skeleton
+                    .bones
+                    .iter()
+                    .position(|bone| bone.name == selected.name)
+                    .context("replacement weapon has no matching melee bone")?;
+                (
+                    weapon,
+                    weapon.frames().next().context("missing melee weapon")?,
+                    bone,
+                )
             };
-            let (weapon, frame) = model
-                .weapons
-                .iter()
-                .find_map(|weapon| {
-                    weapon
-                        .frames()
-                        .find(|frame| frame.resource == resource)
-                        .map(|frame| (weapon, frame))
-                })
-                .context("missing melee weapon")?;
             let world = body_placement
                 .filter(|_| weapon.enabled)
                 .map_or(frame.world, |placement| {
@@ -443,6 +456,8 @@ pub struct ModelDefinition {
     /// Story-selected eyes take precedence over ordinary expressions and blinking.
     pub forced_eye_frame: Option<u8>,
     pub blinks: Vec<resonance_content::battle_profile::Blink>,
+    /// Body attachment joints for slots that can equip a nonvisual weapon.
+    pub weapon_fallbacks: BTreeMap<u8, u16>,
     pub weapons: Vec<Arc<WeaponDefinition>>,
     pub shadow: Option<ShadowDefinition>,
     /// Observe root translation independently of drawn-root movement.
@@ -532,10 +547,22 @@ impl ModelDefinition {
             .context("unprepared battle motion")
     }
 
-    /// Bind authored contacts once; runtime contacts sample these exact bones.
+    /// Bind authored contacts to the initial loadout.
     pub fn contact_anchors(
         &self,
         attachments: &resonance_content::battle_action::ContactAttachments,
+    ) -> Result<Vec<crate::MeleeAnchor>> {
+        self.contact_anchors_with_weapons(attachments, &self.weapons, |group| {
+            anyhow::bail!("missing melee attachment group {group}")
+        })
+    }
+
+    /// Resolve the selected rig and let its owner decide which empty slots are valid.
+    pub fn contact_anchors_with_weapons(
+        &self,
+        attachments: &resonance_content::battle_action::ContactAttachments,
+        weapons: &[Arc<WeaponDefinition>],
+        missing_group: impl Fn(u8) -> Result<()>,
     ) -> Result<Vec<crate::MeleeAnchor>> {
         use resonance_content::battle_action::ContactAttachments;
         let groups = match attachments {
@@ -555,41 +582,38 @@ impl ModelDefinition {
                 anyhow::bail!("body-centered contact has no model attachment")
             }
         };
+        let markers = self.contact_groups(weapons.iter().map(Arc::as_ref));
         let mut anchors = Vec::new();
         for &group in groups {
-            let selected = self.contact_group_anchors(group);
-            ensure!(
-                !selected.is_empty(),
-                "missing melee attachment group {group}"
-            );
-            anchors.extend(selected);
+            if let Some(selected) = markers.get(&group) {
+                anchors.extend_from_slice(selected);
+            } else {
+                missing_group(group)?;
+            }
         }
         Ok(anchors)
     }
 
     /// Find the body's and carried weapons' markers for one contact group.
     pub fn contact_group_anchors(&self, group: u8) -> Vec<crate::MeleeAnchor> {
-        self.contact_group_anchors_with_weapons(group, &self.weapons)
+        self.contact_groups(self.weapons.iter().map(Arc::as_ref))
+            .remove(&group)
+            .unwrap_or_default()
     }
 
-    /// Resolve the same markers for a prepared replacement weapon group.
-    pub fn contact_group_anchors_with_weapons(
+    fn contact_groups<'a>(
         &self,
-        group: u8,
-        weapons: &[Arc<WeaponDefinition>],
-    ) -> Vec<crate::MeleeAnchor> {
-        let mut anchors = Vec::new();
+        weapons: impl Iterator<Item = &'a WeaponDefinition> + Clone,
+    ) -> BTreeMap<u8, Vec<MeleeAnchor>> {
+        let mut groups = BTreeMap::<u8, Vec<MeleeAnchor>>::new();
         let mut collect = |resource, skeleton: &Skeleton, digit: usize, primary_group: u8| {
             for (bone, source) in skeleton.bones.iter().enumerate() {
                 let name = source.name.as_bytes();
                 if name.get(..2).is_some_and(|s| s.eq_ignore_ascii_case(b"at"))
-                    && name
-                        .get(digit)
-                        .and_then(|c| c.checked_sub(b'0'))
-                        .map(|marker| if marker == 0 { primary_group } else { marker })
-                        == Some(group)
+                    && let Some(marker) = name.get(digit).and_then(|c| c.checked_sub(b'0'))
                 {
-                    anchors.push(crate::MeleeAnchor {
+                    let group = if marker == 0 { primary_group } else { marker };
+                    groups.entry(group).or_default().push(MeleeAnchor {
                         group: Some(group),
                         resource,
                         bone: bone as u16,
@@ -598,7 +622,7 @@ impl ModelDefinition {
             }
         };
         collect(self.resource, &self.skeleton, 3, 0);
-        for weapon in weapons {
+        for weapon in weapons.clone() {
             let Some(slot) = weapon.slot else {
                 continue;
             };
@@ -607,7 +631,21 @@ impl ModelDefinition {
             let primary = &weapon.layers[0];
             collect(primary.resource, &primary.skeleton, 2, slot.0);
         }
-        anchors
+        for (&group, &bone) in &self.weapon_fallbacks {
+            if !weapons
+                .clone()
+                .any(|weapon| weapon.slot == Some(WeaponSlot(group)))
+            {
+                groups.entry(group).or_insert_with(|| {
+                    vec![MeleeAnchor {
+                        group: Some(group),
+                        resource: self.resource,
+                        bone,
+                    }]
+                });
+            }
+        }
+        groups
     }
     /// Validate the selected pose, secondary chains and attachment slots.
     pub fn validate_bindings(&self) -> Result<()> {
@@ -710,18 +748,17 @@ impl crate::Battle {
 
     pub fn set_models(&mut self, mut models: Models) {
         for (index, setup) in self.prepared.actor_setup.iter().enumerate() {
-            if matches!(
-                setup
-                    .enemy_decision
-                    .as_ref()
-                    .and_then(|decision| decision.behavior.as_ref()),
-                Some(crate::EnemyBehavior::ActionWeapons {
-                    idle_group: None,
-                    ..
-                })
-            ) && let Some(model) = models.models[index].as_mut()
+            if let Some(crate::EnemyBehavior::ActionWeapons { idle_group, .. }) = setup
+                .enemy_decision
+                .as_ref()
+                .and_then(|decision| decision.behavior.as_ref())
+                && let Some(model) = models.models[index].as_mut()
             {
-                model.primary_weapons_enabled(false);
+                // These contacts are already bound to each attack's own rig.
+                model.replacement_markers = None;
+                if idle_group.is_none() {
+                    model.primary_weapons_enabled(false);
+                }
             }
         }
         self.models = Some(models);
@@ -1209,6 +1246,7 @@ pub(crate) struct Model {
     /// Sampled body pose used by attached artwork.
     pub shown: ModelFrame,
     weapons: Vec<weapon::Weapon>,
+    replacement_markers: Option<BTreeMap<MeleeAnchor, Vec<MeleeAnchor>>>,
     in_results: bool,
     #[cfg(feature = "test-support")]
     fixture_defeated_hidden: bool,
@@ -1347,6 +1385,7 @@ impl Model {
         let mut model = Self {
             blink_ticks: (actor_id.index() as u32 * BLINK_STAGGER_TICKS) % BLINK_PERIOD_TICKS,
             weapons: Vec::new(),
+            replacement_markers: Some(BTreeMap::new()),
             in_results: false,
             #[cfg(feature = "test-support")]
             fixture_defeated_hidden: false,
@@ -1705,11 +1744,13 @@ impl Model {
     }
 
     pub(crate) fn weapon_visible(&mut self, slot: Option<WeaponSlot>, visible: bool) -> Result<()> {
-        let weapon = self
-            .weapons
-            .iter_mut()
-            .find(|weapon| weapon.slot() == slot)
-            .context("unprepared weapon visibility slot")?;
+        let Some(weapon) = self.weapons.iter_mut().find(|weapon| weapon.slot() == slot) else {
+            ensure!(
+                slot.is_some_and(|slot| self.definition.weapon_fallbacks.contains_key(&slot.0)),
+                "unprepared weapon visibility slot"
+            );
+            return Ok(());
+        };
         weapon.visible = visible;
         let visible = self.shown.visible && visible && weapon.enabled;
         for frame in weapon.frames_mut() {
@@ -1748,6 +1789,7 @@ impl Model {
         self.weapons
             .retain(|weapon| weapon.slot() != Some(source) && weapon.slot() != Some(destination));
         self.weapons.push(replacement);
+        self.rebind_contacts();
         Ok(())
     }
 
@@ -1829,6 +1871,37 @@ impl Model {
 
     pub(crate) fn install_weapons(&mut self, weapons: Vec<weapon::Weapon>) {
         self.weapons = weapons;
+        self.rebind_contacts();
+    }
+
+    fn rebind_contacts(&mut self) {
+        let Some(replacements) = &mut self.replacement_markers else {
+            return;
+        };
+        replacements.clear();
+        let prepared = self
+            .definition
+            .contact_groups(self.definition.weapons.iter().map(Arc::as_ref));
+        let mut live = self
+            .definition
+            .contact_groups(self.weapons.iter().map(|weapon| weapon.definition.as_ref()));
+        for (group, markers) in prepared {
+            let current = live.remove(&group).unwrap_or_default();
+            if markers == current {
+                continue;
+            }
+            // Preserve marker order. A shorter rig drops surplus contacts and a
+            // longer one expands the final prepared marker to the remaining tips.
+            let mut current = current.into_iter();
+            for (index, marker) in markers.iter().enumerate() {
+                let count = if index + 1 == markers.len() {
+                    current.len()
+                } else {
+                    1
+                };
+                replacements.insert(*marker, current.by_ref().take(count).collect());
+            }
+        }
     }
 
     pub(crate) fn primary_weapons_visible(&mut self, visible: bool) {

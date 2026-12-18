@@ -1,5 +1,6 @@
 //! Head symbols with individual entrances and repeating gestures.
 use resonance_content::effect::{Sprite, VerticalAnchor};
+use symphonia_constants::EmoteId;
 
 pub(crate) const SCRIPT_IDS: std::ops::RangeInclusive<i32> = -299..=-100;
 
@@ -26,34 +27,27 @@ pub enum Kind {
 impl TryFrom<i32> for Kind {
     type Error = &'static str;
     fn try_from(value: i32) -> Result<Self, Self::Error> {
-        use Kind::*;
-        const KINDS: [Kind; 20] = [
-            Ellipsis,
-            Distress,
-            ColorBurst,
-            Steam,
-            Blush,
-            Exclamation,
-            Question,
-            Music,
-            Heart,
-            Hidden,
-            Sweat,
-            SweatDrops,
-            Sleep,
-            Hearts,
-            Surprise,
-            Anger,
-            Hidden,
-            Hidden,
-            Hidden,
-            Hidden,
-        ];
-        usize::try_from(value)
-            .ok()
-            .and_then(|i| KINDS.get(i))
-            .copied()
-            .ok_or("unknown emote recipe")
+        Ok(match EmoteId::try_from(value) {
+            Ok(EmoteId::Ellipsis) => Self::Ellipsis,
+            Ok(EmoteId::Distress) => Self::Distress,
+            Ok(EmoteId::ColorBurst) => Self::ColorBurst,
+            Ok(EmoteId::Steam) => Self::Steam,
+            Ok(EmoteId::Blush) => Self::Blush,
+            Ok(EmoteId::Exclamation) => Self::Exclamation,
+            Ok(EmoteId::Question) => Self::Question,
+            Ok(EmoteId::Music) => Self::Music,
+            Ok(EmoteId::Heart) => Self::Heart,
+            Ok(EmoteId::Hidden) => Self::Hidden,
+            Ok(EmoteId::Sweat) => Self::Sweat,
+            Ok(EmoteId::SweatDrops) => Self::SweatDrops,
+            Ok(EmoteId::Sleep) => Self::Sleep,
+            Ok(EmoteId::Hearts) => Self::Hearts,
+            Ok(EmoteId::Surprise) => Self::Surprise,
+            Ok(EmoteId::Anger) => Self::Anger,
+            // The final four native slots are blank.
+            Err(_) if (16..=19).contains(&value) => Self::Hidden,
+            Err(_) => return Err("unknown emote recipe"),
+        })
     }
 }
 

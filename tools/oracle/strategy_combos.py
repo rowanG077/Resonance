@@ -19,7 +19,7 @@ from battle_state import watch_locations
 from state import State, digest, inspect
 from strategy_buffs import DISC_SHA256
 from strategy_positions import position_inputs
-from technique_content import native_learning
+from named_content import Snapshot
 
 CASES = (
     dict(name="default-demon-fang", position=0, skill=1, technique=1, expected_native=1),
@@ -144,8 +144,8 @@ def run(args):
     actors = {a["slot"]: a for a in battle["actors"]}
     if set(actors) != {0, 1, 4} or actors[0]["kind"] != 1 or actors[1]["kind"] != 4 or battle["phase"] != 3:
         raise ValueError("expected the initialized Lloyd/Raine combat checkpoint")
-    catalogue = args.assets / "game/techniques.json"
-    learning = native_learning(read_json(catalogue))[0]
+    content = Snapshot(args.assets)
+    learning = content.source_learning(source)[1]
     marker_address = source.read(0x8035a578) + 0x581c + 31 * 0x360 + 0x300
     movie = out / "neutral.dtm"
     neutral_movie(source.path, movie, struct.unpack_from("<Q", source.raw, 33)[0], polls=24000)
@@ -173,7 +173,7 @@ def run(args):
         for word in (0, 4):
             locations[f"{pointer} {at:x} {offset + word:x}"] = f"owner_{name}_{word}"
     report = dict(complete=False, cases=[], source_sha256=source.sha256,
-                  techniques_sha256=resolved_content.digest(catalogue),
+                  techniques_inputs=content.dependency_hashes(),
                   scope="Declared repertoire and neutral opponent; first effective normal-to-arte admission, not timing or audiovisual parity.")
     worker = None
     try:

@@ -5,6 +5,8 @@ use resonance_game::{
     field::shop::{Choice, Focus, Shop, VISIBLE_ITEMS},
     menu::items::Description,
 };
+use symphonia_constants::InventoryTab;
+use symphonia_constants::ItemCategory;
 
 impl Drawing<'_> {
     pub(super) fn shop(&mut self, shop: &Shop, party: &Party) -> Result<[f32; 2]> {
@@ -15,7 +17,7 @@ impl Drawing<'_> {
         let right = (fade * 220 / 256) as f32;
         self.opacity = opacity;
         self.offset = [0., -((fade * 76 / 256) as f32)];
-        self.shop_heading(data.shop_text(shop.id)?)?;
+        self.shop_heading(data.shop_text(&shop.id)?)?;
         self.offset = [left, 0.];
         self.frame([16., 60., 402., 226.])?;
         self.frame([16., 296., 402., 30.])?;
@@ -81,14 +83,14 @@ impl Drawing<'_> {
             anchor = self.shop_equipment(shop, party)?;
             anchor[0] += right;
         } else if shop.focus == Focus::Items
-            && shop
-                .selected_item()
-                .is_some_and(|id| (7..=12).contains(&data.items[usize::from(id)].category))
+            && shop.selected_item().is_some_and(|key| {
+                data.items[key].category.inventory_tab() == Some(InventoryTab::Food)
+            })
         {
             self.shop_recipes(shop, party)?;
         } else {
-            for (slot, &id) in party.formation.iter().enumerate() {
-                let member = usize::from(id - 1);
+            for (slot, id) in party.formation.iter().enumerate() {
+                let member = party.member_index(id).map_err(anyhow::Error::msg)?;
                 let character = &party.members[member];
                 let x = 428. + (slot / 4) as f32 * 96.;
                 let y = 62. + (slot % 4) as f32 * 65.;
@@ -97,7 +99,7 @@ impl Drawing<'_> {
                     anchor = [x + 8. + right, y + 48.];
                 }
                 self.text(&(slot + 1).to_string(), [x, y + 20.], 16., WHITE)?;
-                self.portrait(member, character, [x + 16., y])?;
+                self.portrait(character, [x + 16., y])?;
                 if matches!(
                     shop.focus,
                     Focus::Items | Focus::Characters | Focus::Confirm { .. }
@@ -142,10 +144,7 @@ impl Drawing<'_> {
             _ => {
                 self.shop_description(
                     &shop.resources,
-                    party
-                        .formation
-                        .get(shop.character)
-                        .map(|&id| usize::from(id - 1)),
+                    party.formation.get(shop.character),
                     [shop.description_previous, shop.description()],
                     shop.description_opacity,
                     opacity,
@@ -174,7 +173,7 @@ impl Drawing<'_> {
     pub(super) fn shop_description(
         &mut self,
         resources: &resonance_game::menu::Resources,
-        character: Option<usize>,
+        character: Option<&resonance_content::characters::Key>,
         descriptions: [Description; 2],
         fade: u8,
         opacity: u8,
@@ -197,15 +196,24 @@ impl Drawing<'_> {
                         WHITE,
                     )?;
                 }
-                Description::Item(id)
+                Description::Item(id) => {
+                    let key = data
+                        .item_ui_key(id)
+                        .context("item UI selection is not prepared")?;
                     if statistics
-                        && resources.session.items[usize::from(id)]
+                        && resources
+                            .session
+                            .items
+                            .get(key)
+                            .context("item rules are not prepared")?
                             .equipment_kind
-                            .is_some() =>
-                {
-                    self.item_statistics_data(data, &resources.session, character, id)?
+                            .is_some()
+                    {
+                        self.item_statistics_data(data, &resources.session, character, id)?;
+                    } else {
+                        self.item_description_data(data, id)?;
+                    }
                 }
-                Description::Item(id) => self.item_description_data(data, id)?,
             }
         }
         Ok(())
@@ -269,21 +277,24 @@ impl Drawing<'_> {
             .take(rows.count)
             .enumerate()
         {
-            let data = &shop.resources.data.items[usize::from(item.id)];
+            let key = &item.id;
+            let data = shop
+                .resources
+                .data
+                .items
+                .get(key)
+                .context("shop item is not prepared")?;
             let y = 88. + row as f32 * 28. - rows.offset;
-            self.sprite_rect(
-                self.spec
-                    .sprite(Sprite::Items, usize::from(data.category - 1))?,
-                [32., y, 56., y + 24.],
-                [1.; 4],
-            );
+            if let Some(sprite) = self.item_sprite(data.category)? {
+                self.sprite_rect(sprite, [32., y, 56., y + 24.], [1.; 4]);
+            }
             self.text(
-                &shop.resources.data.item_text(item.id)?.name,
+                &shop.resources.data.item_text(key)?.name,
                 [56., y],
                 14.,
                 WHITE,
             )?;
-            let mut price = shop.unit_price(item.id, party).to_string();
+            let mut price = shop.unit_price(key, party).to_string();
             for at in (1..price.len())
                 .rev()
                 .filter(|&i| (price.len() - i).is_multiple_of(3))
@@ -303,7 +314,7 @@ impl Drawing<'_> {
             )?;
             self.text(&format!("×{:2}", item.quantity), [312., y], 14., WHITE)?;
             self.text(
-                &format!("{:2}", party.items.get(&item.id).copied().unwrap_or(0)),
+                &format!("{:2}", party.items.get(key).copied().unwrap_or(0)),
                 [368., y],
                 14.,
                 5,
@@ -368,19 +379,22 @@ impl Drawing<'_> {
     fn shop_equipment(&mut self, shop: &Shop, party: &Party) -> Result<[f32; 2]> {
         let resources = &shop.resources;
         let data = &resources.data;
-        let member = usize::from(party.formation[shop.character] - 1);
+        let owner = party
+            .formation
+            .get(shop.character)
+            .context("shop character is not selected")?;
+        let member = party.member_index(owner).map_err(anyhow::Error::msg)?;
         let character = &party.members[member];
-        let stats = self.stats.member(data, character, member);
-        let item = shop
+        let stats = self.stats.member(data, character);
+        let key = shop
             .selected_item()
             .context("shop status has no selected item")?;
-        self.portrait(member, character, [428., 60.])?;
-        self.equipment_marker_data(resources, party, member, item, [468., 100.])?;
+        self.portrait(character, [428., 60.])?;
+        self.equipment_marker_data(resources, party, member, key, [468., 100.])?;
         self.text(
             character
-                .name
-                .as_deref()
-                .unwrap_or(&data.initial_names[member]),
+                .display_name(data)
+                .context("missing shop character name")?,
             [500., 60.],
             16.,
             WHITE,
@@ -401,18 +415,28 @@ impl Drawing<'_> {
             stats.tp,
             Compact,
         )?;
-        let definition = &resources.session.items[usize::from(item)];
+        let definition = resources
+            .session
+            .items
+            .get(key)
+            .context("shop equipment rules are not prepared")?;
+        let split_attack = data
+            .items
+            .get(key)
+            .context("shop equipment is not prepared")?
+            .category
+            == ItemCategory::DualBlades;
         if let Some(slot) = definition
             .equipment_kind
-            .and_then(|kind| character.preferred_equipment_slot(kind))
-            .filter(|_| definition.allowed_characters & (1 << member) != 0)
+            .map(|kind| character.preferred_equipment_slot(kind))
+            .filter(|_| definition.allowed_characters.contains(&character.character))
         {
             let next = self
                 .stats
-                .preview_equipment(data, character, member, slot, item);
+                .preview_equipment(data, character, slot, Some(key));
             for (row, (key, old, new)) in [
                 (
-                    if member == 0 {
+                    if split_attack {
                         "shop_slash"
                     } else {
                         "shop_attack"
@@ -430,7 +454,7 @@ impl Drawing<'_> {
             .into_iter()
             .enumerate()
             {
-                if row == 1 && member != 0 {
+                if row == 1 && !split_attack {
                     continue;
                 }
                 let y = 140. + row as f32 * 26.;
@@ -470,35 +494,48 @@ impl Drawing<'_> {
     }
 
     fn shop_recipes(&mut self, shop: &Shop, party: &Party) -> Result<()> {
-        let item = shop.selected_item().unwrap();
-        let data = &shop.resources.data.cooking;
-        let contains = |ingredient: &Ingredient| match *ingredient {
+        let item = shop
+            .selected_item()
+            .context("shop has no selected ingredient")?;
+        let data = &shop.resources.data;
+        let contains = |ingredient: &Ingredient| match ingredient {
             Ingredient::None => false,
-            Ingredient::Item(id) => id == item,
-            Ingredient::Any(group) => data.groups[usize::from(group)].items.contains(&item),
+            Ingredient::Item(key) => key == item,
+            Ingredient::Any(group) => data.cooking.groups[group].items.contains(item),
         };
-        let mut y = 62.;
-        for (id, recipe) in data
+        let mut recipes: Vec<_> = data
+            .cooking
             .recipes
             .iter()
-            .enumerate()
-            .filter(|(id, _)| party.cooking.knows(*id as u8))
-        {
+            .filter(|(key, _)| party.cooking.knows(key))
+            .collect();
+        recipes.sort_by_key(|(key, recipe)| (recipe.order, *key));
+        let mut y = 62.;
+        for (key, recipe) in recipes {
             let color = if recipe.required.iter().any(contains) {
                 WHITE
-            } else if party.formation.iter().any(|&member| {
-                let member = usize::from(member - 1);
-                recipe.cooks[member].grades[usize::from(party.members[member].cooking[id] / 3)]
-                    .extras
-                    .iter()
-                    .any(contains)
-            }) {
-                1
             } else {
-                continue;
+                let mut extra = false;
+                for owner in &party.formation {
+                    let Some(cook) = recipe.cooks.get(owner) else {
+                        continue;
+                    };
+                    let member = party
+                        .member(owner)
+                        .context("recipe cook is missing from the party")?;
+                    let grade = usize::from(member.cooking.get(key).copied().unwrap_or(0) / 3);
+                    if cook.grades[grade].extras.iter().any(contains) {
+                        extra = true;
+                        break;
+                    }
+                }
+                if !extra {
+                    continue;
+                }
+                1
             };
             self.text(
-                &shop.resources.data.cooking_text()?.recipe(id)?.name,
+                &data.cooking_text()?.recipe(key)?.name,
                 [436., y],
                 16.,
                 color,
@@ -515,15 +552,23 @@ impl Drawing<'_> {
         &mut self,
         data: &resonance_content::menu_data::MenuData,
         session: &resonance_content::session::SessionData,
-        character: Option<usize>,
+        character: Option<&resonance_content::characters::Key>,
         id: u16,
     ) -> Result<()> {
-        let item = &data.items[usize::from(id)];
-        let allowed = session.items[usize::from(id)].allowed_characters;
-        let character = character.filter(|&character| allowed & (1 << character) != 0);
+        let key = data
+            .item_ui_key(id)
+            .context("item statistics UI selection is not prepared")?;
+        let item = data
+            .items
+            .get(key)
+            .context("item statistics are not prepared")?;
+        let definition = session
+            .items
+            .get(key)
+            .context("item statistics rules are not prepared")?;
+        let character = character.filter(|owner| definition.allowed_characters.contains(owner));
         let stats = self.stats.equipment(item, character);
-        let lloyd_swords =
-            session.items[usize::from(id)].equipment_kind == Some(0) && allowed & 1 != 0;
+        let split_attack = item.category == ItemCategory::DualBlades;
         self.catalogue_sprite(
             Sprite::ItemImages,
             usize::from(id),
@@ -532,7 +577,7 @@ impl Drawing<'_> {
         )?;
         for (key, x, y, value) in [
             (
-                if lloyd_swords {
+                if split_attack {
                     "shop_slash"
                 } else {
                     "shop_attack"
@@ -544,13 +589,13 @@ impl Drawing<'_> {
             ("shop_defense", 200., 372., Some(stats[2])),
             ("shop_accuracy", 296., 372., Some(stats[4])),
             ("shop_defense", 392., 372., None),
-            ("shop_thrust", 104., 398., lloyd_swords.then_some(stats[1])),
+            ("shop_thrust", 104., 398., split_attack.then_some(stats[1])),
             ("shop_intelligence", 200., 398., Some(stats[3])),
             ("shop_evasion", 296., 398., Some(stats[5])),
             ("shop_luck", 392., 398., Some(stats[6])),
             ("shop_attack", 488., 398., None),
         ] {
-            if key == "shop_thrust" && !lloyd_swords {
+            if key == "shop_thrust" && !split_attack {
                 continue;
             }
             self.text(menu_label(&self.spec.labels, key)?, [x, y], 16., GOLD)?;
@@ -594,7 +639,7 @@ impl Drawing<'_> {
         let category = data
             .items_text()?
             .item_categories
-            .get(usize::from(item.category))
+            .get(item.category.index())
             .context("unknown item category caption")?;
         self.text(
             category,

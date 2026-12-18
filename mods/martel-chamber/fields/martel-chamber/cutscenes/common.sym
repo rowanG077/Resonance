@@ -1,0 +1,31 @@
+// Like the temple hall, change the cast and camera only under black.
+pub task end_scene() {
+    native::set_transition_mode(scenario::TransitionMode::FadeToBlack, 20);
+    native::yield_command(scenario::WaitCondition::Ticks, 20);
+    call restore_exploration;
+    native::set_transition_mode(scenario::TransitionMode::FadeFromBlack, 20);
+    native::yield_command(scenario::WaitCondition::Ticks, 20);
+    return;
+}
+
+pub task restore_exploration() {
+    if (globals[story::GlobalId::Story] == story::StoryStage::MartelTempleFirstRingDoorOpened) {
+        native::despawn_actor(2);
+        native::despawn_actor(9);
+        if (native::actor_exists(3)) {
+            native::despawn_actor(3);
+        };
+        result = native::select_party_member(scenario::PartySelection::RestoreFieldLeader);
+    };
+    native::set_actor_orientation(scenario::ActorSelector::Controlled, scenario::HeadingOperation::SetImmediate, 180);
+    call exploration_camera;
+    native::configure_camera_parameters(0, 0, 0, 0, 0, 0, 1, 1);
+    native::yield_command(scenario::WaitCondition::Camera, 0);
+    native::configure_camera_parameters(0, 0, 0, 0, 0, 0, 11, 11);
+    return;
+}
+
+pub task wait_line() {
+    native::yield_command(scenario::WaitCondition::DialogueClosed, scenario::DialogueSlot::Main);
+    return;
+}

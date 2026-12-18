@@ -23,6 +23,7 @@ const DEFAULT_VOICE_SPATIAL: [f32; 5] = [320., 5., 64., 24., 104.];
 pub(crate) struct Assets {
     diagnostics: Diagnostics,
     mixer: Arc<super::Assets>,
+    sounds: resonance_content::resources::Catalogue<resonance_content::sound::Definition>,
     effect_spatial: [f32; 5],
     voice_spatial: [f32; 5],
 }
@@ -36,7 +37,7 @@ impl Assets {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Self>> {
         ensure!(!cancelled(), "battle audio preparation cancelled");
-        let resolved = catalogue.select(selected, &diagnostics)?;
+        let resolved = catalogue.select(selected, snapshot)?;
         let mixer = cache.capture_resolved(
             &catalogue.audio,
             resolved,
@@ -48,24 +49,42 @@ impl Assets {
         Ok(Arc::new(Self {
             diagnostics,
             mixer,
+            sounds: catalogue.sounds.clone(),
             effect_spatial: catalogue.definition.effect_spatial,
             voice_spatial: catalogue.definition.voice_spatial,
         }))
     }
 
+    pub(crate) fn recording(
+        &self,
+        key: &resonance_content::music::Key,
+    ) -> Result<&crate::audio::Recording> {
+        self.mixer
+            .named_recordings
+            .get(key)
+            .map(Arc::as_ref)
+            .with_context(|| format!("unprepared battle music {key}"))
+    }
+
     fn sound(&self, sound: Sound) -> Result<Source> {
         match sound {
+            Sound::Named(handle) => {
+                let (key, _) = self.sounds.entry(handle as usize)?;
+                self.mixer
+                    .named_sounds
+                    .get(key)
+                    .cloned()
+                    .with_context(|| format!("sound {key} is not prepared"))
+            }
             Sound::Cue(index) => Ok(Source::Score(
                 self.mixer
-                    .sounds
-                    .get(&i16::try_from(index)?)
+                    .native_sound(i16::try_from(index)?)
                     .with_context(|| format!("unprepared battle sound {index}"))?
                     .clone(),
             )),
             Sound::Stream(index) => Ok(Source::Stream(
                 self.mixer
-                    .voices
-                    .get(&u32::from(index))
+                    .native_voice(u32::from(index))
                     .with_context(|| format!("unprepared battle stream {index}"))?
                     .clone(),
             )),
@@ -73,10 +92,7 @@ impl Assets {
     }
 }
 
-pub(super) enum Source {
-    Score(Arc<PreparedEffect>),
-    Stream(Arc<Clip>),
-}
+use super::PreparedSound as Source;
 #[derive(Clone, Copy)]
 pub(crate) struct Settings {
     pub music: u8,
@@ -136,6 +152,15 @@ struct PlayingVoice {
 }
 
 impl Playback {
+    pub(crate) fn native_music(&self, original: u16) -> Result<resonance_content::music::Key> {
+        self.assets
+            .mixer
+            .bindings
+            .music
+            .target(u32::from(original))
+            .cloned()
+    }
+
     pub(crate) fn busy_voices(&self) -> resonance_battle::ActorSet {
         let mut busy = resonance_battle::ActorSet::default();
         for voice in &self.voices {
@@ -148,11 +173,11 @@ impl Playback {
         busy
     }
 }
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 enum Handoff {
     Beginning {
         settings: Settings,
-        music: Option<i16>,
+        music: Option<resonance_content::music::Key>,
     },
     Active,
     Ending {
@@ -182,8 +207,7 @@ impl Control {
                         binding: Sound::Cue(index as u16),
                         score: self
                             .assets
-                            .sounds
-                            .get(&index)
+                            .native_sound(index)
                             .context("battle entry sound was not prepared with the field")?
                             .clone(),
                         x: None,
@@ -218,7 +242,7 @@ impl Playback {
         control: &mut Control,
         assets: Arc<Assets>,
         settings: Settings,
-        music: Option<i16>,
+        music: Option<resonance_content::music::Key>,
     ) -> Result<Self> {
         let diagnostics = &assets.diagnostics;
         let settings = diagnostics
@@ -233,20 +257,9 @@ impl Playback {
                 voice: 0,
                 stereo: true,
             });
-        let music = diagnostics
-            .attempt(
-                "battle music",
-                music
-                    .map(|track| {
-                        ensure!(
-                            assets.mixer.contains_music(&track),
-                            "unprepared battle music {track}"
-                        );
-                        Ok(track)
-                    })
-                    .transpose(),
-            )?
-            .flatten();
+        if let Some(key) = &music {
+            assets.recording(key)?;
+        }
         let mut playback = Self {
             control: control.clone(),
             assets,
@@ -264,31 +277,21 @@ impl Playback {
     /// Retry full queues; a stopped decoder cannot accept another handoff.
     /// True means End was admitted or abandoned and the owner can retire.
     pub(crate) fn retry(&mut self, control: &mut Control) -> Result<bool> {
-        let (command, in_field) = match self.handoff {
-            Handoff::Beginning { settings, music } => {
-                (Command::Begin(self.assets.clone(), settings, music), false)
-            }
+        let (command, in_field) = match &self.handoff {
+            Handoff::Beginning { settings, music } => (
+                Command::Begin(self.assets.clone(), *settings, music.clone()),
+                false,
+            ),
             Handoff::Active => return Ok(false),
-            // End always returns mixer ownership to the field. When requested,
-            // it also resumes field music and replays the bound script cues.
-            Handoff::Ending { resume_field } => (Command::End(resume_field), true),
+            // End always returns mixer ownership to the field. The argument
+            // controls whether its music resumes, not where later cues route.
+            Handoff::Ending { resume_field } => (Command::End(*resume_field), true),
         };
         if let Err(error) = control
             .check()
             .and_then(|()| control.enqueue_battle(command))
         {
-            let full = matches!(
-                error.downcast_ref::<mpsc::TrySendError<Message>>(),
-                Some(mpsc::TrySendError::Full(_))
-            );
-            self.assets
-                .diagnostics
-                .report("battle audio handoff", error)?;
-            if full {
-                return Ok(false);
-            }
-            self.voices.clear();
-            // End retires immediately when the sink has stopped.
+            return control.wait_for_queue(error);
         }
         control.in_field = in_field;
         if self.returning() {
@@ -321,18 +324,9 @@ impl Playback {
         cues: &[Cue],
         mut screen_x: impl FnMut([f32; 3]) -> Option<f32>,
     ) -> Result<()> {
-        let healthy = self
-            .assets
-            .diagnostics
-            .attempt("battle audio mixer", self.control.check())?
-            .is_some();
-        if healthy {
-            self.voices
-                .retain(|voice| !voice.complete.load(Ordering::Acquire));
-        } else {
-            self.voices.clear();
-            self.pending_voices.clear();
-        }
+        self.control.check()?;
+        self.voices
+            .retain(|voice| !voice.complete.load(Ordering::Acquire));
         let cancelled = |actor, action| {
             cues.iter().any(|cue| match *cue {
                 Cue::Interrupted { action: owner } => owner == action,
@@ -349,7 +343,6 @@ impl Playback {
         for (cue_ordinal, cue) in cues.iter().enumerate() {
             let _cue = debug_span!("battle_audio_cue", cue_ordinal).entered();
             let result = (|| -> Result<()> {
-                ensure!(healthy, "battle audio sink is unavailable");
                 let command = match *cue {
                     Cue::GlobalSound { sound, priority } => {
                         let Source::Score(score) = self.assets.sound(sound)? else {
@@ -514,21 +507,17 @@ impl Playback {
         });
         Ok(true)
     }
-    pub(crate) fn music(&self, track: Option<i16>, fade_ms: u16) -> Result<()> {
-        self.assets.diagnostics.attempt(
-            "battle music",
-            (|| {
-                if let Some(track) = track {
-                    ensure!(
-                        self.assets.mixer.contains_music(&track),
-                        "unprepared battle music {track}"
-                    );
-                }
-                self.enqueue(Command::Music(track, fade_ms))
-            })(),
-        )?;
-        Ok(())
+    pub(crate) fn music(
+        &self,
+        track: Option<resonance_content::music::Key>,
+        fade_ms: u16,
+    ) -> Result<()> {
+        if let Some(key) = &track {
+            self.assets.recording(key)?;
+        }
+        self.enqueue(Command::Music(track, fade_ms))
     }
+
     /// Pause streamed voices while score effects and music continue on their existing mixer
     /// clocks.
     pub(crate) fn pause_voice_streams(&self, paused: bool) -> Result<()> {
@@ -576,7 +565,7 @@ impl Playback {
 }
 
 pub(super) enum Command {
-    Begin(Arc<Assets>, Settings, Option<i16>),
+    Begin(Arc<Assets>, Settings, Option<resonance_content::music::Key>),
     Sound {
         category: EffectCategory,
         binding: Sound,
@@ -599,7 +588,7 @@ pub(super) enum Command {
     },
     PauseVoiceStreams(bool),
     Stop(VoiceId),
-    Music(Option<i16>, u16),
+    Music(Option<resonance_content::music::Key>, u16),
     End(bool),
 }
 impl std::fmt::Debug for Command {
@@ -661,6 +650,7 @@ struct SuspendedField {
     sound_bindings: super::SoundBindings,
     assets: Arc<super::Assets>,
     music: Option<Music>,
+    background_music: Option<MusicSource>,
     levels: [u8; 3],
     stereo: bool,
     reverb: [f32; 5],
@@ -769,6 +759,12 @@ pub(super) struct State {
     voice_streams_paused: bool,
 }
 impl State {
+    /// A retired decoder cannot consume either active or submitted speech.
+    pub(super) fn cancel_voices(self) {
+        for voice in self.voices {
+            voice.complete.store(true, Ordering::Release);
+        }
+    }
     pub(super) fn event_audio_levels(&self) -> [u8; 2] {
         [
             // Scripted scene cues use SE, independently of positioned combat SE.
@@ -785,13 +781,6 @@ impl Frames {
             ?command,
             "Battle audio command received"
         );
-        let diagnostics = match &command {
-            Command::Begin(assets, _, _) => assets.diagnostics.clone(),
-            _ => self.battle.as_ref().map_or_else(
-                || self.assets.diagnostics.clone(),
-                |state| state.assets.diagnostics.clone(),
-            ),
-        };
         let completion = match &command {
             Command::Voice { complete, .. } => Some(complete.clone()),
             _ => None,
@@ -799,15 +788,15 @@ impl Frames {
         let result = self.apply_battle_command(command);
         debug!(source_frame = self.frame, succeeded = result.is_ok(), error = ?result.as_ref().err(),
             "Battle audio command result");
-        if diagnostics
-            .attempt("battle mixer command", result)?
-            .is_none()
-            && let Some(complete) = completion
-        {
-            complete.store(true, Ordering::Release);
+        if let Err(error) = result {
+            if let Some(complete) = completion {
+                complete.store(true, Ordering::Release);
+            }
+            return Err(error.context("battle mixer command"));
         }
         Ok(())
     }
+
     fn apply_battle_command(&mut self, command: Command) -> Result<()> {
         match command {
             Command::Begin(assets, settings, music) => {
@@ -820,6 +809,7 @@ impl Frames {
                     sound_bindings: std::mem::take(&mut self.sound_bindings),
                     assets: self.assets.clone(),
                     music: self.music.take(),
+                    background_music: self.background_music.take(),
                     levels: self.levels,
                     stereo: self.stereo,
                     reverb: self.studio.music_reverb(),
@@ -828,9 +818,7 @@ impl Frames {
                     .sounds
                     .drain(..)
                     .filter_map(|mut sound| {
-                        (sound.cue
-                            == Some(resonance_content::field_audio::ServiceCue::BattleEntry as i16))
-                        .then(|| {
+                        sound.battle_entry.then(|| {
                             sound.volume *= f32::from(self.levels[1]) / 127.;
                             sound
                         })
@@ -851,17 +839,21 @@ impl Frames {
                     voice_streams_paused: false,
                 });
                 if let Some(music) = music {
-                    self.command(AudioCommand::Music(MusicCommand::Play(u16::try_from(
+                    self.command(AudioCommand::Named(NamedAudioCommand::Music {
                         music,
-                    )?)))?;
+                        mode: MusicMode::Background,
+                    }))?;
                 }
                 debug!(source_frame = self.frame, "Battle mixer ownership began");
             }
             Command::End(resume) => {
+                if !resume {
+                    self.background_music = None;
+                    self.sound_bindings.fill(None);
+                }
                 if !resume && self.battle.is_none() {
                     // A cancelled pending Begin still needs to retire the field
                     // sources when its destination will not resume that field.
-                    self.sound_bindings.fill(None);
                     self.music = None;
                     self.sounds.clear();
                     self.stop_voice()?;
@@ -883,21 +875,27 @@ impl Frames {
                 self.stereo = state.field.stereo;
                 if resume {
                     self.music = state.field.music;
+                    self.background_music = state.field.background_music;
                     self.studio.set_music_reverb(state.field.reverb)?;
                     if let Some(music) = &mut self.music {
                         music.player.pause(false);
                     }
                     self.sound_bindings = state.field.sound_bindings;
-                    for (slot, binding) in self.sound_bindings.into_iter().enumerate() {
+                    for (slot, binding) in self.sound_bindings.clone().into_iter().enumerate() {
                         if let Some(cue) = binding {
-                            let result = self.play_sound(cue, Some(slot as u8), false);
+                            let result = self.start_sound(
+                                cue.prepared,
+                                cue.pan,
+                                cue.volume,
+                                Some(slot as u8),
+                                false,
+                                cue.battle_entry,
+                            );
                             self.assets
                                 .diagnostics
                                 .attempt("replay field sound", result)?;
                         }
                     }
-                } else {
-                    self.sound_bindings.fill(None);
                 }
                 debug!(
                     source_frame = self.frame,
@@ -906,30 +904,22 @@ impl Frames {
             }
             Command::Music(track, fade) => {
                 let state = self.battle.as_ref().context("battle audio is not active")?;
-                if let Some(track) = track {
-                    ensure!(
-                        state.assets.mixer.contains_music(&track),
-                        "unprepared battle music {track}"
-                    );
-                    if self.music.as_ref().is_some_and(|music| music.id == track)
+                if let Some(key) = &track {
+                    state.assets.recording(key)?;
+                    if self.music.as_ref().is_some_and(|music| &music.key == key)
                         && !state.stop_music
                     {
                         return Ok(());
                     }
-                    self.command(AudioCommand::Music(MusicCommand::Play(u16::try_from(
-                        track,
-                    )?)))?;
+                    self.command(AudioCommand::Named(NamedAudioCommand::Music {
+                        music: key.clone(),
+                        mode: MusicMode::Background,
+                    }))?;
                     self.music.as_mut().unwrap().fade = Fade::new(0., 1., u64::from(fade))?;
                 } else if let Some(music) = &mut self.music {
                     music.fade = Fade::new(music.fade.value(), 0., u64::from(fade))?;
                 }
                 self.battle.as_mut().unwrap().stop_music = track.is_none();
-                debug!(
-                    source_frame = self.frame,
-                    ?track,
-                    fade_ms = fade,
-                    "Battle music command applied"
-                );
             }
             Command::Sound {
                 category,
@@ -1253,23 +1243,17 @@ mod tests {
     const DRY_GAIN: [[f32; 2]; 3] = [[1.; 2], [0.; 2], [0.; 2]];
 
     fn mixer() -> super::super::Assets {
-        super::super::Assets {
-            diagnostics: Diagnostics::new(true),
-            recordings: BTreeMap::new(),
-            sounds: BTreeMap::new(),
-            voices: BTreeMap::new(),
-            voice_gains: [1.; 128],
-            reverbs: [[0.5, 0.5, 1., 0.5, 0.]; 2],
-            music_reverbs: Some(MusicReverbs {
-                presets: vec![[0.5, 0.5, 1., 0.5, 0.]; 2],
-                selectors: vec![1; 112],
-            }),
-        }
+        let mut assets = super::super::Assets::silent(Diagnostics::new(true));
+        assets.voice_gains = [1.; 128];
+        assets.reverbs = [[0.5, 0.5, 1., 0.5, 0.]; 2];
+        assets.prepared = true;
+        assets
     }
     fn assets() -> Arc<Assets> {
         Arc::new(Assets {
             diagnostics: Diagnostics::new(true),
             mixer: Arc::new(mixer()),
+            sounds: Default::default(),
             effect_spatial: [320., 5., 64., 0., 127.],
             voice_spatial: [320., 5., 64., 24., 104.],
         })
@@ -1289,10 +1273,10 @@ mod tests {
         let frames = source.decoder();
         let mut prepared = assets();
         let clip = Arc::new(clip);
-        Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer)
-            .unwrap()
-            .voices
-            .extend(bindings.iter().map(|&id| (u32::from(id), clip.clone())));
+        let mixer = Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer).unwrap();
+        for &id in bindings {
+            test_insert_voice(mixer, u32::from(id), clip.clone());
+        }
         let playback = Playback::begin(&mut control, prepared, settings(), None)?;
         Ok((playback, frames, control))
     }
@@ -1369,7 +1353,7 @@ mod tests {
             let diagnostics = Diagnostics::new(paranoid);
             let mut field = mixer();
             field.diagnostics = diagnostics.clone();
-            field.recordings.insert(0, test_music());
+            test_insert_music(&mut field, 0, test_music(), Some([0.5, 0.5, 1., 0.5, 0.]));
             let (source, mut control) = Arc::new(field).session();
             let mut frames = source.decoder();
             control.send(AudioCommand::Music(resonance_events::MusicCommand::Play(0)))?;
@@ -1377,43 +1361,46 @@ mod tests {
             let mut prepared = assets();
             let bank = Arc::get_mut(&mut prepared).unwrap();
             bank.diagnostics = diagnostics.clone();
-            Arc::get_mut(&mut bank.mixer)
-                .unwrap()
-                .recordings
-                .insert(1, test_music());
-            Arc::get_mut(&mut bank.mixer)
-                .unwrap()
-                .voices
-                .insert(257, Arc::new(test_clip([12000; 3200], RATE, 1)));
+            test_insert_music(
+                Arc::get_mut(&mut bank.mixer).unwrap(),
+                1,
+                test_music(),
+                Some([0.5, 0.5, 1., 0.5, 0.]),
+            );
+            test_insert_voice(
+                Arc::get_mut(&mut bank.mixer).unwrap(),
+                257,
+                Arc::new(test_clip([12000; 3200], RATE, 1)),
+            );
 
             fill_command_queue(&control);
-            let beginning = Playback::begin(&mut control, prepared.clone(), settings(), Some(1));
+            let beginning = Playback::begin(
+                &mut control,
+                prepared.clone(),
+                settings(),
+                Some(test_music_key(1)),
+            );
             assert!(control.in_field);
             assert!(frames.battle.is_none());
-            assert_eq!(frames.music.as_ref().map(|music| music.id), Some(0));
-            let mut playback = if paranoid {
-                assert!(beginning.is_err());
-                frames.frame()?;
-                Playback::begin(&mut control, prepared.clone(), settings(), Some(1))?
-            } else {
-                let mut playback = beginning?;
-                assert!(matches!(playback.handoff, Handoff::Beginning { .. }));
-                frames.frame()?;
-                assert!(!playback.retry(&mut control)?);
-                playback
-            };
+            assert_eq!(
+                frames.music.as_ref().map(|music| music.key.clone()),
+                Some(test_music_key(0))
+            );
+            let mut playback = beginning?;
+            assert!(matches!(playback.handoff, Handoff::Beginning { .. }));
+            frames.frame()?;
+            assert!(!playback.retry(&mut control)?);
             frames.frame()?;
             assert!(frames.battle.is_some());
-            assert_eq!(frames.music.as_ref().map(|music| music.id), Some(1));
+            assert_eq!(
+                frames.music.as_ref().map(|music| music.key.clone()),
+                Some(test_music_key(1))
+            );
             assert!(!control.in_field);
 
             fill_command_queue(&control);
             let ending = playback.finish(&mut control, true);
-            if paranoid {
-                assert!(ending.is_err());
-            } else {
-                assert!(!ending?);
-            }
+            assert!(!ending?);
             assert!(playback.returning());
             assert!(!control.in_field);
             assert!(frames.battle.is_some());
@@ -1422,12 +1409,23 @@ mod tests {
             frames.frame()?;
             assert!(control.in_field);
             assert!(frames.battle.is_none());
-            assert_eq!(frames.music.as_ref().map(|music| music.id), Some(0));
+            assert_eq!(
+                frames.music.as_ref().map(|music| music.key.clone()),
+                Some(test_music_key(0))
+            );
 
-            let mut next = Playback::begin(&mut control, prepared.clone(), settings(), Some(1))?;
+            let mut next = Playback::begin(
+                &mut control,
+                prepared.clone(),
+                settings(),
+                Some(test_music_key(1)),
+            )?;
             frames.frame()?;
             assert!(frames.battle.is_some());
-            assert_eq!(frames.music.as_ref().map(|music| music.id), Some(1));
+            assert_eq!(
+                frames.music.as_ref().map(|music| music.key.clone()),
+                Some(test_music_key(1))
+            );
             assert!(next.finish(&mut control, true)?);
             frames.frame()?;
             assert!(frames.battle.is_none());
@@ -1442,40 +1440,46 @@ mod tests {
                 centered: true,
                 timing: Default::default(),
             };
-            let mut lost = Playback::begin(&mut control, prepared.clone(), settings(), Some(1))?;
+            let mut lost = Playback::begin(
+                &mut control,
+                prepared.clone(),
+                settings(),
+                Some(test_music_key(1)),
+            )?;
             lost.dispatch(&[cue()], |_| None)?;
             frames.frame()?;
             let token = lost.voices[0].complete.clone();
             assert!(!token.load(Ordering::Acquire));
+            let mut queued = cue();
+            let Cue::Voice { actor, .. } = &mut queued else {
+                unreachable!()
+            };
+            *actor = ActorId::from_index(1)?;
+            lost.dispatch(&[queued], |_| None)?;
+            let queued_token = lost.voices[1].complete.clone();
+            assert!(!queued_token.load(Ordering::Acquire));
             fill_command_queue(&control);
             let ending = lost.finish(&mut control, true);
-            assert!(if paranoid { ending.is_err() } else { !ending? });
+            assert!(!ending?);
             drop(frames);
             assert!(control.check().is_err());
             let retired = lost.retry(&mut control);
-            if paranoid {
-                assert!(retired.is_err());
-                assert!(lost.dispatch(&[], |_| None).is_err());
-                assert!(Playback::begin(&mut control, prepared, settings(), None).is_err());
-            } else {
-                assert!(retired?);
-                lost.dispatch(&[], |_| None)?;
-                assert!(lost.voices.is_empty());
-                assert!(control.in_field);
-                // The retained field can complete skipped dialogue, and another
-                // encounter still has an adapter for immediate voice feedback.
-                let complete = Arc::new(AtomicBool::new(false));
-                control.send(AudioCommand::Voice {
-                    resource: 257,
-                    completion: Some(complete.clone()),
-                })?;
-                assert!(complete.load(Ordering::Acquire));
-                let mut next = Playback::begin(&mut control, prepared, settings(), None)?;
-                assert!(matches!(next.handoff, Handoff::Active));
-                next.dispatch(&[cue()], |_| None)?;
-                assert!(next.voices.is_empty());
-                assert!(next.finish(&mut control, true)?);
-            }
+            assert!(retired.is_err());
+            assert!(lost.returning());
+            assert!(
+                !control.in_field,
+                "failed End cannot transfer mixer ownership"
+            );
+            assert!(
+                token.load(Ordering::Acquire),
+                "retirement cancels the old voice"
+            );
+            assert!(
+                queued_token.load(Ordering::Acquire),
+                "retirement cancels queued speech that was never consumed"
+            );
+            assert!(lost.dispatch(&[], |_| None).is_err());
+            assert!(Playback::begin(&mut control, prepared, settings(), None).is_err());
         }
         Ok(())
     }
@@ -1489,19 +1493,28 @@ mod tests {
             let mut session = super::super::tests::handoff_session()?;
             session.audio = None;
             session.events_mut().world.audio_commands = vec![AudioCommand::StopSound(1)];
+            let resources = session.events().resources().clone();
+            let origin = session.field_key().cloned();
+            let destination = resources
+                .namespace()
+                .map_err(anyhow::Error::msg)?
+                .native_key(340)?;
             session
                 .events_mut()
                 .world
-                .request_destination(resonance_events::SceneDestination {
-                    map: 340,
-                    position: [0.; 3],
-                    heading: 0.,
-                })
+                .request_destination(
+                    resonance_events::SceneDestination::Field {
+                        field: destination.clone(),
+                        position: [0.; 3],
+                        heading: 0.,
+                    },
+                    &resources,
+                )
                 .map_err(anyhow::Error::msg)?;
 
             let mut field = mixer();
             field.diagnostics = Diagnostics::default();
-            field.sounds.insert(201, test_score());
+            test_insert_sound(&mut field, 201, test_score());
             let (source, mut control) = Arc::new(field).session();
             let mut frames = source.decoder();
             control.send(AudioCommand::Sound {
@@ -1532,9 +1545,8 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
             if stalled {
-                // A connected sink can stop consuming. Expire the ordinary queue
-                // timeout while the battle return is still waiting for room.
-                crate::battle::retry_audio(&mut world);
+                // The first failed finish already started the queue timeout.
+                // Expire it before the retry, regardless of field load time.
                 world.resource_mut::<Control>().stalled.as_mut().unwrap().1 -=
                     super::super::QUEUE_STALL;
             } else {
@@ -1543,7 +1555,7 @@ mod tests {
             }
             new_game::transition(&mut world);
             let session = world.resource::<new_game::Session>();
-            assert_eq!(session.map_id(), 5);
+            assert_eq!(session.field_key(), origin.as_ref());
             assert!(matches!(
                 session.events().world.audio_commands.as_slice(),
                 [AudioCommand::StopSound(1)]
@@ -1553,7 +1565,10 @@ mod tests {
             assert!(!world.contains_resource::<Playback>());
             assert_eq!(world.contains_resource::<Control>(), !stalled);
             new_game::transition(&mut world);
-            assert_eq!(world.resource::<new_game::Session>().map_id(), 340);
+            assert_eq!(
+                world.resource::<new_game::Session>().field_key(),
+                Some(&destination)
+            );
             if !stalled {
                 frames.frame()?;
                 assert!(frames.battle.is_none());
@@ -1569,26 +1584,33 @@ mod tests {
         let (source, mut control) = Arc::new(mixer()).session();
         let mut frames = source.decoder();
         let mut prepared = assets();
-        Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer)
-            .unwrap()
-            .recordings
-            .insert(1, test_music());
+        test_insert_music(
+            Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer).unwrap(),
+            1,
+            test_music(),
+            Some([0.5, 0.5, 1., 0.5, 0.]),
+        );
         fill_command_queue(&control);
         frames.receive.as_ref().unwrap().try_recv()?;
-        let mut playback = Playback::begin(&mut control, prepared, settings(), Some(1))?;
+        let mut playback =
+            Playback::begin(&mut control, prepared, settings(), Some(test_music_key(1)))?;
         assert!(matches!(playback.handoff, Handoff::Active));
         frames.frame()?;
-        assert_eq!(frames.music.as_ref().map(|music| music.id), Some(1));
+        assert_eq!(
+            frames.music.as_ref().map(|music| music.key.clone()),
+            Some(test_music_key(1))
+        );
         assert!(playback.finish(&mut control, false)?);
         frames.frame()?;
         assert!(frames.battle.is_none());
+        assert!(frames.background_music.is_none());
         Ok(())
     }
 
     #[test]
     fn ending_without_resuming_retires_field_audio_and_routes_the_next_entry_cue() -> Result<()> {
         let mut field = mixer();
-        field.sounds.insert(201, test_score());
+        test_insert_sound(&mut field, 201, test_score());
         let (source, mut control) = Arc::new(field).session();
         let mut frames = source.decoder();
         control.send(AudioCommand::Sound {
@@ -1623,10 +1645,8 @@ mod tests {
             let diagnostics = Diagnostics::new(false);
             let mut field = mixer();
             field.diagnostics = diagnostics.clone();
-            field.recordings.insert(0, test_music());
-            field
-                .voices
-                .insert(7, Arc::new(test_clip([16384; 64], RATE, 1)));
+            test_insert_music(&mut field, 0, test_music(), Some([0.5, 0.5, 1., 0.5, 0.]));
+            test_insert_voice(&mut field, 7, Arc::new(test_clip([16384; 64], RATE, 1)));
             let (source, mut control) = Arc::new(field).session();
             let mut frames = source.decoder();
             control.send(AudioCommand::Music(resonance_events::MusicCommand::Play(0)))?;
@@ -1648,8 +1668,15 @@ mod tests {
             assert!(frames.battle.is_none());
             assert!(control.in_field);
             assert_eq!(
-                frames.music.as_ref().map(|music| music.id),
-                resume.then_some(0)
+                frames.music.as_ref().map(|music| music.key.clone()),
+                resume.then(|| test_music_key(0))
+            );
+            assert_eq!(
+                frames
+                    .background_music
+                    .as_ref()
+                    .map(|source| source.key.clone()),
+                resume.then(|| test_music_key(0))
             );
             assert_eq!(frames.voice.is_some(), resume);
         }
@@ -1776,8 +1803,9 @@ mod tests {
             let mut prepared = assets();
             let mixer = Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer).unwrap();
             mixer.voice_gains = std::array::from_fn(|i| (i as f32 / 127.).powi(2));
-            mixer.sounds.insert(1, test_score());
-            mixer.voices.insert(
+            test_insert_sound(mixer, 1, test_score());
+            test_insert_voice(
+                mixer,
                 1,
                 Arc::new(test_clip(
                     vec![16384; RATE as usize * channels.max(1)],
@@ -1999,11 +2027,19 @@ mod tests {
         let (source, mut control) = Arc::new(mixer()).session();
         let mut frames = source.decoder();
         let mut prepared = assets();
-        Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer)
-            .unwrap()
-            .voices
-            .insert(1, Arc::new(test_clip([12000, -12000].repeat(480), RATE, 2)));
-        assert!(prepared.mixer.recordings.is_empty() && prepared.mixer.sounds.is_empty());
+        test_insert_voice(
+            Arc::get_mut(&mut Arc::get_mut(&mut prepared).unwrap().mixer).unwrap(),
+            1,
+            Arc::new(test_clip([12000, -12000].repeat(480), RATE, 2)),
+        );
+        assert!(
+            prepared.mixer.named_recordings.is_empty()
+                && prepared
+                    .mixer
+                    .named_sounds
+                    .values()
+                    .all(|source| source.effect().is_none())
+        );
         let mut settings = settings();
         settings.stereo = true;
         let mut playback = Playback::begin(&mut control, prepared, settings, None)?;
@@ -2506,9 +2542,11 @@ mod tests {
     #[test]
     fn beginning_battle_retires_field_voice_requests() -> Result<()> {
         let mut field = mixer();
-        field
-            .voices
-            .insert(1, Arc::new(test_clip(vec![16384; 1000], RATE, 1)));
+        test_insert_voice(
+            &mut field,
+            1,
+            Arc::new(test_clip(vec![16384; 1000], RATE, 1)),
+        );
         let (source, mut control) = Arc::new(field).session();
         let mut frames = source.decoder();
         control.send(AudioCommand::voice(1))?;
@@ -2582,8 +2620,7 @@ mod tests {
         for (volume, duration_ticks) in [(127, 0), (0, 0), (48, 0), (0, 3)] {
             let mut field = mixer();
             field.reverbs = reverbs;
-            field.music_reverbs.as_mut().unwrap().presets = reverbs.to_vec();
-            field.recordings.insert(0, track.clone());
+            test_insert_music(&mut field, 0, track.clone(), Some(reverbs[0]));
             let (source, _control) = Arc::new(field).session();
             let mut frames = source.decoder();
             frames.command(AudioCommand::Music(resonance_events::MusicCommand::Play(0)))?;
@@ -2601,17 +2638,24 @@ mod tests {
             let saved = frames.music.as_ref().unwrap().fade;
             let saved_reverb = frames.studio.music_reverb();
             let mut battle = assets();
-            Arc::get_mut(&mut Arc::get_mut(&mut battle).unwrap().mixer)
-                .unwrap()
-                .recordings
-                .insert(1, track.clone());
-            frames.apply_battle_command(Command::Begin(battle, settings(), Some(1)))?;
+            test_insert_music(
+                Arc::get_mut(&mut Arc::get_mut(&mut battle).unwrap().mixer).unwrap(),
+                1,
+                track.clone(),
+                None,
+            );
+            frames.apply_battle_command(Command::Begin(
+                battle,
+                settings(),
+                Some(test_music_key(1)),
+            ))?;
             for _ in 0..960 {
                 frames.frame()?;
             }
             frames.apply_battle_command(Command::End(true))?;
+            frames.command(AudioCommand::Music(MusicCommand::Resume))?;
             let music = frames.music.as_ref().unwrap();
-            assert_eq!(music.id, 0);
+            assert_eq!(music.key, test_music_key(0));
             for offset in [0, 32, 1600] {
                 assert_eq!(music.fade.value_at(offset), saved.value_at(offset));
             }
@@ -2672,7 +2716,11 @@ mod tests {
             || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../local/cooked"),
             Into::into,
         );
-        let mut snapshot = resonance_content::library::Library::open(&root, &[])?.snapshot();
+        let library = resonance_content::library::Library::open(&root, &[])?;
+        let song = |id| -> Result<resonance_content::music::Key> {
+            library.native_key::<resonance_content::music::Definition>(id)
+        };
+        let mut snapshot = library.snapshot();
         let catalogue =
             resonance_content::battle_audio::document::Catalogue::capture(&mut snapshot, &|| {
                 false
@@ -2680,7 +2728,7 @@ mod tests {
         let battle_assets = Assets::capture_named(
             &catalogue,
             &resonance_content::battle_audio::Selection {
-                music: [85, 95].into(),
+                music: [song(85)?, song(95)?].into(),
                 ..Default::default()
             },
             &mut snapshot,
@@ -2692,26 +2740,35 @@ mod tests {
         let (source, _control) = Arc::new(mixer()).session();
         let mut frames = source.decoder();
         frames.apply_battle_command(Command::Begin(battle_assets, settings(), None))?;
-        frames.apply_battle_command(Command::Music(Some(85), 250))?;
+        frames.apply_battle_command(Command::Music(Some(song(85)?), 250))?;
         for _ in 0..480 {
             frames.frame()?;
         }
         let before = position(&frames);
         let fade = frames.music.as_ref().unwrap().fade.value();
         assert!(position(&frames) > 0);
-        frames.apply_battle_command(Command::Music(Some(85), 987))?;
+        frames.apply_battle_command(Command::Music(Some(song(85)?), 987))?;
         assert_eq!(position(&frames), before);
         assert_eq!(frames.music.as_ref().unwrap().fade.value(), fade);
-        assert_eq!(frames.music.as_ref().map(|music| music.id), Some(85));
+        assert_eq!(
+            frames.music.as_ref().map(|music| music.key.clone()),
+            Some(song(85)?)
+        );
         assert!(
             frames
-                .apply_battle_command(Command::Music(Some(96), 0))
+                .apply_battle_command(Command::Music(Some(song(96)?), 0))
                 .is_err()
         );
-        assert_eq!(frames.music.as_ref().map(|music| music.id), Some(85));
+        assert_eq!(
+            frames.music.as_ref().map(|music| music.key.clone()),
+            Some(song(85)?)
+        );
         assert_eq!(frames.music.as_ref().unwrap().fade.value(), fade);
-        frames.apply_battle_command(Command::Music(Some(95), 50))?;
-        assert_eq!(frames.music.as_ref().map(|music| music.id), Some(95));
+        frames.apply_battle_command(Command::Music(Some(song(95)?), 50))?;
+        assert_eq!(
+            frames.music.as_ref().map(|music| music.key.clone()),
+            Some(song(95)?)
+        );
         for _ in 0..480 {
             frames.frame()?;
         }
@@ -2729,24 +2786,30 @@ mod tests {
             let diagnostics = Diagnostics::new(paranoid);
             let mut assets = assets();
             Arc::get_mut(&mut assets).unwrap().diagnostics = diagnostics.clone();
-            Arc::get_mut(&mut Arc::get_mut(&mut assets).unwrap().mixer)
-                .unwrap()
-                .recordings
-                .insert(0, test_music());
+            test_insert_music(
+                Arc::get_mut(&mut Arc::get_mut(&mut assets).unwrap().mixer).unwrap(),
+                0,
+                test_music(),
+                None,
+            );
             let (source, mut control) = Arc::new(mixer()).session();
             let mut frames = source.decoder();
-            let playback = Playback::begin(&mut control, assets, settings(), Some(0))?;
+            let playback =
+                Playback::begin(&mut control, assets, settings(), Some(test_music_key(0)))?;
             frames.frame()?;
             frames.command(AudioCommand::MusicVolume {
                 volume: 48,
                 duration_ticks: 0,
             })?;
-            assert_eq!(playback.music(Some(95), 0).is_err(), paranoid);
-            assert_eq!(diagnostics.entries().len(), 1);
+            assert!(playback.music(Some(test_music_key(95)), 0).is_err());
+            assert!(diagnostics.entries().is_empty());
             frames.frame()?;
             assert!(!frames.battle.as_ref().unwrap().stop_music);
             assert_eq!(frames.music.as_ref().unwrap().fade.value(), 48. / 127.);
-            assert_eq!(frames.music.as_ref().map(|music| music.id), Some(0));
+            assert_eq!(
+                frames.music.as_ref().map(|music| music.key.clone()),
+                Some(test_music_key(0))
+            );
             control.check()?;
         }
         Ok(())
@@ -2756,8 +2819,9 @@ mod tests {
     fn battle_handoff_uses_existing_decoder_and_restores_field_settings() -> Result<()> {
         let mut field_assets = mixer();
         let entry = resonance_content::field_audio::ServiceCue::BattleEntry as i16;
-        field_assets.sounds.insert(entry, test_score());
-        field_assets.sounds.insert(1, test_score());
+        test_insert_sound(&mut field_assets, entry, test_score());
+        test_insert_sound(&mut field_assets, 1, test_score());
+        let entry_key = field_assets.bindings.sounds.target(entry as u32)?.clone();
         let (source, mut control) = Arc::new(field_assets).session();
         control.levels([33, 44, 55])?;
         let mut frames = source.decoder();
@@ -2770,8 +2834,17 @@ mod tests {
             volume: 127,
             slot: None,
         })?;
+        control.send(AudioCommand::Named(NamedAudioCommand::Sound {
+            sound: entry_key,
+            pan: 64,
+            volume: 127,
+            slot: None,
+            repeat: false,
+        }))?;
         frames.frame()?;
-        assert_eq!(frames.sounds.len(), 2);
+        assert_eq!(frames.sounds.len(), 3);
+        assert!(!frames.sounds[2].battle_entry);
+        assert_eq!(frames.sounds[2].controls.priority, None);
         let mut playback = Playback::begin(&mut control, assets(), settings(), None)?;
         frames.frame()?;
         assert_eq!(frames.levels, [91, 127, 127]);
@@ -2781,7 +2854,8 @@ mod tests {
         assert!(frames.sounds.is_empty());
         let retained = &frames.battle.as_ref().unwrap().effects;
         assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].cue, Some(entry));
+        assert!(retained[0].battle_entry);
+        assert_eq!(retained[0].controls.priority, Some(u16::from(u8::MAX - 1)));
         assert_eq!(retained[0].volume, 44. / 127.);
         control.battle_entry()?;
         frames.frame()?;
@@ -2808,7 +2882,7 @@ mod tests {
                 &mut read,
                 &mut Default::default(),
             )?;
-            field.sounds.insert(id, Arc::new(cue));
+            test_insert_sound(&mut field, id, Arc::new(cue));
         }
         let (source, mut control) = Arc::new(field).session();
         let mut frames = source.decoder();
@@ -2841,6 +2915,8 @@ mod tests {
         assert!(frames.command(cue(999, Some(1))).is_err());
         assert!(frames.command(set_volume(1, 220)).is_err());
 
+        // Preparing more media in this field must keep its earlier bindings.
+        control.enter_field((*frames.assets).clone())?;
         let mut playback = Playback::begin(&mut control, assets(), settings(), None)?;
         playback.event_audio(vec![AudioCommand::StopSound(1)])?;
         assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
@@ -2853,7 +2929,15 @@ mod tests {
         let restored: Vec<_> = frames
             .sounds
             .iter()
-            .map(|s| (s.slot, s.cue, s.volume, s.controls.pan))
+            .map(|s| {
+                let binding = frames.sound_bindings[usize::from(s.slot.unwrap())]
+                    .as_ref()
+                    .unwrap();
+                let cue = [201, 237].into_iter().find(|&id| {
+                    Arc::ptr_eq(&binding.prepared, frames.assets.native_sound(id).unwrap())
+                });
+                (s.slot, cue, s.volume, s.controls.pan)
+            })
             .collect();
         let mut heard_impact = false;
         for _ in 0..BLOCK_FRAMES {
@@ -2878,6 +2962,7 @@ mod tests {
         let diagnostics = Diagnostics::default();
         let assets = Arc::new(Assets {
             mixer: Arc::new(super::super::Assets::silent(diagnostics.clone())),
+            sounds: Default::default(),
             diagnostics: diagnostics.clone(),
             effect_spatial: DEFAULT_EFFECT_SPATIAL,
             voice_spatial: DEFAULT_VOICE_SPATIAL,
@@ -2887,7 +2972,7 @@ mod tests {
         let playback = Playback::begin(&mut control, assets, settings(), None)?;
         playback.menu_cue(60)?;
         playback.system_cue(61)?;
-        playback.music(Some(85), 0)?;
+        assert!(playback.music(Some(test_music_key(85)), 0).is_err());
         playback.music(None, 0)?;
         frames.frame()?;
         assert!(frames.battle.as_ref().unwrap().stop_music());

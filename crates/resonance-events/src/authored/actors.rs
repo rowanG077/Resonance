@@ -26,7 +26,7 @@ impl GameWorld {
     }
 }
 
-impl FieldHost<'_> {
+impl NativeHost<'_> {
     pub(super) fn actor_id(&self, handle: i32) -> Result<i32, String> {
         self.world.actor_id(handle)
     }
@@ -35,8 +35,8 @@ impl FieldHost<'_> {
 const ACTOR: Type = Type::Handle("game::actors::Actor");
 
 pub(super) const fn register(
-    bindings: NativeBindings<FieldHost<'_>>,
-) -> NativeBindings<FieldHost<'_>> {
+    bindings: NativeBindings<NativeHost<'_>>,
+) -> NativeBindings<NativeHost<'_>> {
     bindings
         .function(
             "game::actors::controlled",

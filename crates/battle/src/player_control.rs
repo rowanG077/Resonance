@@ -99,9 +99,9 @@ impl Battle {
             self.activate_counter(actor, cues);
             self.begin_approach(
                 crate::ActionRequest {
-                    actor: actor,
+                    actor,
                     target: self.runtime[index].target,
-                    action: action,
+                    action,
                 },
                 None,
                 ApproachParameters {

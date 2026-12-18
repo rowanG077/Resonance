@@ -55,7 +55,7 @@ impl TransformChannels {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(default)]
 pub struct Transform {
     pub translation: [f32; 3],

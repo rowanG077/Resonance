@@ -20,6 +20,7 @@ from battle_fixture import BattleFixture, neutral_movie, prepare_entry
 from battle_state import watch_locations
 from state import State, digest, inspect
 from named_content import Snapshot
+from enemy_catalogue import formation_callers
 import resolved_content
 
 REPO = Path(__file__).resolve().parents[2]
@@ -44,28 +45,14 @@ def selection(args, profile):
     formations = content.formations()
     records = formations['records']
     ids = args.ids if args.ids is not None else list(range(args.range[0], args.range[1] + 1))
-    if not ids or len(ids) != len(set(ids)) or any(i < 0 or i >= len(records) for i in ids):
+    if not ids or len(ids) != len(set(ids)) or any(str(i) not in formations["formations"] for i in ids):
         raise ValueError('select unique formation IDs within the cooked catalogue')
     entries = defaultdict(list)
     for row in json.loads(pinned(profile['entry_receipts']).read_text())['records']:
         if row['entry_registered']:
             entries[row['formation']].append(dict(path=row['path'], arena=row['arena'],
                 actor_identity_verified=row.get('actor_identity_verified', False)))
-    arenas = {}
-    for call in json.loads(pinned(profile['authored_arenas']).read_text())['calls']:
-        for identity in call['formations']:
-            arenas.setdefault(identity, (call['arena'],
-                f"field {call['map_id']}, {call['command']} at scenario word {call['command_word']}"))
-    worlds = content.world_encounters()[1]['worlds']
-    for world_index, world in enumerate(worlds):
-        terrain_arenas = worlds[min(world_index, 1)]['arena_by_terrain']
-        for area_index, area in enumerate(world['areas']):
-            for terrain, pools in enumerate(area['encounter_groups'] if area else []):
-                for pool in pools:
-                    for row in formations['pools'][pool]:
-                        if row['weight']:
-                            arenas.setdefault(row['formation'], (terrain_arenas[terrain],
-                                f'world {world_index}, area {area_index}, terrain {terrain}, pool {pool}'))
+    arenas = formation_callers(profile, content)
     cases, reused = [], []
     for identity in ids:
         prior = entries.get(identity, [])
@@ -73,7 +60,7 @@ def selection(args, profile):
             reused.append(dict(formation=identity, entry_evidence=prior,
                                actor_identity_verified=any(r['actor_identity_verified'] for r in prior)))
             continue
-        record = records[identity]
+        record = content.formation(identity)
         arena, basis = arenas.get(identity, (profile['component_arena'], 'declared component arena'))
         if prior:
             arena, basis = prior[0]['arena'], 'retained entry arena'
@@ -83,12 +70,12 @@ def selection(args, profile):
         if arena_path is None:
             raise ValueError(f'arena {arena} is not cooked')
         content.arena(arena_path)
-        actors = [dict(actor, enemy=record['resources'][actor['resource']]['enemy'])
+        actors = [dict(actor, enemy=content.original('bindings/enemies.jsonc', record['resources'][actor['resource']]['enemy']))
                   for actor in record['actors']]
         cases.append(dict(formation=identity, arena=arena, arena_basis=basis,
                           expected_actors=actors, entry_evidence=prior))
     return dict(catalogue_size=len(records), selected_ids=ids, cases=cases,
-                reused_entries=reused, formations_sha256=resolved_content.digest(args.assets / 'battle/formations.json'),
+                reused_entries=reused, content_inputs=content.dependency_hashes(),
                 scope='Entry and initialized enemy identities only; no visual, arte or result acceptance')
 
 

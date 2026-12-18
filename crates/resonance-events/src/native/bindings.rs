@@ -1,232 +1,254 @@
-//! The supported ABI: each row binds a typed ID, argument count, return shape
-//! and service handler. IDs without a row remain unavailable to scripts.
+//! The host selects supported calls and handlers. Signatures come from the game ABI.
 use super::NativeHost;
+use crate::world::TriggerKind;
 use symphonia_script::NativeCall::*;
-use symphonia_script_vm::{Host, NativeBindings};
+use symphonia_script_vm::NativeBindings;
 
 macro_rules! bindings {
-    (@returns ()) => { false };
-    (@returns i32) => { true };
-    ($($call:ident($arguments:literal) -> $returns:tt = $handler:ident;)*) => {
-        NativeBindings::<Self>::new()$(.register($call as u8, $arguments, bindings!(@returns $returns),
-            |host, args, memory| host.invoke($call, args, memory, Self::$handler)))*
+    (@handler $call:ident, $handler:ident [values]) => {
+        |host, args, memory| host.$handler($call, args, memory)
+    };
+    (@handler $call:ident, $handler:ident [with $mode:path]) => {
+        |host, args, memory| host.invoke_scalar_values(
+            $call, args, memory, |host, _, values, _, _| host.$handler($mode, values), None,
+        )
+    };
+    (@handler $call:ident, stage []) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, |h,c,a,m,_| h.stage(c,a,m), None)
+    };
+    (@handler $call:ident, skit []) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, |h,c,a,m,_| h.skit(c,a,m), None)
+    };
+    (@handler $call:ident, $handler:ident [controlled $index:literal]) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, Self::$handler, Some($index))
+    };
+    (@handler $call:ident, $handler:ident []) => {
+        |host, args, memory| host.invoke_scalar_values($call, args, memory, Self::$handler, None)
+    };
+    ($($call:ident = $handler:ident $([$($operand:tt)*])?;)*) => {
+        NativeBindings::<Self>::new()$(.register_values(
+            $call as u8,
+            $call.procedure().arguments.len(),
+            $call.procedure().returns_value.expect("registered call must have a known return shape"),
+            bindings!(@handler $call, $handler [$($($operand)*)?]),
+        ))*
     };
 }
-impl Host for NativeHost<'_> {
-    const NATIVES: NativeBindings<Self> = bindings! {
-        StageCommand(7) -> i32 = stage;
-        StageOpcode148(7) -> i32 = stage;
-        StageOpcode206(7) -> i32 = stage;
-        CloseDialogue(1) -> () = dispatch;
-        GetDialogueStatus(1) -> i32 = dispatch;
-        ConfigureDialogue(8) -> () = dispatch;
-        SetDialogueSlotFlag(3) -> () = dispatch;
-        CreateSavePoint(4) -> () = field;
-        CreateSealedSavePoint(4) -> () = field;
-        CreateRingStation(6) -> () = field;
-        CreateTreasureChest(7) -> () = field;
-        SetTreasureModel(2) -> () = field;
-        SpawnActor(8) -> () = field;
-        SpawnEnemyActor(16) -> () = field;
-        CreateEnemySource(21) -> () = field;
-        SpawnCollisionActor(8) -> () = field;
-        SpawnSceneryActor(8) -> () = field;
-        DespawnActor(1) -> () = field;
-        DespawnActorAfterMovement(1) -> () = dispatch;
-        SetActorHeading(2) -> () = field;
-        GetActorHeading(1) -> i32 = dispatch;
-        IsActorMoving(1) -> i32 = dispatch;
-        SetSceneryAnimationRate(3) -> () = field;
-        FaceActorAfterMovement(2) -> () = dispatch;
-        TransformActorNode(6) -> () = dispatch;
-        ConfigureActorBoneRotation(6) -> () = field;
-        MoveActorRelative(5) -> () = field;
-        MoveActor(5) -> () = field;
-        SetActorPathPoint(6) -> () = field;
-        SetActorPosition(4) -> () = dispatch;
-        GetActorProperty(2) -> i32 = dispatch;
-        SetActorProperty(3) -> i32 = dispatch;
-        GetItemCount(1) -> i32 = party;
-        IsTreasureOpened(1) -> i32 = party;
-        MarkTreasureOpened(1) -> () = party;
-        GetItemStackLimit(0) -> i32 = party;
-        ChangeItemCount(2) -> i32 = party;
-        SelectPartyMember(1) -> i32 = field;
-        SetPlayerModel(1) -> () = field;
-        AddPartyMember(1) -> i32 = party;
-        RemovePartyMember(1) -> i32 = party;
-        FindPartyMember(1) -> i32 = party;
-        LearnTitle(1) -> () = party;
-        GetTitle(2) -> i32 = party;
-        SetCharacterCostume(2) -> i32 = party;
-        SetCharacterName(2) -> () = party;
-        ConfigureExGem(4) -> () = party;
-        BindEffectTexture(3) -> () = field;
-        SetActorOrientation(3) -> () = field;
-        EquipItem(2) -> () = party;
-        GetEquippedItem(2) -> i32 = party;
-        UnequipItem(2) -> () = party;
-        LearnTechnique(2) -> () = party;
-        ForgetRecipe(1) -> () = party;
-        HasRecipe(1) -> i32 = party;
-        LearnRecipe(1) -> () = party;
-        CreateScriptRecord(8) -> () = field;
-        CreateAutomaticEventTrigger(8) -> () = field;
-        CreateCircleTrigger(6) -> () = field;
-        CreateAutomaticCircleTrigger(6) -> () = field;
-        CreateConfirmedCircleTrigger(9) -> () = field;
-        RemoveAutomaticEventTriggers(1) -> () = field;
-        RemoveTouchTriggers(1) -> () = field;
-        RemoveConfirmedTriggers(1) -> () = field;
-        TriggerExists(2) -> i32 = field;
-        CreateTriangleTrigger(11) -> () = field;
-        HealParty(1) -> () = party;
-        ReleaseResourceInstance(1) -> () = dispatch;
-        SpawnEvent(1) -> i32 = dispatch;
-        ControlEvent(2) -> () = dispatch;
-        CreateScriptRecordVariant(11) -> () = field;
-        CreateAreaTrigger(14) -> () = field;
-        CreateConfirmedTriangleTrigger(14) -> () = field;
-        CreateConfirmedAreaTrigger(17) -> () = field;
-        SetTriggerMetadata(4) -> () = field;
-        SetTouchTriggerMetadata(4) -> () = field;
-        PlayWorldCinematic(6) -> () = field;
-        ChangeField(5) -> () = field;
-        ConfigureRendering(2) -> () = dispatch;
-        ConfigureScreenCopy(2) -> i32 = dispatch;
-        PreloadField(1) -> () = field;
-        PreloadVoiceBank(2) -> () = field;
-        SetSoundReverb(1) -> () = field;
-        CreateOverlay(13) -> () = dispatch;
-        SetEffectSetting(5) -> () = dispatch;
-        AudioCommand(1) -> () = field;
-        SetAudioFade(3) -> () = field;
-        PlaySoundSimple(2) -> () = field;
-        SetActorAmbientSound(4) -> () = field;
-        PlayMovieBlocking(1) -> () = dispatch;
-        PlayVoice(1) -> () = dispatch;
-        CreatePortrait(13) -> () = skit;
-        LoadPortrait(1) -> i32 = skit;
-        WaitMediaPosition(1) -> () = skit;
-        ScalePortrait(3) -> () = skit;
-        SetPortraitTalking(2) -> () = skit;
-        SetSkitSubtitle(3) -> () = skit;
-        PlaySkit(3) -> () = request_skit;
-        PreviewSkit(1) -> () = request_skit;
-        GetReplaySkit(1) -> i32 = dispatch;
-        ReturnFieldControl(1) -> () = field;
-        DisableMappedInput(0) -> () = field;
-        IsMappedInputDisabled(0) -> i32 = field;
-        EnableMappedInput(0) -> () = field;
-        SetTransitionMode(2) -> () = dispatch;
-        YieldCommand(2) -> () = dispatch;
-        RandomMod(1) -> i32 = field;
-        SinDegrees(1) -> i32 = dispatch;
-        CosDegrees(1) -> i32 = dispatch;
-        ScaledSquareRoot(1) -> i32 = dispatch;
-        Atan2Degrees(2) -> i32 = dispatch;
-        SetRingTimer(1) -> () = party;
-        GetRingTimer(0) -> i32 = party;
-        GetFieldTicks(0) -> i32 = party;
-        SetFieldCountdown(1) -> () = party;
-        GetFieldCountdown(0) -> i32 = party;
-        ShowChoice(5) -> i32 = dispatch;
-        ShowNumberInput(5) -> i32 = dispatch;
-        OpenMenu(1) -> i32 = request_menu;
-        StartBattle(12) -> i32 = request_battle;
-        SetEventBit(1) -> () = field;
-        ClearEventBit(1) -> () = field;
-        TestEventBit(1) -> i32 = field;
-        AddGald(1) -> i32 = party;
-        AddGrade(1) -> i32 = party;
-        HasTechnique(2) -> i32 = party;
-        ForgetTechnique(2) -> () = party;
-        ForgetTitle(1) -> () = party;
-        ConfigureFigurine(2) -> i32 = party;
-        ConfigureMonsterKnowledge(2) -> i32 = party;
-        SetEquippedTitle(2) -> i32 = party;
-        ResetFieldTicks(0) -> () = party;
-        ResetScenarioTicks(0) -> () = party;
-        GetScenarioTicks(0) -> i32 = party;
-        RecipeProficiency(3) -> i32 = party;
-        IsDebugSession(0) -> i32 = dispatch;
-        ConfigureSession(2) -> i32 = party;
-        ConfigureBattleRules(2) -> i32 = party;
-        ConfigureSorcerersRing(2) -> i32 = party;
-        SetPlayerSize(4) -> () = field;
-        SnapshotParty(1) -> () = party;
-        SetScenarioTimer(3) -> () = field;
-        AdjustCharacterAffinity(2) -> i32 = party;
-        RankCharacterAffinity(9) -> i32 = party;
-        DiscardValue(1) -> () = dispatch;
-        GetEventActor(0) -> i32 = dispatch;
-        ActorExists(1) -> i32 = dispatch;
-        IsSkitViewed(1) -> i32 = party;
-        GetScenarioTimerValue(1) -> i32 = field;
-        FieldSystem(2) -> i32 = field;
-        ResolveScriptResource(1) -> i32 = field;
-        ReleaseScriptResource(1) -> i32 = field;
-        ConfigureActorAnimation(5) -> () = dispatch;
-        SetActorAnimationFlags(2) -> () = dispatch;
-        ConfigureSceneryAnimation(6) -> () = field;
-        ClearSceneryAnimation(2) -> () = field;
-        SeekSceneryAnimation(3) -> () = field;
-        SetActorAnimationProperty(3) -> i32 = field;
-        RumbleController(3) -> () = field;
-        ShakeCamera(3) -> () = field;
-        SelectCamera(1) -> i32 = field;
-        SetCameraProperty(2) -> i32 = field;
-        GetCameraProperty(1) -> i32 = field;
-        SetCameraEye(4) -> () = field;
-        SetCameraTransitionValues(4) -> () = field;
-        SelectActor(1) -> () = field;
-        SetCameraPosition(3) -> () = field;
-        ConfigureCameraParameters(8) -> () = field;
-        ConfigureCameraAuxiliary(6) -> () = field;
-        ResetCameraBounds(0) -> () = field;
-        StopCameraTrack(0) -> () = dispatch;
-        PlayCameraTrack(3) -> () = dispatch;
-        MapCameraTrackPosition(8) -> () = dispatch;
-        ConfigureCameraTrack(2) -> i32 = dispatch;
-        MeasureActorGeometry(3) -> i32 = field;
-        WaitActorAnimationFrame(2) -> () = dispatch;
-        IsActorAnimationFinished(1) -> i32 = dispatch;
-        SetActorFace(2) -> () = field;
-        SetActorMouth(2) -> () = field;
-        FindActorBodyPart(2) -> i32 = field;
-        AttachActorToMember(3) -> () = field;
-        CreateSceneActor(8) -> () = dispatch;
-        SpawnInteractionActor(8) -> () = dispatch;
-        FindActorNode(2) -> i32 = dispatch;
-        ReadCoordinateRegister(1) -> i32 = dispatch;
-        ReadActorLocalOffset(9) -> () = dispatch;
-        ReadActorOffset(5) -> () = dispatch;
-        StartBattleSimple(3) -> i32 = request_battle;
-        StartEnemyBattle(2) -> i32 = request_enemy_battle;
-        GetCurrentField(0) -> i32 = field;
-        ReadMappedInput(2) -> i32 = field;
-        ConfigureBattleControl(2) -> i32 = party;
-        ConfigureActorAttachment(7) -> () = field;
-        ConfigureActorBoneTranslation(7) -> () = field;
-        ConfigureActorBoneScale(7) -> () = field;
-        ConfigureActorHeadNeck(7) -> () = field;
-        TurnActorHead(6) -> () = field;
-        SetActorAnimation(3) -> () = field;
-        RaisePartyMemberLevel(2) -> () = party;
-        ReadActorAttachment(2) -> () = dispatch;
-        CreateParticle(13) -> i32 = dispatch;
-        SetEffectProperty(3) -> i32 = dispatch;
-        CreateEffectObject(14) -> i32 = field;
-        CreateEffectEmitter(18) -> () = field;
-        CreateModelParticle(11) -> i32 = field;
-        SetModelParticleProperty(3) -> i32 = field;
-        MotionCommand(6) -> () = field;
-        PlaySound(4) -> () = field;
-        PlayActorSound(4) -> () = field;
-        ConfigureSound(3) -> () = field;
-        SelectAudioBank(1) -> () = field;
+impl NativeHost<'_> {
+    pub(crate) const SCENARIO_NATIVES: NativeBindings<Self> = bindings! {
+        ConfigureBattleCamera = stage;
+        StageOpcode148 = stage;
+        StageOpcode206 = stage;
+        CloseDialogue = dispatch;
+        GetDialogueStatus = dispatch;
+        ConfigureDialogue = dispatch;
+        SetDialogueSlotFlag = dispatch;
+        CreateSavePoint = field;
+        CreateSealedSavePoint = field;
+        CreateRingStation = field;
+        CreateTreasureChest = field;
+        SetTreasureModel = field;
+        SpawnActor = spawn_actor [values];
+        SpawnEnemyActor = field;
+        CreateEnemySource = field;
+        SpawnCollisionActor = spawn_actor [values];
+        SpawnSceneryActor = spawn_actor [values];
+        DespawnActor = field;
+        DespawnActorAfterMovement = dispatch [controlled 0];
+        SetActorHeading = field [controlled 0];
+        GetActorHeading = actor_query [values];
+        IsActorMoving = actor_query [values];
+        SetSceneryAnimationRate = field;
+        FaceActorAfterMovement = dispatch [controlled 0];
+        TransformActorNode = dispatch [controlled 1];
+        ConfigureActorBoneRotation = field;
+        MoveActorRelative = field [controlled 0];
+        MoveActor = field [controlled 0];
+        SetActorPathPoint = field;
+        SetActorPosition = dispatch [controlled 0];
+        GetActorProperty = actor_property_values [values];
+        SetActorProperty = actor_property_values [values];
+        GetItemCount = party [values];
+        IsTreasureOpened = party [values];
+        MarkTreasureOpened = party [values];
+        GetItemStackLimit = party [values];
+        ChangeItemCount = party [values];
+        SelectPartyMember = field_values [values];
+        SetPlayerModel = field;
+        AddPartyMember = party [values];
+        RemovePartyMember = party [values];
+        FindPartyMember = party [values];
+        LearnTitle = party [values];
+        GetTitle = party [values];
+        SetCharacterCostume = party [values];
+        SetCharacterName = party [values];
+        ConfigureExGem = party [values];
+        BindEffectTexture = field;
+        SetActorOrientation = field [controlled 0];
+        EquipItem = party [values];
+        GetEquippedItem = party [values];
+        UnequipItem = party [values];
+        LearnTechnique = party [values];
+        ForgetRecipe = party [values];
+        HasRecipe = party [values];
+        LearnRecipe = party [values];
+        CreateTouchLineTrigger = create_trigger [with TriggerKind::Touch];
+        CreateAutomaticLineTrigger = create_trigger [with TriggerKind::Automatic];
+        CreateCircleTrigger = create_trigger [with TriggerKind::Touch];
+        CreateAutomaticCircleTrigger = create_trigger [with TriggerKind::Automatic];
+        CreateConfirmedCircleTrigger = create_trigger [with TriggerKind::Confirmed];
+        RemoveAutomaticEventTriggers = field;
+        RemoveTouchTriggers = field;
+        RemoveConfirmedTriggers = field;
+        TriggerExists = field;
+        CreateTriangleTrigger = create_trigger [with TriggerKind::Touch];
+        AdjustPartyVitals = party [values];
+        ReleaseEvent = dispatch;
+        SpawnEvent = dispatch;
+        ControlEvent = dispatch;
+        CreateConfirmedLineTrigger = create_trigger [with TriggerKind::Confirmed];
+        CreateAreaTrigger = create_trigger [with TriggerKind::Touch];
+        CreateConfirmedTriangleTrigger = create_trigger [with TriggerKind::Confirmed];
+        CreateConfirmedAreaTrigger = create_trigger [with TriggerKind::Confirmed];
+        SetTriggerMetadata = field;
+        SetTouchTriggerMetadata = field;
+        PlayWorldCinematic = field_values [values];
+        ChangeField = field_values [values];
+        ConfigureRendering = dispatch;
+        ConfigureScreenCopy = dispatch;
+        PreloadField = field_values [values];
+        PreloadVoiceBank = field;
+        SetSoundReverb = field;
+        CreateOverlay = dispatch;
+        SetEffectSetting = dispatch;
+        AudioCommand = media [values];
+        SetAudioFade = media [values];
+        PlaySoundSimple = media [values];
+        SetActorAmbientSound = media [values];
+        PlayMovieBlocking = media [values];
+        PlayVoice = media [values];
+        CreatePortrait = skit_values [values];
+        LoadPortrait = skit_values [values];
+        WaitMediaPosition = skit;
+        ScalePortrait = skit;
+        SetPortraitTalking = skit;
+        SetSkitSubtitle = skit;
+        PlaySkit = request_skit [values];
+        PreviewSkit = request_skit [values];
+        GetReplaySkit = dispatch;
+        ReturnFieldControl = field;
+        DisableMappedInput = field;
+        IsMappedInputDisabled = field;
+        EnableMappedInput = field;
+        SetTransitionMode = dispatch;
+        YieldCommand = yield_values [values];
+        RandomMod = field;
+        SinDegrees = dispatch;
+        CosDegrees = dispatch;
+        ScaledSquareRoot = dispatch;
+        Atan2Degrees = dispatch;
+        SetRingTimer = party [values];
+        GetRingTimer = party [values];
+        GetFieldTicks = party [values];
+        SetFieldCountdown = party [values];
+        GetFieldCountdown = party [values];
+        ShowChoice = dispatch;
+        ShowNumberInput = dispatch;
+        OpenMenu = request_menu [values];
+        StartBattle = request_battle [values];
+        SetEventBit = field;
+        ClearEventBit = field;
+        TestEventBit = field;
+        AddGald = party [values];
+        AddGrade = party [values];
+        HasTechnique = party [values];
+        ForgetTechnique = party [values];
+        ForgetTitle = party [values];
+        ConfigureFigurine = party [values];
+        ConfigureMonsterKnowledge = party [values];
+        SetEquippedTitle = party [values];
+        ResetFieldTicks = party [values];
+        ResetScenarioTicks = party [values];
+        GetScenarioTicks = party [values];
+        RecipeProficiency = party [values];
+        IsDebugSession = dispatch;
+        ConfigureSession = party [values];
+        ConfigureBattleRules = party [values];
+        ConfigureSorcerersRing = party [values];
+        SetPlayerSize = field;
+        SnapshotParty = party [values];
+        SetSynopsisRecord = field;
+        AdjustCharacterAffinity = party [values];
+        RankCharacterAffinity = party [values];
+        DiscardValue = dispatch;
+        GetEventActor = dispatch;
+        ActorExists = actor_query [values];
+        IsSkitViewed = party [values];
+        GetSynopsisStatus = field;
+        FieldSystem = field_values [values];
+        ResolveScriptResource = resource_values [values];
+        ReleaseScriptResource = field;
+        ConfigureActorAnimation = dispatch [controlled 0];
+        SetActorAnimationFlags = dispatch [controlled 0];
+        ConfigureSceneryAnimation = field;
+        ClearSceneryAnimation = field;
+        SeekSceneryAnimation = field;
+        SetActorAnimationProperty = field [controlled 0];
+        RumbleController = field;
+        ShakeCamera = field;
+        SelectCamera = field;
+        SetCameraProperty = field;
+        GetCameraProperty = field;
+        SetCameraEye = field;
+        SetCameraOrbit = field;
+        SetCameraTargetActor = field;
+        SetCameraTargetOffset = field;
+        ConfigureCameraParameters = field;
+        ConfigureCameraFog = field;
+        ResetCameraBounds = field;
+        StopCameraTrack = dispatch;
+        PlayCameraTrack = dispatch;
+        MapCameraTrackPosition = dispatch;
+        ConfigureCameraTrack = dispatch;
+        MeasureActorGeometry = field;
+        WaitActorAnimationFrame = dispatch;
+        IsActorAnimationFinished = actor_query [values];
+        SetActorFace = field [controlled 0];
+        SetActorMouth = field [controlled 0];
+        FindActorBodyPart = field;
+        AttachActorToMember = attach_actor_to_member [values];
+        CreateSceneActor = dispatch;
+        SpawnInteractionActor = dispatch;
+        FindActorNode = dispatch [controlled 0];
+        ReadResultRegister = dispatch;
+        ReadActorLocalOffset = dispatch [controlled 1];
+        ReadActorOffset = dispatch [controlled 1];
+        StartBattleSimple = request_battle [values];
+        StartEnemyBattle = request_enemy_battle [values];
+        GetCurrentField = field_values [values];
+        ReadMappedInput = field;
+        ConfigureBattleControl = party [values];
+        ConfigureActorAttachment = field [controlled 0];
+        ConfigureActorBoneTranslation = field [controlled 0];
+        ConfigureActorBoneScale = field [controlled 0];
+        ConfigureActorHeadNeck = field [controlled 0];
+        TurnActorHead = field [controlled 0];
+        SetActorNodeVisibility = field [controlled 0];
+        RaisePartyMemberLevel = party [values];
+        ReadActorAttachment = dispatch [controlled 0];
+        CreateParticle = dispatch;
+        SetEffectProperty = dispatch;
+        CreateEffectObject = field;
+        CreateEffectEmitter = field;
+        CreateModelParticle = field;
+        SetModelParticleProperty = field;
+        CameraPathCommand = field;
+        PlaySound = media [values];
+        PlayActorSound = media [values];
+        ConfigureSound = media [values];
+        SelectAudioBank = media [values];
     }
-    .register(
+    .register_values(
         crate::battle_party::BATTLE_PARTY_CHECK,
         1,
         true,
@@ -237,30 +259,26 @@ impl Host for NativeHost<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use symphonia_script_vm::Host;
 
     #[test]
-    fn registered_signatures_match_the_script_analysis_catalog() {
-        let catalog = symphonia_script::semantics::NativeRegistry::gqseaf();
+    fn original_dispatch_supports_the_reviewed_procedures() {
         let bindings = NativeHost::NATIVES;
-        for opcode in 0..=u8::MAX {
-            if opcode == crate::battle_party::BATTLE_PARTY_CHECK {
-                continue;
-            }
-            let Some(binding) = bindings.get(opcode) else {
-                continue;
-            };
-            let spec = catalog
-                .get(opcode)
-                .expect("registered call is missing from the catalog");
-            assert!(!spec.control_flow);
+        let calls = symphonia_script::NativeCall::ALL
+            .iter()
+            .filter(|call| bindings.get(**call as u8).is_some());
+        assert_eq!(calls.count(), 211);
+        assert!(bindings.get(Native17 as u8).is_none());
+        for (opcode, arguments, returns_value) in [
+            (0x40, 5, false), // change_field
+            (0x5a, 2, true),  // set_character_costume
+            (0xcd, 12, true), // start_battle
+            (crate::battle_party::BATTLE_PARTY_CHECK, 1, true),
+        ] {
+            let signature = bindings.get(opcode).unwrap().signature;
             assert_eq!(
-                binding.signature.arguments,
-                spec.arguments.len(),
-                "{opcode:#04x}"
-            );
-            assert_eq!(
-                Some(binding.signature.returns_value),
-                spec.returns_value,
+                (signature.arguments, signature.returns_value),
+                (arguments, returns_value),
                 "{opcode:#04x}"
             );
         }

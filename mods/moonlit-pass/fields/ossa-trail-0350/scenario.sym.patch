@@ -1,0 +1,7 @@
+--- a/fields/ossa-trail-0350/scenario.sym
++++ b/fields/ossa-trail-0350/scenario.sym
+@@ -228,3 +228,3 @@
+     );
+-    native::change_field(field_id: fields::FieldId::OssaTrail0351, x: 11, y: 494, z: 543, yaw: 180);
++    native::change_field(field_id: "fields/moonlit-pass", x: 11, y: 494, z: 543, yaw: 180);
+     end;

@@ -2,7 +2,7 @@
 use crate::{battle_conditions::ConditionSet, battle_voice::Sound};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 mod casting;
 pub use casting::Casting;
@@ -13,93 +13,82 @@ pub use expression::{Blink, Expression, ExpressionTexture, FacialTexture};
 mod shadow;
 pub use shadow::Shadow;
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The canonical character namespace determines ownership, never native party order.
+#[derive(Debug, Clone)]
 pub struct Table {
-    /// Maintained standing capsules for characters 1..=9, separate from authored MO/DM geometry.
-    pub body_colliders: [StandingCollider; 9],
-    /// Seven directional normal attacks for each ordinary party character.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub normal_attacks: Vec<[crate::battle_normal::Attack; 7]>,
-    /// Complete common-action tracks, with separate character bindings.
-    pub martial_attacks: crate::battle_martial::Catalogue,
-    /// Default strategy values, transposed from three ten-byte asset columns.
-    pub default_strategy: [[u8; 3]; 9],
-    pub target_strategies: [crate::battle_action::TargetPolicy; 8],
-    pub companion_policy: [CompanionLimits; 9],
-    pub companion_positioning: CompanionPositioning,
-    pub companion_normal_selection: CompanionNormalSelection,
-    pub entry: Entry,
-    /// Character-specific poses, scheduled in elapsed chanting updates.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub chant_sequences: BTreeMap<u8, Vec<(u16, crate::battle_action::ActionPose)>>,
-    /// Character slots used to select chanting and release lines.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub voice_sequences: Vec<VoicePolicy>,
-    /// Ordered victim/recipient character pairs used by the ordinary death entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub death_voice_pairs: Vec<[u8; 2]>,
-    pub contact_sounds: ContactSounds,
-    /// Over Limit sounds for characters 1..=9.
-    pub overlimit_voices: [Option<Sound>; 9],
-    /// Item-release sparkle offsets from each character's body center.
-    pub item_use_offsets: [[f32; 3]; 9],
-    /// Playable character IDs 1..=9.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub records: Vec<Profile>,
-    /// Rescue names: Angel Tear, Revive, Resurrect, Ring, Doll.
-    pub lethal_rescue_names: [String; 5],
+    pub members: BTreeMap<crate::characters::Key, crate::battle_rules::Character>,
+    pub common: crate::battle_rules::Party,
+    pub martial_attacks: Arc<crate::battle_martial::Catalogue>,
+    pub native_openers: Arc<crate::battle_rules::NativeOpeners>,
+    pub native_normals: Arc<crate::battle_rules::NativeNormals>,
 }
-
+impl std::ops::Deref for Table {
+    type Target = crate::battle_rules::Party;
+    fn deref(&self) -> &Self::Target {
+        &self.common
+    }
+}
 impl Table {
     pub fn validate(&self) -> Result<()> {
-        self.companion_positioning.validate()?;
-        self.companion_normal_selection.validate()?;
-        for limits in self.companion_policy {
-            limits.validate()?;
-        }
-        ensure!(
-            self.target_strategies
-                .iter()
-                .all(|target| crate::battle_action::TargetPolicy::PARTY.contains(target)),
-            "party strategy needs a living-opponent target handler"
-        );
-        for collider in self.body_colliders {
-            collider.validate()?;
+        self.common.validate()?;
+        for member in self.members.values() {
+            crate::resources::Resource::validate(member)?;
         }
         Ok(())
     }
-
+    pub fn member(
+        &self,
+        owner: &crate::characters::Key,
+    ) -> Result<&crate::battle_rules::Character> {
+        self.members
+            .get(owner)
+            .ok_or_else(|| anyhow::anyhow!("character {owner} has no battle profile"))
+    }
     pub fn target_strategy(
         &self,
-        member: usize,
+        owner: &crate::characters::Key,
         choice: u8,
     ) -> Result<crate::battle_action::TargetPolicy> {
-        let choice = if choice == 0 {
-            self.default_strategy
-                .get(member)
-                .ok_or_else(|| anyhow::anyhow!("invalid strategy member"))?[0]
+        let policy = if choice == 0 {
+            self.member(owner)?.default_strategy.target
         } else {
-            choice
+            crate::battle_action::TargetPolicy::try_from(choice)?
         };
-        choice
-            .checked_sub(1)
-            .and_then(|index| self.target_strategies.get(index as usize))
+        self.common
+            .target_strategies
+            .get(&policy)
             .copied()
-            .ok_or_else(|| anyhow::anyhow!("invalid target strategy choice {choice}"))
+            .ok_or_else(|| anyhow::anyhow!("invalid target strategy {choice}"))
     }
-
     pub fn martial_attack(
         &self,
         catalogue: u16,
-        character: u8,
+        original_character: u8,
     ) -> Result<&crate::battle_martial::Attack> {
-        self.martial_attacks.attack(catalogue, character)
+        self.martial_attacks.attack(catalogue, original_character)
+    }
+    pub fn native_opener(
+        &self,
+        owner: crate::overworld::PartyCharacter,
+    ) -> Result<&crate::battle_unison::Opener> {
+        self.native_openers
+            .get(&owner)
+            .ok_or_else(|| anyhow::anyhow!("missing original Unison opener for {owner:?}"))
+    }
+    pub fn native_normal(
+        &self,
+        owner: crate::overworld::PartyCharacter,
+        role: crate::battle_normal::document::Role,
+    ) -> Result<&crate::battle_normal::Attack> {
+        self.native_normals
+            .get(&owner)
+            .and_then(|tracks| tracks.get(&role))
+            .ok_or_else(|| anyhow::anyhow!("missing original normal recipe for {owner:?}/{role:?}"))
     }
 }
 
 /// Shared target-height and close-range normal selection limits.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompanionNormalSelection {
     pub airborne_target_height: f32,
@@ -120,7 +109,7 @@ impl CompanionNormalSelection {
 }
 
 /// Shared automatic party movement limits, editable in the party rules document.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CompanionPositioning {
     pub idle_arrival_distance: f32,
@@ -146,7 +135,7 @@ impl CompanionPositioning {
 }
 
 /// Fixed actor-local body envelope; posed reception markers remain authoritative for hits.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StandingCollider {
     pub radius: f32,
@@ -190,7 +179,17 @@ fn standing_colliders_reject_non_finite_or_inverted_capsules() -> Result<()> {
     Ok(())
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct CompanionLimits {
     pub tp_reserve_percent: u8,
@@ -214,7 +213,9 @@ impl CompanionLimits {
 }
 
 /// Artwork settings for battle entry; gameplay owns the introduction duration.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Entry {
     pub replacement_motion_rate: f32,
@@ -222,27 +223,82 @@ pub struct Entry {
     pub fade_color: [u8; 3],
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoicePolicy {
-    pub default: VoiceSequence,
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(bound(deserialize = "A:Deserialize<'de>,K:Deserialize<'de>"))]
+pub struct VoicePolicy<A = Sound, K: Ord = u16> {
+    pub default: VoiceSequence<A>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub techniques: BTreeMap<u16, VoiceSequence>,
+    pub techniques: BTreeMap<K, VoiceSequence<A>>,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VoiceSequence {
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(bound(deserialize = "A:Deserialize<'de>"))]
+#[derive(symphonia_script::TryMap)]
+pub struct VoiceSequence<A = Sound> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub chant: Option<Sound>,
+    pub chant: Option<A>,
     pub chant_ticks: u16,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub self_chant: Option<Sound>,
+    pub self_chant: Option<A>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub release: Option<Sound>,
+    pub release: Option<A>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub fallback: Option<Sound>,
+    pub fallback: Option<A>,
     pub fallback_ticks: u16,
 }
 
+impl<A, K: Ord> Default for VoicePolicy<A, K> {
+    fn default() -> Self {
+        Self {
+            default: VoiceSequence::default(),
+            techniques: BTreeMap::new(),
+        }
+    }
+}
+impl<A> Default for VoiceSequence<A> {
+    fn default() -> Self {
+        Self {
+            chant: None,
+            chant_ticks: 0,
+            self_chant: None,
+            release: None,
+            fallback: None,
+            fallback_ticks: 0,
+        }
+    }
+}
+
+impl VoicePolicy {
+    /// Expand native magic groups through the admitted arte namespace once.
+    pub fn map_native<B: Clone, K: Clone + Ord + std::fmt::Display>(
+        self,
+        owner: u32,
+        audio: &mut impl FnMut(Sound) -> Result<B>,
+        techniques: &mut impl FnMut(u16) -> Result<Vec<K>>,
+    ) -> Result<VoicePolicy<B, K>> {
+        let mut overrides = BTreeMap::new();
+        for (magic, voice) in self.techniques {
+            let keys = techniques(magic)?;
+            ensure!(
+                !keys.is_empty(),
+                "native casting policy {owner}/{magic} has no declared arte"
+            );
+            let voice = voice.try_map(&mut *audio)?;
+            for key in keys {
+                ensure!(
+                    overrides.insert(key.clone(), voice.clone()).is_none(),
+                    "duplicate casting policy for {key}"
+                );
+            }
+        }
+        Ok(VoicePolicy {
+            default: self.default.try_map(&mut *audio)?,
+            techniques: overrides,
+        })
+    }
+}
 impl VoiceSequence {
     pub fn sounds(self) -> impl Iterator<Item = Sound> {
         let Self {
@@ -257,15 +313,18 @@ impl VoiceSequence {
     }
 }
 
-/// Neutral party and elemental contact cue tables.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ContactSounds {
-    pub party: [u16; 9],
-    pub elements: [u8; 8],
-}
-
 /// Actor capabilities resolved during asset import. False leaves ordinary behavior enabled.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct ProfileTraits {
     /// One point per damaging or absorbed hit, with resistance to forced flinches from ordinary hits.
@@ -334,7 +393,17 @@ pub struct ProfileTraits {
     pub fixed_height: bool,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 pub struct WeaponStyle {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_body: bool,
@@ -344,14 +413,16 @@ pub struct WeaponStyle {
     pub additive: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum TargetAnchor {
     Reference(TargetOrigin),
     Joint(HeadAnchor),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetOrigin {
     Head,
@@ -375,7 +446,7 @@ impl TargetAnchor {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct HeadAnchor {
     /// Joint name in the selected model's GLB, resolved for each costume.
@@ -386,7 +457,9 @@ pub struct HeadAnchor {
 }
 
 /// A participant carried on its formation leader until that leader releases it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct HostedBody {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -399,9 +472,31 @@ pub struct HostedBody {
     pub launch_on_release: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields, bound(deserialize = "A:Deserialize<'de>"))]
+#[derive(symphonia_script::TryMap)]
+pub struct Profile<A = Sound> {
+    #[serde(flatten)]
+    pub body: ProfileBody,
+    /// Named speech; absence denotes an unvoiced actor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub voices: Option<crate::battle_voice::Voices<A>>,
+}
+
+impl<A> std::ops::Deref for Profile<A> {
+    type Target = ProfileBody;
+    fn deref(&self) -> &Self::Target {
+        &self.body
+    }
+}
+impl<A> std::ops::DerefMut for Profile<A> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.body
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Profile {
+pub struct ProfileBody {
     pub walk_speed: f32,
     pub run_speed: f32,
     pub turn_ticks: u8,
@@ -498,9 +593,6 @@ pub struct Profile {
     pub movement_effect: Option<RecurringEffect>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub size: Size,
-    /// Named speech; absence denotes an unvoiced actor.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub voices: Option<crate::battle_voice::Voices>,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     #[serde(with = "crate::battle_motion::byte")]
     pub death_motion: u8,
@@ -522,7 +614,7 @@ pub struct Profile {
     pub casting: Casting,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct RecurringEffect {
     pub program: u16,
     pub interval: u16,

@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 
 const LOG_MAXIMUM: i32 = 193 << 16;
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
 pub struct Tables {
     #[serde(with = "crate::package::array")]
     pub attenuation: [u16; 194],
@@ -60,7 +60,9 @@ pub struct Parameters {
 }
 
 /// Typed instrument envelope, before note-dependent time scaling.
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Definition {
     #[serde(flatten)]
     pub timing: Timing,
@@ -68,7 +70,9 @@ pub struct Definition {
     pub sustain: u16,
 }
 
-#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, Debug, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct Timing {
     pub attack_timecents: i32,
     pub decay_timecents: i32,

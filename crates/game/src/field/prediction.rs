@@ -104,7 +104,7 @@ impl FieldSession {
             entry_wait_ticks: self.entry_wait_ticks,
             play_time: self.play_time,
             effect_clock: self.effect_clock,
-            map_id: self.map_id,
+            field: self.field.clone(),
             events: self.events.fork_for_prediction(fork),
             authored_entry: self.authored_entry.clone(),
             menu: self.menu.clone(),
@@ -132,7 +132,6 @@ impl FieldSession {
                 .active_skit
                 .as_ref()
                 .map(|s| s.fork_for_prediction(fork)),
-            skit_programs: self.skit_programs.clone(),
             voice_feedback: self.voice_feedback,
             talking: self.talking.clone(),
         }

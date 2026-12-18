@@ -4,14 +4,14 @@ use bevy::{
     prelude::*,
 };
 use std::{
-    collections::BTreeMap,
     path::Path,
     sync::{Arc, RwLock},
 };
 pub(super) struct Prepared {
+    pub key: resonance_content::model_preview::Key,
     pub model: Arc<resonance_content::model_preview::ModelPreview>,
     pub files: Arc<resonance_content::prepared::Files>,
-    pub sources: BTreeMap<String, String>,
+    pub behavior: Option<resonance_model_behavior::PreparedBehavior>,
 }
 
 #[derive(Resource, Clone)]
@@ -19,7 +19,7 @@ pub(super) struct Source {
     pub files: Arc<RwLock<Option<Arc<resonance_content::prepared::Files>>>>,
 }
 
-pub fn register(app: &mut App, supported: crate::texture::Supported) {
+pub fn register(app: &mut App) {
     let source = Source {
         files: Default::default(),
     };
@@ -29,7 +29,6 @@ pub fn register(app: &mut App, supported: crate::texture::Supported) {
         AssetSourceBuilder::new(move || {
             Box::new(crate::texture::Textures {
                 reader: Box::new(source.clone()),
-                supported: supported.clone(),
             })
         }),
     );
@@ -37,15 +36,12 @@ pub fn register(app: &mut App, supported: crate::texture::Supported) {
 impl Source {
     pub fn prepare(
         &self,
-        record: &resonance_content::model_preview::ModelPreview,
+        key: &resonance_content::model_preview::Key,
         library: resonance_content::library::Library,
     ) -> Result<super::Pending> {
-        let path = record
-            .document
-            .clone()
-            .context("preview needs a named model document")?;
-        super::Pending::spawn(format!("model preview {path}"), move |cancelled| {
-            capture(&library, &path, || {
+        let key = key.clone();
+        super::Pending::spawn(format!("model preview {key}"), move |cancelled| {
+            capture(&library, &key, || {
                 cancelled.load(std::sync::atomic::Ordering::Relaxed)
             })
         })
@@ -54,13 +50,14 @@ impl Source {
 
 fn capture(
     library: &resonance_content::library::Library,
-    path: &str,
+    key: &resonance_content::model_preview::Key,
     cancelled: impl Fn() -> bool,
 ) -> Result<Prepared> {
     use resonance_content::{model_preview::document, preparation};
     anyhow::ensure!(!cancelled(), "preview load cancelled");
     let mut snapshot = library.snapshot();
-    let mut model = document::read(path, |path| snapshot.read(path, preparation::JSON_LIMIT))?;
+    let mut model = snapshot.capture_resource(key)?;
+    let path = key.entry_path();
     document::prepare(&mut model, |path| {
         anyhow::ensure!(!cancelled(), "preview load cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)
@@ -71,20 +68,24 @@ fn capture(
     }) {
         snapshot.read(document::TOON_RAMP, preparation::ASSET_LIMIT)?;
     }
-    let sources = if model.behavior.is_some() {
-        preparation::scripts(&mut snapshot, &cancelled)?
-    } else {
-        BTreeMap::new()
-    };
+    let behavior = model
+        .behavior
+        .as_ref()
+        .map(|binding| {
+            let sources = preparation::scripts(&mut snapshot, &cancelled)?;
+            resonance_model_behavior::PreparedBehavior::prepare(&sources, binding, &model)
+        })
+        .transpose()?;
     let files = resonance_content::prepared::Files::from_snapshot(
         snapshot,
         cancelled,
         resonance_content::diagnostics::Diagnostics::new(true),
     )?;
     Ok(Prepared {
+        key: key.clone(),
         model: Arc::new(model),
         files: Arc::new(files),
-        sources,
+        behavior,
     })
 }
 impl AssetReader for Source {
@@ -125,15 +126,16 @@ mod tests {
         let work = tempfile::tempdir()?;
         let root = work.path().join("base");
         let modification = work.path().join("mod");
-        let owner = "meshes/monsters/torent";
-        let descriptor = format!("{owner}/model.json");
+        let owner = "models/previews/torent";
+        let descriptor = format!("{owner}/model.jsonc");
+        let key = resonance_content::model_preview::Key::new(owner)?;
         let mesh = format!("{owner}/body.glb");
         let texture = format!("{owner}/body.png");
         let motion = format!("{owner}/idle.glb");
         fs::create_dir_all(root.join(owner))?;
         fs::create_dir_all(modification.join(owner))?;
         fs::write(
-            root.join("content.json"),
+            root.join(resonance_content::library::DESCRIPTOR),
             &serde_json::to_vec(&resonance_content::library::Descriptor {
                 version: resonance_content::library::VERSION,
                 game: resonance_content::library::GAME.into(),
@@ -144,7 +146,7 @@ mod tests {
             "parts": [{"animation": 4, "attached_to": null, "additive": false,
                 "resource": 0, "mesh": mesh, "textures": [texture],
                     "materials": [], "translation": [0,0,0], "autoplay": false,
-                    "texture_animations": [], "bone_names": ["root"],
+                    "texture_animations": [],
                     "clips": [{"motion": motion, "slots":[4], "duration_seconds": 99}]}
             ]
         });
@@ -167,14 +169,21 @@ mod tests {
             .encode(&resonance_content::animation::Skeleton::single("root"))?,
         )?;
         let base = Library::open(&root, &[])?;
-        let first = capture(&base, &descriptor, || false)?;
-        assert_eq!(first.model.document.as_deref(), Some(descriptor.as_str()));
+        let first = capture(&base, &key, || false)?;
+        assert_eq!(first.key, key);
+        assert!(first.files.contains_key(&descriptor));
         assert_eq!(first.model.parts[0].scene.clips[0].duration_seconds, 1.);
         assert!(first.model.parts[0].scene.clips[0].pose_chains.is_empty());
         assert_eq!(&*first.files.read(&texture)?, b"original texture");
-        assert!(first.sources.is_empty());
+        assert!(first.behavior.is_none());
 
         definition["scale"] = 2.into();
+        definition["behavior"] = serde_json::json!({"module":"appearance", "function":"apply"});
+        let script = modification.join("scripts/appearance.sym");
+        fs::create_dir_all(script.parent().unwrap())?;
+        let source =
+            "script model; use model; pub fn apply() { model::set_translation(0.0, 0.0, 2.0); }";
+        fs::write(&script, source)?;
         fs::write(
             modification.join(&descriptor),
             serde_json::to_vec(&definition)?,
@@ -195,9 +204,26 @@ mod tests {
                 root: modification.clone(),
             }],
         )?;
-        let second = capture(&library, &descriptor, || false)?;
+        let second = capture(&library, &key, || false)?;
+        fs::write(&script, source.replace("2.0", "3.0"))?;
+        let edited = capture(&library, &key, || false)?;
+        for (prepared, height) in [(&second, 2.), (&edited, 3.)] {
+            let pose = prepared.behavior.as_ref().unwrap().evaluate(|_| false)?;
+            assert_eq!(pose.translation, Some([0., 0., height]));
+        }
         assert_eq!(second.model.scale, 2.);
         assert_eq!(second.model.parts[0].scene.clips[0].duration_seconds, 3.);
+        for (preview, frames) in [(&first, 30.), (&second, 90.)] {
+            let part = &preview.model.parts[0].scene;
+            let curves = part
+                .prepared_motion_snapshot()
+                .context("preview render curves")?;
+            let captured = part
+                .prepared_motion(0, &preview.files.read(&motion)?)
+                .unwrap();
+            assert!(Arc::ptr_eq(&curves[0], &captured));
+            assert_eq!(captured.duration_frames, frames);
+        }
         assert_eq!(
             &*second.files.read(&mesh)?,
             mesh_bytes.as_slice(),
@@ -216,11 +242,11 @@ mod tests {
             b"original texture",
             "retained preview is immutable"
         );
-        assert_eq!(capture(&base, &descriptor, || false)?.model.scale, 1.);
-        assert!(capture(&library, &descriptor, || true).is_err());
+        assert_eq!(capture(&base, &key, || false)?.model.scale, 1.);
+        assert!(capture(&library, &key, || true).is_err());
         let reads = std::cell::Cell::new(0);
         assert!(
-            capture(&library, &descriptor, || {
+            capture(&library, &key, || {
                 reads.set(reads.get() + 1);
                 reads.get() > 2
             })
@@ -228,7 +254,7 @@ mod tests {
         );
 
         fs::write(modification.join(&motion), b"invalid edited motion")?;
-        let error = match capture(&library, &descriptor, || false) {
+        let error = match capture(&library, &key, || false) {
             Ok(_) => anyhow::bail!("invalid motion reused old preview"),
             Err(error) => format!("{error:#}"),
         };
@@ -251,7 +277,7 @@ mod tests {
         files.clear();
         assert_eq!(
             sources,
-            BTreeMap::from([("model::appearance".into(), "verified".into())])
+            std::collections::BTreeMap::from([("model::appearance".into(), "verified".into())])
         );
         files.insert("scripts/model/broken.sym".into(), Arc::from(&b"\xff"[..]));
         assert!(files.script_sources().is_err());

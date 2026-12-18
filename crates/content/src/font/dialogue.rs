@@ -4,7 +4,7 @@ use super::*;
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 enum Style {
     Plain,
@@ -12,7 +12,7 @@ enum Style {
     Gold,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct Selection {
     color: [u8; 4],
@@ -21,9 +21,9 @@ struct Selection {
     bob_radians_per_tick: f32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-struct Definition {
+pub(super) struct Definition {
     font: String,
     symbols: UiTexture,
     shading: UiTexture,
@@ -93,6 +93,22 @@ impl<'de> Deserialize<'de> for DialogueArt {
 }
 
 impl DialogueArt {
+    pub const PATH: &str = "ui/dialogue.jsonc";
+
+    /// Select the same admitted metadata for CPU preparation and scene owners.
+    pub fn select<B>(
+        library: &crate::library::Library,
+        mut read: impl FnMut(&str) -> Result<B>,
+    ) -> Result<(std::sync::Arc<Self>, &BitmapFont)> {
+        read(Self::PATH)?;
+        let art = library.document_arc::<Self>(Self::PATH)?;
+        read(&art.font)?;
+        let font = library
+            .catalogue::<BitmapFont>()?
+            .get(&Key::from_entry_path(&art.font)?)?;
+        Ok((art, font))
+    }
+
     /// Capture required pixels while preserving this document's coordinates.
     pub fn prepare_images<B: AsRef<[u8]>>(
         &self,

@@ -3,6 +3,7 @@ use crate::{ScenePart, validate_asset_path};
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
+use symphonia_constants::{ActorSelector, FieldModelId};
 
 pub mod attachments;
 pub mod collision_mesh;
@@ -11,20 +12,32 @@ pub mod doors;
 pub mod settings;
 
 /// Script extension: keep an actor centred on the player while following.
-pub const ANCHORED_PLAYER_BEHAVIOR: u8 = 127;
+pub const ANCHORED_PLAYER_BEHAVIOR: u8 = symphonia_constants::ActorBehavior::AnchoredToPlayer.raw();
 /// Reserved resource range for static scenery, separate from character models.
 pub const SCENERY_RESOURCE_BASE: u32 = 0x1000_0000;
 /// Ordinary actor models embedded in a field archive, addressed by signed script IDs.
 pub const LOCAL_MODEL_RESOURCES: std::ops::Range<u32> = 0xffee_0000..0xffef_0000;
 /// Shared save-point model, addressed by the field service rather than scripts.
-pub const SAVE_POINT_RESOURCE: u32 = 0x2000_0000;
+pub const SAVE_POINT_RESOURCE: u32 = FieldModelId::SavePoint.raw();
 /// Character-specific field service animations, separate from script banks.
 pub const FIELD_SERVICE_MOTION_RESOURCE_BASE: u32 = 0x2100_0000;
 /// Shared automatic flight accessory (native col_wing resource).
-pub const COLETTE_WINGS_RESOURCE: u32 = 0x2200_0000;
+pub const COLETTE_WINGS_RESOURCE: u32 = FieldModelId::ColetteWingsId570425344.raw();
 /// Standalone script models cannot collide with automatic party model IDs.
 pub const STANDALONE_MODEL_RESOURCE_BASE: u32 = 0x2400_0000;
-#[derive(Clone, Copy)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
 #[repr(u16)]
 pub enum ServiceMotion {
     OpenDoor = 20,
@@ -44,6 +57,19 @@ impl ServiceMotion {
         Self::CastRing,
     ];
 }
+/// Select one declared clip without conflating equal source files or different slots.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceMotionBinding {
+    pub motion: String,
+    pub slot: u16,
+}
+impl ServiceMotionBinding {
+    pub fn matches(&self, clip: &crate::SceneClip) -> bool {
+        clip.motion == self.motion && clip.resource_slot == self.slot
+    }
+}
+
 /// One model part's authored material orders. Actor bodies and outlines use two parts.
 pub const MODEL_DRAW_SPAN: u32 = 1 << 16;
 
@@ -78,10 +104,10 @@ impl DrawStage {
 /// Reserved script actor ID for an authored scenery section.
 pub fn scenery_actor(section: u16) -> i32 {
     match section {
-        0 => 0xF423C,
-        10 => 0xF423D,
-        2 => 0xF423E,
-        12 => 0xF422C,
+        0 => ActorSelector::MainScenery.raw(),
+        10 => ActorSelector::SecondScenery.raw(),
+        2 => ActorSelector::ThirdScenery.raw(),
+        12 => ActorSelector::FourthScenery.raw(),
         _ => -((SCENERY_RESOURCE_BASE + u32::from(section)) as i32),
     }
 }
@@ -89,7 +115,7 @@ pub fn scenery_actor(section: u16) -> i32 {
 /// Native field treasure models: ordinary, reinforced and bag-shaped.
 pub const TREASURE_RESOURCE_BASE: u32 = 0x7fff_0100;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CollisionGroup {
     /// Surface classification and collision query mask used by field services.
     pub surface: u32,
@@ -145,10 +171,10 @@ impl CollisionGroup {
 pub struct FieldAssets {
     #[serde(skip)]
     pub joint_mappings: std::sync::Arc<BTreeMap<String, String>>,
-    pub map_id: u32,
+    pub key: document::Key,
+    pub ring_scenery: RingScenery,
+    pub battle_music: Option<crate::music::Key>,
     pub script: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     /// Repeating panorama drawn behind the field scenery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub panorama: Option<String>,
@@ -167,6 +193,9 @@ pub struct FieldAssets {
     pub texture_animations: Vec<FieldTextureAnimation>,
     #[serde(default)]
     pub actors: Vec<ActorAssets>,
+    /// Explicit native selector routing; values are current model catalogue handles.
+    #[serde(skip)]
+    pub model_bindings: BTreeMap<u32, u32>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dynamic_resources: bool,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -189,7 +218,7 @@ pub struct FieldAssets {
 }
 
 /// A literal or a live rendering setting. Actor and texture targets share these inputs.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(from = "render_value::Authored", into = "render_value::Authored")]
 pub enum RenderValue {
     Fixed(i32),
@@ -220,7 +249,7 @@ pub use texture_animation::{
     TextureMotion,
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldWater {
     pub height: f32,
     /// Minimum and maximum XY corners in field coordinates.
@@ -244,7 +273,7 @@ pub struct Door {
 }
 
 /// A soft textured ground quad, positioned from an animated actor joint.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ContactShadow<Image = String> {
     pub texture: Image,
     pub uv_size: [f32; 2],
@@ -274,6 +303,10 @@ impl<Image: AsRef<str>> ContactShadow<Image> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ActorAssets {
     pub resource: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<crate::characters::Key>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_resource: Option<u32>,
     pub parts: Vec<ScenePart>,
     pub collision: ModelCollision,
     /// Attachment geometry disabled when this field actor is created.
@@ -288,7 +321,7 @@ pub struct ModelCollision {
     pub solids: Vec<CollisionGroup>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct UnboundGeometry {
     pub resource: u32,
     /// Physical scene descriptors retain meshes, draw recipes and palette requirements.
@@ -304,7 +337,6 @@ impl FieldAssets {
             &self.effects,
         ]
         .into_iter()
-        .chain(self.messages.iter())
         .chain(self.panorama.iter())
         .chain(self.environment.textures())
         .chain(
@@ -399,9 +431,6 @@ impl FieldAssets {
                 "invalid scenery door"
             );
         }
-        if let Some(path) = &self.messages {
-            validate_asset_path(path)?;
-        }
         if let Some(path) = &self.panorama {
             validate_asset_path(path)?;
         }
@@ -478,11 +507,8 @@ impl FieldAssets {
 
 impl crate::ScenePart {
     pub fn validate(&self, available: impl Fn(&str) -> bool) -> Result<()> {
+        self.validate_definition(available)?;
         self.secondary_motion.prepare(&self.bone_names)?;
-        for clip in &self.clips {
-            self.secondary_motion
-                .validate_selection(&clip.pose_chains)?;
-        }
         ensure!(
             self.material_nodes.is_empty() || self.material_nodes.len() == self.materials.len(),
             "field material node mapping is incomplete"
@@ -494,6 +520,16 @@ impl crate::ScenePart {
                 .all(|node| usize::from(*node) < self.bone_names.len()),
             "field material node index exceeds skeleton"
         );
+        Ok(())
+    }
+
+    /// Metadata admission validates authored values without reading every GLB.
+    pub fn validate_definition(&self, available: impl Fn(&str) -> bool) -> Result<()> {
+        self.secondary_motion.validate()?;
+        for clip in &self.clips {
+            self.secondary_motion
+                .validate_selection(&clip.pose_chains)?;
+        }
         validate_asset_path(&self.mesh)?;
         ensure!(
             available(&self.mesh),
@@ -533,7 +569,18 @@ pub const RING_BEAM_RESOURCE: u32 = LOCAL_MODEL_RESOURCES.start;
 pub const RING_BOMB_RESOURCE: u32 = LOCAL_MODEL_RESOURCES.start + 12;
 
 /// Room scenery required by abilities that use local geometry.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum RingScenery {
     #[default]
     None,
@@ -542,12 +589,7 @@ pub enum RingScenery {
     Sunlight,
 }
 impl RingScenery {
-    pub fn for_field(map: u32) -> Self {
-        match map {
-            412..=415 => Self::Bomb,
-            492..=498 => Self::Bubble,
-            511..=518 => Self::Sunlight,
-            _ => Self::None,
-        }
+    pub fn is_none(&self) -> bool {
+        *self == Self::None
     }
 }

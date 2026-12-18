@@ -516,7 +516,7 @@ mod tests {
             );
         }
         let party = PartyHudInput {
-            characters: &[Character::Lloyd],
+            characters: &fixtures::party_keys(&hud, &[Character::Lloyd])?,
             queued_techniques: &[false],
             names: &[None],
         };
@@ -601,7 +601,7 @@ mod tests {
             .collect();
         hud.combat.icon_layers = vec![None];
         let party = PartyHudInput {
-            characters: &[Character::Lloyd],
+            characters: &fixtures::party_keys(&hud, &[Character::Lloyd])?,
             queued_techniques: &[false],
             names: &[Some("R%s")],
         };
@@ -628,7 +628,7 @@ mod tests {
         hud.item_notice_request(ActorId::from_index(0)?, 1, 12, &frame)?;
         assert_eq!(
             hud.party_notice_text(),
-            Some(hud.menu_data.item_text(1)?.name.as_str())
+            Some(hud.menu_data.item_ui_text(1)?.name.as_str())
         );
         hud.notice_request(ActorId::from_index(0)?, "Indignation Judgment", 12, &frame)?;
         hud.notice_request(ActorId::from_index(1)?, "Enemy action", 12, &frame)?;

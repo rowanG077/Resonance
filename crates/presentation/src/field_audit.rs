@@ -74,7 +74,7 @@ pub(super) fn begin(state: State, art: Res<Art>, mut applied: ResMut<Applied>) {
         && state
             .live
             .as_ref()
-            .is_none_or(|s| s.ready_for_field && s.map_id() == art.map);
+            .is_none_or(|s| s.ready_for_field && art.belongs_to(s));
     applied.expected = expected(&state.get().events.world, |resource| {
         art.models.get(&resource).map_or(1, Vec::len)
     });
@@ -92,10 +92,14 @@ pub(super) fn begin(state: State, art: Res<Art>, mut applied: ResMut<Applied>) {
     for (&id, actor) in state.get().events.world.field_model_actors() {
         let pose = actor.field_model_pose();
         if pose.visible() {
-            if art.has_eyes(actor.model_resource()) {
+            if actor.model_resource().is_some_and(|r| art.has_eyes(r)) {
                 applied.expected.insert(Request::Eyes(id));
             }
-            for part in art.secondary_parts(actor.model_resource()) {
+            for part in actor
+                .model_resource()
+                .into_iter()
+                .flat_map(|resource| art.secondary_parts(resource))
+            {
                 applied.expected.insert(Request::SecondaryMotion(id, part));
             }
             if pose.casts_shadow && state.get().events.world.tick >= actor.visible_from {
@@ -104,7 +108,7 @@ pub(super) fn begin(state: State, art: Res<Art>, mut applied: ResMut<Applied>) {
         }
         if pose.visible()
             && (pose.mouth.is_some() || state.get().talking.contains_key(&id))
-            && art.has_mouth(actor.model_resource())
+            && actor.model_resource().is_some_and(|r| art.has_mouth(r))
         {
             applied.expected.insert(Request::Mouth(id));
         }
@@ -154,7 +158,7 @@ fn expected(
     let mut expected = BTreeSet::new();
     for (&id, actor) in world.field_model_actors() {
         if actor.field_model_pose().visible() {
-            for part in 0..parts(actor.model_resource()).max(1) {
+            for part in 0..actor.model_resource().map_or(0, &parts).max(1) {
                 expected.extend(actor_requests(id, part, actor));
             }
         }

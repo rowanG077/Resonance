@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import subprocess
-import effect_defaults
 
 
 @lru_cache(maxsize=128)
@@ -18,7 +17,7 @@ def original_templates(raw):
         / 'target/release/resonance-import'))
     result = subprocess.run([importer, 'inspect-effect-templates'], input=raw,
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True)
-    return effect_defaults.templates(json.loads(result.stdout))
+    return json.loads(result.stdout)
 
 
 def comparable(declaration):

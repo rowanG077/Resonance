@@ -615,8 +615,8 @@ impl PreparedAttack {
                     rate.is_finite() && (0.01..=4.).contains(rate),
                     "invalid carried animation rate"
                 ),
-                AttackEvent::UseItem(item) => ensure!(*item != 0, "empty enemy item identity"),
-                AttackEvent::Voice { .. }
+                AttackEvent::UseItem(_)
+                | AttackEvent::Voice { .. }
                 | AttackEvent::DelayChainBelowProficiency { .. }
                 | AttackEvent::FaceTarget
                 | AttackEvent::Notice { .. }
@@ -2097,10 +2097,14 @@ mod tests {
             ),
             (0, AttackEvent::Braking(0.)),
         ])?;
+        let mut hasted = battle.clone();
         battle.step(movement_request())?;
         assert_eq!(battle.actors[0].position[0], 0.);
         battle.step(BattleInput::default())?;
         assert_eq!(battle.actors[0].position[0], 5.);
+        hasted.actors[0].haste = crate::ActionRate::new(100, 1);
+        hasted.step(movement_request())?;
+        assert_eq!(hasted.actors[0].position, battle.actors[0].position);
         Ok(())
     }
 

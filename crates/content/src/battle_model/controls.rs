@@ -2,7 +2,9 @@
 use serde::{Deserialize, Serialize};
 use std::num::NonZeroU16;
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct AttachmentAnimation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -19,7 +21,7 @@ impl AttachmentAnimation {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum AttachmentTextureAnimation {
     Scroll {
@@ -42,14 +44,14 @@ pub enum AttachmentTextureAnimation {
 }
 
 /// Prepared ribbon endpoints follow the explicit joint order in the document.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, symphonia_script::AssetSchema)]
 pub struct Trail {
     pub bones: Vec<u16>,
     pub material: TrailMaterial,
 }
 
 /// Blade ribbon appearance; history and visibility belong to combat.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrailMaterial {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -65,7 +67,9 @@ pub struct TrailMaterial {
     pub uv: [i16; 4],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(tag = "source", rename_all = "snake_case", deny_unknown_fields)]
 pub enum TrailTexture {
     Common {

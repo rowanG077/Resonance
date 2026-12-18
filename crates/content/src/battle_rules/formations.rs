@@ -1,293 +1,169 @@
-//! Named encounter definitions. Numeric request IDs only occur in mappings and pools.
-use crate::{battle_formation as runtime, library::Mappings};
-use anyhow::{Context, Result, ensure};
+//! Named formations retain enemy identities; slots are private to each encounter.
+use crate::{
+    battle_enemy::document::Key as EnemyKey,
+    battle_formation as runtime,
+    resources::{Key, Resource},
+};
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Formations {
-    pub mappings: Mappings,
-    pub formations: BTreeMap<String, Formation>,
-    pub pools: Vec<Pool>,
+pub type FormationKey = Key<Formation>;
+pub type PoolKey = Key<Pool>;
+impl Resource for Formation {
+    const FAMILY: &'static str = "formation";
+    const ROOT: &'static str = "battle/formations";
+    const ENTRY: &'static str = "formation.jsonc";
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.actors.iter().all(|actor| actor.count > 0),
+            "formation has an empty actor group"
+        );
+        ensure!(
+            self.actors
+                .iter()
+                .map(|actor| usize::from(actor.count))
+                .sum::<usize>()
+                <= usize::from(u8::MAX) + 1,
+            "formation exceeds actor capacity"
+        );
+        let limit = usize::from(u8::MAX) + 1;
+        if self.actors.len() + self.reserves.len() > limit {
+            let resources = self
+                .actors
+                .iter()
+                .map(|a| (&a.enemy, a.hidden_name))
+                .chain(self.reserves.iter().map(|r| (&r.enemy, r.hidden_name)))
+                .collect::<BTreeSet<_>>();
+            ensure!(
+                resources.len() <= limit,
+                "too many formation resource slots"
+            );
+        }
+        Ok(())
+    }
+}
+impl Resource for Pool {
+    const FAMILY: &'static str = "encounter-pool";
+    const ROOT: &'static str = "battle/encounter-pools";
+    const ENTRY: &'static str = "pool.jsonc";
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.choices.is_empty() && self.choices.iter().all(|choice| choice.weight > 0),
+            "empty encounter pool choice"
+        );
+        Ok(())
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Pool {
-    pub ids: Vec<u16>,
-    /// Order is significant: the same random draw must select the same request ID.
-    pub choices: Vec<runtime::WeightedFormation>,
+    /// Order is significant for the same random draw.
+    pub choices: Vec<runtime::WeightedFormation<FormationKey>>,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+impl Pool {
+    pub fn select(&self, random: u32) -> Result<FormationKey> {
+        runtime::select(&self.choices, random)
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Formation {
     pub actors: Vec<Actor>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub bonus_drops: crate::monster::BonusDrops,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reserves: Vec<Reserve>,
-    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    #[serde(
+        default = "crate::defaults::enabled",
+        skip_serializing_if = "crate::defaults::is_enabled"
+    )]
     pub play_music: bool,
-    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    #[serde(
+        default = "crate::defaults::enabled",
+        skip_serializing_if = "crate::defaults::is_enabled"
+    )]
     pub celebrate: bool,
-    #[serde(default = "yes", skip_serializing_if = "is_true")]
+    #[serde(
+        default = "crate::defaults::enabled",
+        skip_serializing_if = "crate::defaults::is_enabled"
+    )]
     pub entry_voice: bool,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub escape_restricted: bool,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Reserve {
-    pub enemy: String,
-    #[serde(default, skip_serializing_if = "is_false")]
+    pub enemy: EnemyKey,
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
 }
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Actor {
-    pub enemy: String,
+    pub enemy: EnemyKey,
     #[serde(default = "one", skip_serializing_if = "is_one")]
     pub count: u8,
-    #[serde(default, skip_serializing_if = "is_false")]
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub hidden_name: bool,
-    #[serde(default, skip_serializing_if = "zero")]
-    #[serde(rename = "statistics_variant")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::defaults::is_default",
+        rename = "statistics_variant"
+    )]
     pub variant: u8,
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub texture_variant: u8,
-    #[serde(default, skip_serializing_if = "zero")]
+    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub weapon_variant: u8,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub position: Option<[i16; 2]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
-
-fn yes() -> bool {
-    true
-}
 fn one() -> u8 {
     1
-}
-fn is_true(value: &bool) -> bool {
-    *value
-}
-fn is_false(value: &bool) -> bool {
-    !value
-}
-fn zero(value: &u8) -> bool {
-    *value == 0
 }
 fn is_one(value: &u8) -> bool {
     *value == 1
 }
-
-impl Formations {
-    pub fn from_table(
-        table: &runtime::Formations,
-        enemies: &Mappings,
-        names: &Mappings,
-    ) -> Result<Self> {
-        let mut mappings = BTreeMap::new();
-        let mut formations = BTreeMap::<String, Formation>::new();
-        for (id, row) in table.records.iter().enumerate() {
-            row.validate()?;
-            let name = |enemy: u16| -> Result<String> {
-                Ok(enemies
-                    .target(u32::from(enemy))
-                    .context("formation enemy has no name")?
-                    .to_owned())
-            };
-            let mut actors = Vec::<Actor>::new();
-            for actor in &row.actors {
-                let resource = &row.resources[usize::from(actor.resource)];
-                let entry = Actor {
-                    enemy: name(resource.enemy)?,
-                    count: 1,
-                    hidden_name: resource.hidden_name,
-                    variant: actor.variant,
-                    texture_variant: actor.texture_variant,
-                    weapon_variant: actor.weapon_variant,
-                    position: actor.position,
-                    unsupported_reason: actor.unsupported_reason.clone(),
-                };
-                if let Some(last) = actors.last_mut() {
-                    let mut single = last.clone();
-                    single.count = 1;
-                    if single == entry && last.count < u8::MAX {
-                        last.count += 1;
-                        continue;
-                    }
-                }
-                actors.push(entry);
-            }
-            let reserves = row
-                .resources
-                .iter()
-                .enumerate()
-                .filter(|(slot, _)| !row.actors.iter().any(|a| usize::from(a.resource) == *slot))
-                .map(|(_, resource)| {
-                    Ok(Reserve {
-                        enemy: name(resource.enemy)?,
-                        hidden_name: resource.hidden_name,
-                    })
-                })
-                .collect::<Result<_>>()?;
-            let definition = Formation {
-                actors,
-                reserves,
-                play_music: row.settings.play_music,
-                celebrate: row.settings.celebrate,
-                entry_voice: row.settings.entry_voice,
-                escape_restricted: row.settings.escape_restricted,
-            };
-            let owner = names.target(u32::try_from(id)?)?.to_owned();
-            if let Some(existing) = formations.get(&owner) {
-                ensure!(
-                    *existing == definition,
-                    "shared formation {owner} differs at request {id}"
-                );
-            } else {
-                formations.insert(owner.clone(), definition);
-            }
-            mappings.insert(u32::try_from(id)?, owner);
+/// Native observations number each distinct (enemy, hidden name) pair in first-use order.
+pub struct Slots<'a> {
+    pub resources: indexmap::IndexSet<(&'a EnemyKey, bool)>,
+    pub actors: Vec<(usize, &'a Actor)>,
+}
+impl Formation {
+    pub fn settings(&self) -> runtime::Settings {
+        runtime::Settings {
+            play_music: self.play_music,
+            celebrate: self.celebrate,
+            entry_voice: self.entry_voice,
+            escape_restricted: self.escape_restricted,
         }
-        let mut pools = Vec::<Pool>::new();
-        for (id, choices) in table.pools.iter().enumerate() {
-            let id = u16::try_from(id)?;
-            if let Some(pool) = pools.iter_mut().find(|pool| pool.choices == *choices) {
-                pool.ids.push(id);
-            } else {
-                pools.push(Pool {
-                    ids: vec![id],
-                    choices: choices.clone(),
-                });
-            }
-        }
-        Ok(Self {
-            mappings: Mappings::new(mappings)?,
-            formations,
-            pools,
-        })
     }
 
-    pub fn prepare(&self, enemies: &Mappings) -> Result<runtime::Formations> {
-        let names = enemies
-            .iter()
-            .map(|(id, name)| Ok((name, u16::try_from(id)?)))
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        ensure!(
-            names.len() == enemies.iter().count(),
-            "ambiguous formation enemy names"
-        );
-        let count = self
-            .mappings
-            .iter()
-            .map(|(id, _)| id)
-            .max()
-            .context("empty formation catalogue")? as usize
-            + 1;
-        ensure!(
-            count <= usize::from(u16::MAX) + 1 && count == self.mappings.iter().count(),
-            "formation mappings must cover every request ID"
-        );
-        let mut prepared = BTreeMap::new();
-        for (name, row) in &self.formations {
-            let mut resources = Vec::<runtime::Resource>::new();
-            let mut resource = |name: &str, hidden_name| -> Result<u8> {
-                let enemy = *names
-                    .get(name)
-                    .with_context(|| format!("unknown formation enemy {name}"))?;
-                let value = runtime::Resource { enemy, hidden_name };
-                let slot = match resources.iter().position(|r| r == &value) {
-                    Some(slot) => slot,
-                    None => {
-                        resources.push(value);
-                        resources.len() - 1
-                    }
-                };
-                Ok(u8::try_from(slot).context("too many formation enemy kinds")?)
-            };
-            let mut actors = Vec::new();
-            for actor in &row.actors {
-                ensure!(
-                    actor.count > 0,
-                    "formation {name} has zero actors in a group"
-                );
-                let slot = resource(&actor.enemy, actor.hidden_name)?;
-                actors.extend((0..actor.count).map(|_| runtime::Actor {
-                    resource: slot,
-                    variant: actor.variant,
-                    texture_variant: actor.texture_variant,
-                    weapon_variant: actor.weapon_variant,
-                    position: actor.position,
-                    unsupported_reason: actor.unsupported_reason.clone(),
-                }));
-            }
-            for reserve in &row.reserves {
-                resource(&reserve.enemy, reserve.hidden_name)?;
-            }
-            prepared.insert(
-                name.as_str(),
-                runtime::Formation {
-                    actors,
-                    resources,
-                    settings: runtime::Settings {
-                        play_music: row.play_music,
-                        celebrate: row.celebrate,
-                        entry_voice: row.entry_voice,
-                        escape_restricted: row.escape_restricted,
-                    },
-                },
-            );
+    /// Bind all declared resources, including reserves, before yielding the counted spawns.
+    pub fn bind<'a, S: Copy>(
+        &'a self,
+        mut slot: impl FnMut(&'a EnemyKey, bool) -> Result<S>,
+    ) -> Result<Vec<(S, &'a Actor)>> {
+        let mut spawns = Vec::with_capacity(self.actors.len());
+        for actor in &self.actors {
+            let slot = slot(&actor.enemy, actor.hidden_name)?;
+            spawns.extend(std::iter::repeat_n((slot, actor), usize::from(actor.count)));
         }
-        let records = (0..count)
-            .map(|id| {
-                let owner = self
-                    .mappings
-                    .target(id as u32)
-                    .context("missing formation mapping")?;
-                prepared
-                    .get(owner)
-                    .cloned()
-                    .with_context(|| format!("missing formation {owner}"))
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let pool_count = self
-            .pools
-            .iter()
-            .flat_map(|p| &p.ids)
-            .copied()
-            .max()
-            .map_or(0, |id| usize::from(id) + 1);
-        let mut pools = vec![None; pool_count];
-        for pool in &self.pools {
-            ensure!(
-                !pool.ids.is_empty() && !pool.choices.is_empty(),
-                "empty encounter pool"
-            );
-            ensure!(
-                pool.choices.iter().all(
-                    |choice| choice.weight > 0 && usize::from(choice.formation) < records.len()
-                ),
-                "invalid encounter pool choice"
-            );
-            for &id in &pool.ids {
-                ensure!(
-                    pools[usize::from(id)]
-                        .replace(pool.choices.clone())
-                        .is_none(),
-                    "duplicate encounter pool {id}"
-                );
-            }
+        for reserve in &self.reserves {
+            slot(&reserve.enemy, reserve.hidden_name)?;
         }
-        let pools = pools
-            .into_iter()
-            .enumerate()
-            .map(|(id, pool)| pool.with_context(|| format!("missing encounter pool {id}")))
-            .collect::<Result<_>>()?;
-        Ok(runtime::Formations { records, pools })
+        Ok(spawns)
+    }
+
+    pub fn slots(&self) -> Result<Slots<'_>> {
+        self.validate()?;
+        let mut resources = indexmap::IndexSet::new();
+        let actors = self.bind(|enemy, hidden| Ok(resources.insert_full((enemy, hidden)).0))?;
+        Ok(Slots { resources, actors })
     }
 }

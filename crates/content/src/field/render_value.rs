@@ -1,7 +1,7 @@
 //! Plain values and explicit live setting references, with no native enum wrappers.
 use super::RenderValue;
 use serde::{Deserialize, Serialize};
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub(super) enum Authored {
     Literal(i32),
@@ -12,7 +12,7 @@ pub(super) enum Authored {
     },
     Actor(Actor),
 }
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Actor {
     Scenery,

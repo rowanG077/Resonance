@@ -1,0 +1,42 @@
+{
+  "motions": {
+    "cross": {
+      "file": "battle/artes/prism-cross/cross.glb",
+      "reference": {
+        "file": "battle/party/lloyd/default/animations/idle.glb",
+        "frame": 0.0
+      }
+    }
+  },
+  "execution": {
+    "kind": "martial",
+    "duration": 48,
+    "recovery": 5,
+    "chain_at": 36,
+    "events": [
+      [0, { "pose": { "clip": "cross", "end": 24.0, "rate": 0.5, "blend": 0 } }],
+      [0, { "forward": 0.0 }],
+      [11, { "effect": "battle/effects/prism-cross/flare" }],
+      [14, { "trail": { "slot": 0, "duration": 10 } }],
+      [14, { "trail": { "slot": 1, "duration": 10 } }],
+      [17, { "sound": "audio/sounds/effects/cue-0060" }],
+      [18, {
+        "contact": {
+          "groups": [0],
+          "duration": 5,
+          "radius": 34.0,
+          "height": 36.0,
+          "shape": { "kind": "sphere" },
+          "hit": {
+            "kind": "slash",
+            "power": { "percent": 165 },
+            "arte": true,
+            "hitstun": 24,
+            "recoil": 1,
+            "effect": "battle/effects/prism-cross/spark"
+          }
+        }
+      }]
+    ]
+  }
+}

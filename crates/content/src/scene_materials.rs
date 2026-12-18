@@ -3,23 +3,23 @@
 use crate::SceneMaterial;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error};
 
-#[derive(Serialize, Deserialize)]
-struct Binding {
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub(crate) struct Binding {
     meshes: Vec<u32>,
     /// Omitted when draw order equals the corresponding mesh index.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     draw_order: Vec<u32>,
     #[serde(flatten)]
-    surface: SceneMaterial<()>,
+    surface: SceneMaterial,
 }
 
 pub fn serialize<S: Serializer>(
     materials: &[SceneMaterial],
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
-    let mut bindings: Vec<Binding> = Vec::new();
+    let mut bindings = Wire::new();
     for (mesh, material) in materials.iter().enumerate() {
-        let surface = material.clone().with_draw_order(());
+        let surface = material.clone().with_draw_order(0);
         let index = bindings
             .iter()
             .position(|binding| binding.surface == surface);
@@ -49,7 +49,7 @@ pub fn serialize<S: Serializer>(
 pub fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<SceneMaterial>, D::Error> {
-    let bindings = Vec::<Binding>::deserialize(deserializer)?;
+    let bindings = Wire::deserialize(deserializer)?;
     // Allocate from the number of declared assignments, never from an arbitrary
     // mesh index. A missing, duplicate or out-of-range assignment is an error.
     let count = bindings.iter().map(|binding| binding.meshes.len()).sum();
@@ -85,20 +85,17 @@ pub fn deserialize<'de, D: Deserializer<'de>>(
         .collect()
 }
 
+pub(crate) type Wire = Vec<Binding>;
+
 #[cfg(test)]
 mod tests {
-    use super::*;
     use serde_json::json;
 
-    #[derive(Serialize, Deserialize)]
-    struct Part {
-        #[serde(with = "super")]
-        materials: Vec<SceneMaterial>,
-    }
+    type Part = crate::ScenePart;
 
     #[test]
     fn grouped_edits_preserve_mesh_order_draw_priority_and_sampler_exceptions() {
-        let input = json!({"materials": [
+        let input = json!({"mesh":"models/example.glb","materials": [
             {"meshes":[0,2,3],"draw_order":[65539,65536,65540],"color":{"texture":1}},
             {"meshes":[1],"image":"capture","vertex_color":false,"blend":true,
              "depth_write":false,"cull":"none"},
@@ -106,6 +103,12 @@ mod tests {
              "nearest_min":true,"nearest_mag":true},"multiply":{"texture":0},"cull":"front"}
         ]});
         let part: Part = serde_json::from_value(input.clone()).unwrap();
+        let mut graph = symphonia_script::schema::Graph::default();
+        let schema = graph.register::<Part>();
+        let normalized = graph.normalize(schema, input.clone()).unwrap();
+        let admitted: Part = serde_json::from_value(normalized).unwrap();
+        assert_eq!(admitted.materials, part.materials);
+        assert_eq!(serde_json::to_value(&admitted).unwrap(), input);
         assert_eq!(
             part.materials
                 .iter()
@@ -116,7 +119,7 @@ mod tests {
         assert_eq!(serde_json::to_value(&part).unwrap(), input);
         let mut edit = input;
         edit["materials"][0]["color"]["texture"] = json!(7);
-        let changed: Part = serde_json::from_value(edit).unwrap();
+        let changed: Part = serde_json::from_value(graph.normalize(schema, edit).unwrap()).unwrap();
         for mesh in [0, 2, 3] {
             assert_eq!(changed.materials[mesh].color.as_ref().unwrap().texture, 7);
         }
@@ -129,6 +132,8 @@ mod tests {
 
     #[test]
     fn missing_duplicate_and_invalid_mesh_bindings_are_rejected() {
+        let mut graph = symphonia_script::schema::Graph::default();
+        let schema = graph.register::<Part>();
         for bindings in [
             json!([{"meshes":[]}]),
             json!([{"meshes":[0,0]}]),
@@ -137,7 +142,12 @@ mod tests {
             json!([{"meshes":[4294967295_u32]}]),
             json!([{"color":{"texture":0},"draw_order":0}]),
         ] {
-            assert!(serde_json::from_value::<Part>(json!({"materials":bindings})).is_err());
+            let input = json!({"mesh":"models/example.glb","materials":bindings});
+            assert!(serde_json::from_value::<Part>(input.clone()).is_err());
+            let admitted = graph.normalize(schema, input).and_then(|value| {
+                serde_json::from_value::<Part>(value).map_err(|error| error.to_string())
+            });
+            assert!(admitted.is_err());
         }
     }
 }
