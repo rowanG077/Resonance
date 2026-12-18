@@ -57,7 +57,8 @@ from a later mod, patch `fields/martel-chamber/puzzles/gate.sym` with a
 `gate.sym.patch` in the same relative directory.
 
 Preview the warning and impact for Shatter Chime or the four bands of
-Glass Choir with either command.
+Glass Choir with either command. Press **V** to see the crystals from
+above and **R** to reload edited models.
 
 ```sh
 ./resonance --no-default-mods --mod mods/martel-chamber --preview-effect battle/effects/martel-chamber/shatter-chime
@@ -66,7 +67,8 @@ Glass Choir with either command.
 
 The mod includes the generated models. To rebuild them, use Python 3.10+
 from the repository root. The field generator reads the teleporter sockets
-from the temple hall in your imported library.
+from the temple hall in your imported library. The arena generator also
+writes the crystal clusters and loose shards used by the boss.
 
 ```sh
 python3 tools/martel_chamber.py --assets local/all-assets

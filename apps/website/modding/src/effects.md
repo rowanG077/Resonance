@@ -33,9 +33,11 @@ Use the tick number in the window title to compare two versions.
 If you save a typo, check the terminal. A failed reload leaves the last
 loaded version available. Correct the file and press **R** again.
 
-This works best for independent sprite effects. Use a battle to check
-models, bone attachments, target movement, camera changes and hits. A
-field particle uses another format. Test it in the field where it spawns.
+The preview can mix sprites with 3D models. Try [the Glass Golem's
+crystals](shatter-chime.md#grow-a-crystal-from-the-floor) and press **V**
+to see how the facets look from above. Use a battle to check attachments
+to a fighter's bones, target movement, camera changes and hits. Test
+field particles in the field where they spawn.
 
 ## Spin the Moonlit Pass beacon
 

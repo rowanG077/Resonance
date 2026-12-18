@@ -1,4 +1,4 @@
-"""Rebuild the Glass Choir battle floor and the surrounding temple arcade."""
+"""Rebuild the Glass Choir battle arena and the Golem's glass effects."""
 
 import argparse
 import json
@@ -16,6 +16,7 @@ from martel_chamber import (
     panel,
     polar,
     round_tile,
+    shade,
     shaft,
 )
 
@@ -171,9 +172,41 @@ def arena(out):
     )
 
 
+def crystal(mesh, foot, waist, tip, radius, twist):
+    """Split each face at a different height to give the glass sharp reflections."""
+    x, y, z = waist
+    corners = [
+        polar(x, y, z + dz * radius, radius, twist + i * tau / 6)
+        for i, dz in enumerate((0.6, -0.5, 0.1, 0.8, -0.8, 0.25))
+    ]
+    # The effect supplies the color. Keep the edges bright enough to catch white.
+    for i, tint in enumerate((0x456082, 0xD5F6FF, 0x223653, 0x779FC1, 0x374463, 0xB4D3E5)):
+        a, b = corners[i - 1], corners[i]
+        cut = tuple(p + 0.08 * (q - p) for p, q in zip(a, b))
+        mesh.face([tint, 0xFFFFFF, 0xFFFFFF], a, cut, tip)
+        mesh.face([shade(tint, 1.65), tint, 0xFFFFFF], cut, b, tip)
+        mesh.face([0xFFFFFF, 0x89C4DC, 0xF5FFFF], cut, a, foot)
+        mesh.face([tint, shade(tint, 0.48), 0xE2FCFF], b, cut, foot)
+
+
+def glass(out):
+    # The bottom points sit below the arena so the roots have width at floor level.
+    cluster = Mesh("outcrop")
+    crystal(cluster, (-8, 0, -112), (6, 0, 115), (21, -5, 216), 39, 0.2)
+    crystal(cluster, (4, 3, -64), (-35, 7, 62), (-64, 15, 143), 23, 1.1)
+    crystal(cluster, (3, 0, -53), (28, -18, 38), (62, -32, 96), 21, 2.8)
+    cluster.write(out / "cluster.glb")
+    # Center the loose pieces on their pivot so they can tumble in flight.
+    shard = Mesh("shard")
+    crystal(shard, (0, 0, -65), (0, 0, 18), (4, -2, 65), 25, 0.4)
+    shard.write(out / "shard.glb")
+
+
 if __name__ == "__main__":
     args = argparse.ArgumentParser(description=__doc__)
     args.add_argument(
         "--output", type=Path, default=DEFAULT_OUTPUT, help="mod directory to write"
     )
-    arena(args.parse_args().output / ARENA)
+    root = args.parse_args().output
+    arena(root / ARENA)
+    glass(root / "battle/effects/martel-chamber/glass-choir")

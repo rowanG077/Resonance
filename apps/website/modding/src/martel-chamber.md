@@ -687,8 +687,10 @@ the two places feel connected by carrying over a few recognizable details.
 Open the [arena generator](https://github.com/rowanG077/Resonance/blob/main/tools/martel_chamber_arena.py).
 Save it next to `martel_chamber.py` if you're following along outside
 the repository. It imports the field's `Mesh`, `gallery` and `shaft`
-helpers. The following command rebuilds two GLBs and
-[arena.jsonc](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/arenas/martel-chamber/arena.jsonc).
+helpers. The following command rebuilds the two arena models,
+[arena.jsonc](https://github.com/rowanG077/Resonance/blob/main/mods/martel-chamber/battle/arenas/martel-chamber/arena.jsonc)
+and the [crystal models](shatter-chime.md#grow-a-crystal-from-the-floor)
+for the Golem's attacks.
 
 ```sh
 python3 tools/martel_chamber_arena.py --output workshop/choir-full
