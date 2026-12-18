@@ -2159,7 +2159,10 @@ fn placeholder_image() -> Image {
 }
 
 fn check_load(server: &AssetServer, id: bevy::asset::UntypedAssetId) -> Result<()> {
-    if let Some(bevy::asset::LoadState::Failed(error)) = server.get_load_state(id) {
+    if let Some((bevy::asset::LoadState::Failed(error), _, _))
+    | Some((_, _, bevy::asset::RecursiveDependencyLoadState::Failed(error))) =
+        server.get_load_states(id)
+    {
         anyhow::bail!("battle asset failed: {error}");
     }
     Ok(())

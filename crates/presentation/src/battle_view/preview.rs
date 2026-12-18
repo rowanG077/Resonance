@@ -34,7 +34,6 @@ struct Stage {
     draws: effects::Effects,
     models: model_particles::Pool,
     toon: Handle<Image>,
-    ready: bool,
     frame: BattleFrame,
     request: EffectRequest,
     tick: u32,
@@ -43,6 +42,12 @@ struct Stage {
 
 impl Source {
     fn load(&mut self, images: &mut Assets<Image>, server: &AssetServer) -> Result<Stage> {
+        // The last request is either fully loaded or superseded. Never reuse
+        // Bevy's GLB or labeled mesh handles, even after a partial failure.
+        self.meshes
+            .root
+            .remove_dir(self.revision.to_string().as_ref());
+        self.revision += 1;
         let diagnostics = Diagnostics::new(true);
         let mut files = Library::open_paths(&self.root, &self.mods)?.snapshot();
         let path = format!("{}/effect.jsonc", self.key);
@@ -77,16 +82,14 @@ impl Source {
         };
         let draws = effects::Effects::load_with(vec![render], None, diagnostics, &mut image)?;
         let toon = if lit { image(TOON_RAMP)? } else { default() };
-        // Give edited GLBs fresh Bevy handles on R, including their labeled submeshes.
         let mut models = model_particles::Pool::default();
-        let revision = self.revision + 1;
         for model in templates {
             let RenderInstances::Particles(offsets) = model.instances else {
                 anyhow::bail!("effect preview requires particle models");
             };
             let mut parts = Vec::new();
             for spec in model.parts {
-                let path = format!("{revision}/{}", spec.scene.mesh);
+                let path = format!("{}/{}", self.revision, spec.scene.mesh);
                 self.meshes
                     .root
                     .insert_asset(path.as_ref(), files.read(&spec.scene.mesh)?.to_vec());
@@ -101,10 +104,6 @@ impl Source {
             }
             models.load(model.resource, parts, offsets, model.suppressed_nodes)?;
         }
-        self.meshes
-            .root
-            .remove_dir(self.revision.to_string().as_ref());
-        self.revision = revision;
         let state = Actor::new(
             Side::Party,
             default(),
@@ -131,7 +130,6 @@ impl Source {
             draws,
             models,
             toon,
-            ready: false,
             frame,
             tick: 0,
             gap: 0,
@@ -150,6 +148,11 @@ impl Source {
 }
 
 impl Stage {
+    fn despawn(self, commands: &mut Commands) {
+        self.draws.despawn(commands);
+        self.models.despawn(commands);
+    }
+
     fn front_view(&self) -> Vec3 {
         if self.models.stats().templates > 0 {
             Vec3::new(0., 130., 3600.)
@@ -185,6 +188,7 @@ impl Stage {
 struct Player {
     source: Source,
     stage: Stage,
+    reload: Option<Stage>,
     paused: bool,
     elapsed: Duration,
     skip_delta: bool,
@@ -225,6 +229,7 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
         crate::materials::install,
         crate::install_surface_material,
         crate::anti_aliasing::AntiAliasingPlugin,
+        crate::battle::configure_publication,
     ))
     .init_resource::<GeometryMesh>()
     .insert_resource(crate::display::Display(size))
@@ -244,6 +249,7 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
         source,
         view_offset: stage.front_view(),
         stage,
+        reload: None,
         paused: false,
         elapsed: Duration::ZERO,
         skip_delta: false,
@@ -273,9 +279,42 @@ pub fn preview_effect(root: PathBuf, mods: Vec<PathBuf>, key: String) -> Result<
             ));
         },
     )
-    .add_systems(Update, play);
+    .add_systems(Update, move_camera)
+    .add_systems(PostUpdate, play.in_set(crate::battle::PublishBattle));
     ensure!(app.run() == AppExit::Success, "effect preview stopped");
     Ok(())
+}
+
+fn move_camera(
+    player: ResMut<Player>,
+    keys: Res<ButtonInput<KeyCode>>,
+    time: Res<Time>,
+    mut camera: Single<&mut Transform, With<Camera3d>>,
+) {
+    let player = player.into_inner();
+    let axis = |positive, negative| {
+        (i32::from(keys.pressed(positive)) - i32::from(keys.pressed(negative))) as f32
+    };
+    // A ground seal is nearly edge-on in the default view. Frame a full
+    // battle-sized circle from above and keep pan and zoom in screen space.
+    let offset = &mut player.view_offset;
+    if keys.just_pressed(KeyCode::KeyV) {
+        if camera.rotation == Quat::IDENTITY {
+            camera.rotation = Quat::from_rotation_x(-55_f32.to_radians());
+            *offset = Vec3::new(0., 55., 4600.);
+        } else {
+            camera.rotation = Quat::IDENTITY;
+            *offset = player.stage.front_view();
+        }
+    }
+    if !player.skip_delta {
+        let speed = time.delta_secs() * offset.z;
+        offset.x += axis(KeyCode::KeyD, KeyCode::KeyA) * speed * 0.2;
+        offset.y += axis(KeyCode::KeyW, KeyCode::KeyS) * speed * 0.2;
+        offset.z =
+            (offset.z + axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * speed).clamp(60., 8000.);
+    }
+    camera.translation = camera.rotation * *offset;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -284,7 +323,7 @@ fn play(
     keys: Res<ButtonInput<KeyCode>>,
     time: Res<Time>,
     mut window: Single<&mut Window>,
-    mut camera: Single<&mut Transform, With<Camera3d>>,
+    camera: Single<&Transform, With<Camera3d>>,
     mut commands: Commands,
     server: Res<AssetServer>,
     mut assets: AssetsForView,
@@ -302,23 +341,20 @@ fn play(
     } else {
         time.delta()
     };
-    if keys.just_pressed(KeyCode::KeyR) {
+    if player.stage.tick > 0 && keys.just_pressed(KeyCode::KeyR) {
         player.skip_delta = true;
-        match player.source.load(&mut assets.images, &server) {
-            Ok(stage) => {
-                let old = std::mem::replace(&mut player.stage, stage);
-                old.draws.despawn(&mut commands);
-                old.models.despawn(&mut commands);
-                player.elapsed = Duration::ZERO;
-                info!("Reloaded {}", player.source.key);
+        player.reload = match player.source.load(&mut assets.images, &server) {
+            Ok(stage) => Some(stage),
+            Err(error) => {
+                error!("Could not reload effect: {error:#}");
+                None
             }
-            Err(error) => error!("Could not reload effect: {error:#}"),
-        }
+        };
     }
     if keys.just_pressed(KeyCode::Space) {
         player.paused = !player.paused;
     }
-    let stage = &mut player.stage;
+    let stage = &player.stage;
     let mut next = stage.tick.max(1);
     if keys.just_pressed(KeyCode::Home) {
         next = 1;
@@ -339,29 +375,9 @@ fn play(
             next = 1;
         }
     }
-    let axis = |positive, negative| {
-        (i32::from(keys.pressed(positive)) - i32::from(keys.pressed(negative))) as f32
-    };
-    // A ground seal is nearly edge-on in the default view. Frame a full
-    // battle-sized circle from above and keep pan and zoom in screen space.
-    let offset = &mut player.view_offset;
-    if keys.just_pressed(KeyCode::KeyV) {
-        if camera.rotation == Quat::IDENTITY {
-            camera.rotation = Quat::from_rotation_x(-55_f32.to_radians());
-            *offset = Vec3::new(0., 55., 4600.);
-        } else {
-            camera.rotation = Quat::IDENTITY;
-            *offset = stage.front_view();
-        }
-    }
-    let speed = delta.as_secs_f32() * offset.z;
-    offset.x += axis(KeyCode::KeyD, KeyCode::KeyA) * speed * 0.2;
-    offset.y += axis(KeyCode::KeyW, KeyCode::KeyS) * speed * 0.2;
-    offset.z = (offset.z + axis(KeyCode::ArrowDown, KeyCode::ArrowUp) * speed).clamp(60., 8000.);
-    camera.translation = camera.rotation * *offset;
-    let result = (|| -> Result<()> {
-        if !stage.ready {
-            stage.ready = stage.models.prepare(
+    let mut publish = |stage: &mut Stage, tick, commands: &mut Commands| -> Result<bool> {
+        if stage.tick == 0 {
+            if !stage.models.prepare(
                 &mut default(),
                 &server,
                 &mut assets,
@@ -369,20 +385,19 @@ fn play(
                 &stage.toon,
                 &stage.draws.model_styles(),
                 &Diagnostics::new(true),
-            )?;
-            if !stage.ready {
-                return Ok(());
+            )? {
+                return Ok(false);
             }
+            stage.draws.prepare(
+                commands,
+                &assets.geometry_mesh.0,
+                (&mut assets.surfaces, &mut assets.images),
+                &mut sampled,
+                None,
+                &mut default(),
+            )?;
         }
-        stage.seek(next)?;
-        stage.draws.prepare(
-            &mut commands,
-            &assets.geometry_mesh.0,
-            (&mut assets.surfaces, &mut assets.images),
-            &mut sampled,
-            None,
-            &mut default(),
-        )?;
+        stage.seek(tick)?;
         let particles = stage.playing.frames();
         let order = ActorOrder {
             actors: vec![0],
@@ -393,7 +408,7 @@ fn play(
             &particles,
             &order,
             [300., 800., -200.],
-            &mut commands,
+            commands,
             &mut assets.surfaces,
         )?;
         stage.draws.apply(
@@ -402,18 +417,37 @@ fn play(
             &particles,
             &[],
             Mat3::from_quat(camera.rotation),
-            &mut commands,
+            commands,
             &order,
-        )
-    })();
-    if let Err(error) = result {
+        )?;
+        Ok(true)
+    };
+    // Keep playing the last good version until the replacement's first
+    // frame succeeds, including asynchronous GLB loading and draw setup.
+    let mut reloaded = false;
+    if let Some(mut reload) = player.reload.take() {
+        match publish(&mut reload, 1, &mut commands) {
+            Ok(false) => player.reload = Some(reload),
+            Ok(true) => {
+                std::mem::replace(&mut player.stage, reload).despawn(&mut commands);
+                player.elapsed = Duration::ZERO;
+                reloaded = true;
+                info!("Reloaded {}", player.source.key);
+            }
+            Err(error) => {
+                reload.despawn(&mut commands);
+                error!("Could not reload effect: {error:#}");
+            }
+        }
+    }
+    if !reloaded && let Err(error) = publish(&mut player.stage, next, &mut commands) {
         error!("Effect preview: {error:#}");
         exit.write(AppExit::error());
     }
     window.title = format!(
         "{} · tick {} {}  |  Space pause   ← → step   V view   ↑ ↓ zoom   WASD pan   Home replay   R reload",
         player.source.key,
-        stage.tick.saturating_sub(1),
+        player.stage.tick.saturating_sub(1),
         if player.paused { "paused" } else { "" }
     );
 }

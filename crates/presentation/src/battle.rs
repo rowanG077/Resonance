@@ -378,9 +378,9 @@ fn publish_field(owner: Option<ResMut<Owner>>) {
 }
 
 #[derive(SystemSet, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PublishBattle;
+pub(super) struct PublishBattle;
 
-fn configure_publication(app: &mut App) {
+pub(super) fn configure_publication(app: &mut App) {
     app.configure_sets(
         PostUpdate,
         PublishBattle
