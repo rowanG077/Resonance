@@ -35,9 +35,10 @@ loaded version available. Correct the file and press **R** again.
 
 The preview can mix sprites with 3D models. Try [the Glass Golem's
 crystals](shatter-chime.md#grow-a-crystal-from-the-floor) and press **V**
-to see how the facets look from above. Use a battle to check attachments
-to a fighter's bones, target movement, camera changes and hits. Test
-field particles in the field where they spawn.
+to see how the facets look from above. The viewer has no fighter model.
+Use a battle to check bone attachments and sprites that use `effect_group`,
+along with target movement, camera changes and hits. Test field particles
+in the field where they spawn.
 
 ## Spin the Moonlit Pass beacon
 

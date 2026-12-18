@@ -9,7 +9,8 @@ use resonance_battle::TechniqueId;
 use resonance_battle::WeaponSlot;
 use resonance_battle::{Difficulty, ResourceId, Sound, SpellChargeDefinition, WeaponDefinition};
 use resonance_content::{
-    battle_model, battle_profile, menu_data::MenuData, model_preview::PreviewPart,
+    battle_effect::declaration::Declaration, battle_model, battle_profile, menu_data::MenuData,
+    model_preview::PreviewPart,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -141,8 +142,19 @@ pub fn preview_effect(
     )?;
     let mut requests = battle::ActionResources::default();
     requests.effect_member(&bank, 0)?;
-    let members = &requests.effects[&resource].members;
+    let request = &requests.effects[&resource];
+    battle::effect_program::validate_owner(request, None)
+        .context("prepare effect origins for preview without a fighter")?;
+    let members = &request.members;
     let render = render::effects(resource, source, members, None, files.diagnostics())?;
+    for &member in &render.members {
+        if let Declaration::Particle { template, .. } = &source.actors[usize::from(member)] {
+            ensure!(
+                template.state.effect_group.is_none(),
+                "particle {member} uses effect_group and requires a fighter model"
+            );
+        }
+    }
     let effects = battle::effect_program::prepare(
         source,
         resource,
