@@ -16,12 +16,12 @@
       [30, {"animation_rate": 0.1}],
       [30, {"sound": "audio/sounds/effects/cue-0063"}],
       [30, {"contact": {
-        "groups": [1], "shape": {"kind": "cylinder"}, "radius": 80, "height": 95, "duration": 15,
+        "body_bone": 25, "shape": {"kind": "cylinder"}, "radius": 88, "height": 95, "duration": 15,
         "hit": {"kind": "slash", "power": {"percent": 72}, "arte": true, "hitstun": 10, "recoil": 0, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
       [50, {"sound": "audio/sounds/effects/cue-0063"}],
       [50, {"contact": {
-        "groups": [0], "shape": {"kind": "cylinder"}, "radius": 80, "height": 95, "duration": 15,
+        "body_bone": 14, "shape": {"kind": "cylinder"}, "radius": 88, "height": 95, "duration": 15,
         "hit": {"kind": "slash", "power": {"percent": 115}, "arte": true, "hitstun": 18, "recoil": 2, "effect": "battle/effects/martel-chamber/glass-hit", "guard_pressure": 2}
       }}],
       [64, {"animation_rate": 0.05}],
