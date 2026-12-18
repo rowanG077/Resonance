@@ -11,7 +11,6 @@
       [0, {"reaction_armor": 187}],
       [0, {"camera_distance": {"distance": 6100, "duration": 196}}],
       [0, {"effect": "battle/effects/martel-chamber/glass-choir"}],
-      [0, {"sound": "audio/sounds/martel-chamber/bell-low"}],
       [0, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [33, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
       [40, {"sound": "audio/sounds/martel-chamber/fracture"}],
@@ -19,7 +18,6 @@
         "body_center": {}, "shape": {"kind": "ring", "width": 250}, "radius": 235, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 98}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
-      [46, {"sound": "audio/sounds/martel-chamber/bell-mid"}],
       [46, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [79, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
       [86, {"sound": "audio/sounds/martel-chamber/fracture"}],
@@ -27,7 +25,6 @@
         "body_center": {}, "shape": {"kind": "cylinder"}, "radius": 187, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 106}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
-      [92, {"sound": "audio/sounds/martel-chamber/bell-high"}],
       [92, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [125, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
       [132, {"sound": "audio/sounds/martel-chamber/fracture"}],
@@ -35,7 +32,6 @@
         "body_center": {}, "shape": {"kind": "ring", "width": 250}, "radius": 235, "height": 205, "duration": 5,
         "hit": {"kind": "slash", "power": {"percent": 98}, "arte": true, "hitstun": 13, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
-      [138, {"sound": "audio/sounds/martel-chamber/bell-crown"}],
       [138, {"pose": {"clip": "strike", "rate": 0.1, "blend": 6}}],
       [171, {"pose": {"clip": "strike", "rate": 0.65, "blend": 0, "start": 3.0}}],
       [178, {"sound": "audio/sounds/martel-chamber/fracture"}],
