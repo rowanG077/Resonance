@@ -696,8 +696,9 @@ python3 tools/martel_chamber_arena.py --output workshop/choir-full
 
 1. `rotunda` lays down the altar medallion. It joins strips of clay
    paving to a circular border using the same braid as the bridge.
-   Keep the top near height zero. Moving the art won't move the
-   fighters' feet or change their movement limits.
+   Keep the top near height zero. The dark paving beyond the gold rim
+   gives crystals a surface to grow from when the Golem attacks near
+   the edge. Moving the art won't change the fighters' movement limits.
 2. Place twelve joints around the central platform. The angle of
    joint `i` is `2π × i / 12`. Its position and rotation put the
    center of one wall panel on the ring, looking inward.
