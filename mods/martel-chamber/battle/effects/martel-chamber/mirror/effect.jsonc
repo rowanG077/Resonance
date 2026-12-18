@@ -31,50 +31,55 @@
       "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}, "orientation": "fixed_world"}
     },
     "spire": {
-      "kind": "particle",
+      "kind": "model_particle",
+      "binding": {"slot": 0},
       "template": {
-        "lifetime": 16, "fade_from": 8, "fade": [0, 0, 0, 32],
+        "lifetime": 18, "fade_from": 10, "fade": [0, 0, 0, 30],
+        "model_ground_relative": true,
         "state": {
-          "offset": [0, 10, 0],
-          "colors": [[225, 253, 255, 245], [0, 0, 0, 0]],
-          "geometry": {"Size": {"value": [20, 38, 0], "velocity": [41, 6, 0], "acceleration": [-5, -0.7, 0]}},
-          "uv": [1, 257, 254, 254],
-          "velocity": [0, 20.5, 0],
-          "acceleration": [0, -2.5, 0]
+          "colors": [[102, 65, 21, 228], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [0.78, 0.78, 0.02], "velocity": [0, 0, 0.1444], "acceleration": [0, 0, -0.01444]}},
+          "angles": [-90, 0, 0]
         }
       },
-      "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}}
+      "visual": {"blend": "alpha", "cull_back": true}
     },
     "echo": {
-      "kind": "particle",
+      "kind": "model_particle",
+      "binding": {"slot": 1},
       "template": {
         "lifetime": 43, "fade_from": 35, "fade": [0, 0, 0, 32],
+        "model_ground_relative": true,
         "state": {
-          "offset": [0, 169, 0],
-          "colors": [[225, 253, 255, 245], [0, 0, 0, 0]],
-          "geometry": {"Size": {"value": [304, 74, 0]}},
-          "uv": [1, 257, 254, 254],
-          "angular_velocity": [0, 0, 2.4]
+          "offset": [0, 144, 0],
+          "colors": [[102, 65, 21, 228], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [0.95, 0.95, 1.65]}},
+          "angles": [-90, 0, 0],
+          "angular_velocity": [0, 3.8, 0]
         }
       },
-      "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}}
+      "visual": {"blend": "alpha", "cull_back": true}
     }
   },
   "programs": [[
     {"kind": "spawn", "particle": "mark", "birth": {"color": [255, 185, 46, 213]}},
     {"kind": "spawn", "particle": "clock", "birth": {"color": [225, 253, 255, 245]}},
-    {"kind": "spawn", "particle": "echo", "birth": {"color": [255, 168, 61, 191], "angles": [0, 0, 0]}},
-    {"kind": "spawn", "particle": "echo", "birth": {"color": [255, 168, 61, 191], "angles": [0, 0, 45]}},
-    {"kind": "spawn", "particle": "echo", "birth": {"color": [255, 168, 61, 191], "angles": [0, 0, 90]}},
-    {"kind": "spawn", "particle": "echo", "birth": {"color": [255, 168, 61, 191], "angles": [0, 0, 135]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [110, 10, 0], "angles": [0, 0, 15], "color": [255, 185, 46, 246]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [55, 10, 95], "angles": [0, 0, -15], "color": [255, 185, 46, 246]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-55, 10, 95], "angles": [0, 0, 15], "color": [255, 185, 46, 246]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-110, 10, 0], "angles": [0, 0, -15], "color": [255, 185, 46, 246]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-55, 10, -95], "angles": [0, 0, 15], "color": [255, 185, 46, 246]}},
-    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [55, 10, -95], "angles": [0, 0, -15], "color": [255, 185, 46, 246]}}
+    {"kind": "spawn", "particle": "echo", "birth": {"angles": [-42, 0, 0]}},
+    {"kind": "spawn", "particle": "echo", "birth": {"angles": [-42, 90, 0]}},
+    {"kind": "spawn", "particle": "echo", "birth": {"angles": [-42, 180, 0]}},
+    {"kind": "spawn", "particle": "echo", "birth": {"angles": [-42, 270, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [110, 0, 0], "angles": [-90, 98, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [55, 0, 95], "angles": [-90, -60, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-55, 0, 95], "angles": [-90, -71, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-110, 0, 0], "angles": [-90, 278, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [-55, 0, -95], "angles": [-90, 120, 0]}},
+    {"kind": "spawn", "particle": "spire", "at": 38, "birth": {"offset": [55, 0, -95], "angles": [-90, 109, 0]}}
   ]],
   "artwork": {
+    "models": {
+      "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/cluster.glb", "materials": [{"meshes": [0]}]}]},
+      "1": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}
+    },
     "textures": {
       "bank-0": [{
         "images": [{ "image": "battle/effects/martel-chamber/glass-choir/resonance.ktx2", "size": [512, 512] }],
