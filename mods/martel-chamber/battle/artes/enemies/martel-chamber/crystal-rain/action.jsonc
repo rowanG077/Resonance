@@ -1,7 +1,6 @@
 {
   "motions": {
     "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
-    "spin": { "file": "meshes/monsters/golem-0058/animations/motion-32.glb" },
     "strike": { "file": "meshes/monsters/golem-0058/animations/motion-30.glb" },
     "wind": { "file": "meshes/monsters/golem-0058/animations/motion-31.glb" }
   },
@@ -17,8 +16,7 @@
       [21, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
       [36, {"pose": {"clip": "wind", "rate": 0.38, "blend": 4}}],
       [42, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
-      [51, {"pose": {"clip": "spin", "rate": 0.33, "blend": 2, "repeat": true}}],
-      [70, {"pose": {"clip": "rest", "rate": 0.5, "blend": 9, "repeat": true}}]
+      [58, {"pose": {"clip": "rest", "rate": 0.5, "blend": 18, "repeat": true}}]
     ]
   }
 }

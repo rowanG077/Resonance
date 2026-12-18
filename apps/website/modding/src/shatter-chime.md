@@ -171,12 +171,12 @@ Golem's center. A player who backs away during the windup can escape.
 
 | Move | Eligible when | What to watch for |
 |---|---|---|
-| Double Cut | Gap 0–180 | A quick spin at tick 14, then an interruptible overhead blow at 35 |
+| Double Cut | Gap 0–180 | One slow spin with two sweeps, right fist first and left fist second |
 | Shatter Chime | Gap 0–215 | A slow, protected slam that hits all around the boss |
-| Prism Rush | Gap 155 or more | Light gathers, then the Golem spins through the target and turns around |
+| Prism Rush | Gap 155 or more | The Golem spins through the front line, then lowers its arms as it turns back |
 | Crystal Rain | HP 88% or less | Three delayed strikes aimed at the farthest party member |
 | Glass Choir | HP 60% or less, once | Four bands alternate between a hollow ring and a filled disk |
-| Afterimage | HP 60% or less, gap 0–200 | A dash leaves a gold trap behind, then the Golem swings back |
+| Afterimage | HP 60% or less, gap 0–200 | A harmless dash leaves a gold trap at the starting point |
 
 If only Double Cut and Shatter Chime qualify, Chime gets 30 chances
 out of 68. The first row also serves as a fallback when the target is
@@ -203,6 +203,24 @@ Restore the full list before the next exercise.
 ```text
 warden.rules.actions.rows = [cut, chime, rush, rain, choir, echo];
 ```
+
+## Make each fist hit as it passes
+
+Open `battle/artes/enemies/martel-chamber/double-cut/action.jsonc`.
+The spin clip makes one full turn in four animation frames. It starts
+at tick 20 with a four-tick blend. The first six ticks of rotation
+advance at 0.05 frames per tick. The two `animation_rate` events speed
+it up to 0.1 at tick 30 and slow it back to 0.05 at tick 64. By tick 70
+the Golem has turned once and can ease back into its resting pose.
+
+Shatter Chime checks for hits around the Golem's center. Double Cut
+follows the moving hands. On this model, `"groups": [1]` selects the
+right fist (`at01_Bone_te_R`) and `"groups": [0]` selects the left
+(`at00_Bone_te_L`). Each gets a 15-tick contact window, starting
+at ticks 30 and 50 respectively. Try guarding the first sweep and
+stepping away before the second. Prism Rush uses `"groups": [0, 1]`
+in one contact window so either fist can catch a passing fighter,
+with at most one hit per fighter.
 
 ## Turn the puzzle into an attack
 
@@ -259,8 +277,9 @@ Watch what happens to the crystal above it.
 
 Compare this with `mirror/projectile.jsonc` in the same directory.
 Afterimage uses `actor` as its origin, leaving the gold mark where
-the Golem started. The dash itself is harmless. The mark bursts at
-39 and the swing comes at 57, giving the player time to turn and guard.
+the Golem started. The mark bursts at tick 39 while the Golem is
+still moving. Step outside the mark and use the time it takes the
+Golem to turn around to counterattack.
 
 Finish by checking that a regular Golem still uses its original attacks
 and that victory in the chamber

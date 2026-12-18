@@ -1,31 +1,31 @@
 {
   "motions": {
+    "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
     "spin": { "file": "meshes/monsters/golem-0058/animations/motion-32.glb" },
-    "strike": { "file": "meshes/monsters/golem-0058/animations/motion-30.glb" },
     "wind": { "file": "meshes/monsters/golem-0058/animations/motion-31.glb" }
   },
   "execution": {
     "kind": "martial",
-    "duration": 51,
+    "duration": 90,
     "recovery": 12,
     "events": [
-      [0, {"reaction_armor": 16}],
-      [0, {"pose": {"clip": "wind", "rate": 0.45, "blend": 3}}],
+      [0, {"reaction_armor": 36}],
+      [0, {"pose": {"clip": "wind", "rate": 0.43, "blend": 6}}],
       [0, {"effect": "battle/effects/martel-chamber/gather"}],
-      [0, {"sound": "audio/sounds/martel-chamber/cut"}],
-      [13, {"pose": {"clip": "spin", "rate": 0.75, "blend": 1, "repeat": true}}],
-      [14, {"contact": {
-        "body_center": {}, "shape": {"kind": "cylinder"}, "radius": 150, "height": 205, "duration": 6,
+      [20, {"pose": {"clip": "spin", "rate": 0.05, "blend": 4}}],
+      [30, {"animation_rate": 0.1}],
+      [30, {"sound": "audio/sounds/effects/cue-0063"}],
+      [30, {"contact": {
+        "groups": [1], "shape": {"kind": "cylinder"}, "radius": 80, "height": 95, "duration": 15,
         "hit": {"kind": "slash", "power": {"percent": 72}, "arte": true, "hitstun": 10, "recoil": 0, "effect": "battle/effects/martel-chamber/glass-hit"}
       }}],
-      [20, {"pose": {"clip": "strike", "rate": 0.17, "blend": 4}}],
-      [29, {"pose": {"clip": "strike", "rate": 0.76, "blend": 1, "start": 1.5}}],
-      [33, {"sound": "audio/sounds/martel-chamber/fracture"}],
-      [35, {"contact": {
-        "body_center": {}, "shape": {"kind": "cylinder"}, "radius": 178, "height": 205, "duration": 6,
+      [50, {"sound": "audio/sounds/effects/cue-0063"}],
+      [50, {"contact": {
+        "groups": [0], "shape": {"kind": "cylinder"}, "radius": 80, "height": 95, "duration": 15,
         "hit": {"kind": "slash", "power": {"percent": 115}, "arte": true, "hitstun": 18, "recoil": 2, "effect": "battle/effects/martel-chamber/glass-hit", "guard_pressure": 2}
       }}],
-      [35, {"effect": "battle/effects/martel-chamber/wake"}]
+      [64, {"animation_rate": 0.05}],
+      [70, {"pose": {"clip": "rest", "rate": 0.5, "blend": 18, "repeat": true}}]
     ]
   }
 }
