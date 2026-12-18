@@ -32,34 +32,41 @@ def rotunda(out):
     trim.band(0, 0, -1, -1, 394, 411, (0xB28D48, 0xF5D487), 96)
     for i in range(48):
         a, b = tau * i / 48, tau * (i + 1) / 48
-        for r, s, rect, color in [
-            (410, 642, PAVING, 0xFCE7CE),
-            (642, 806, PAVING, 0xF2E0C0),
-            (806, 872, BORDER, 0xFFE6A5),
-            (872, 921, TOP, 0xEED8B0),
+        # Beyond the gold lip, continue the paving one step lower. A cast
+        # at the rim can put the outer row of glass 485 units past the edge.
+        for r, s, z, rect, light, dark in [
+            (410, 642, -1, PAVING, 0xFCE7CE, 0xFCE7CE),
+            (642, 806, -1, PAVING, 0xF2E0C0, 0xF2E0C0),
+            (806, 872, -1, BORDER, 0xFFE6A5, 0xFFE6A5),
+            (872, 921, -1, TOP, 0xEED8B0, 0xEED8B0),
+            (925, 1008, -9, BORDER, 0x695436, 0x90744B),
+            (1008, 1188, -9, PAVING, 0x766A57, 0x5E584F),
+            (1188, 1368, -9, PAVING, 0x5E584F, 0x373635),
+            (1368, 1490, -9, BLOCKS, 0x373635, 0x151619),
         ]:
             panel(
                 floor,
                 rect,
                 [
-                    polar(0, 0, -1, r, a),
-                    polar(0, 0, -1, r, b),
-                    polar(0, 0, -1, s, b),
-                    polar(0, 0, -1, s, a),
+                    polar(0, 0, z, r, a),
+                    polar(0, 0, z, r, b),
+                    polar(0, 0, z, s, b),
+                    polar(0, 0, z, s, a),
                 ],
-                color,
+                [light, light, dark, dark],
             )
-        for z in range(-604, -4, 120):
+        # The nearest arches fade out, exposing the supporting wall under the rim.
+        for z in range(-609, -9, 120):
             panel(
                 floor,
                 BLOCKS,
                 [
-                    polar(0, 0, z, 929, a),
-                    polar(0, 0, z, 929, b),
-                    polar(0, 0, z + 120, 929, b),
-                    polar(0, 0, z + 120, 929, a),
+                    polar(0, 0, z, 1490, a),
+                    polar(0, 0, z, 1490, b),
+                    polar(0, 0, z + 120, 1490, b),
+                    polar(0, 0, z + 120, 1490, a),
                 ],
-                0x756349,
+                0x41392D,
             )
     for r, s in [(639, 645), (803, 809), (870, 876)]:
         trim.band(0, 0, 0, 0, r, s, (0x433622, 0xBC9960), 96)
@@ -73,7 +80,8 @@ def rotunda(out):
         joints.append((f"bay-{i:02}", [-WALL * sin(yaw), WALL * cos(yaw), 0], yaw))
         a = yaw + pi / 2 + pi / BAYS
         b = a - tau / BAYS
-        radius = (WALL + 27) / cos(pi / BAYS)
+        # The wide view during Glass Choir can see past the outermost arch.
+        radius = (WALL + 550) / cos(pi / BAYS)
         shell.face(
             [0x060707, 0x060707, 0x182118, 0x182118],
             polar(0, 0, -640, radius, a),
