@@ -232,8 +232,8 @@ fist can swing past before the Golem reaches its target.
 ## Turn the puzzle into an attack
 
 The four bands from the pillars return in order from widest to narrowest.
-Each band lights up 42 ticks before it erupts. Try the effect from
-above with **V**.
+Each band lights up 41 ticks before the first crystals rise. Try the
+effect from above with **V**.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-choir
@@ -251,9 +251,14 @@ The bright band runs from 235 to 485 units. The other two contacts
 use a `cylinder` of radius 187. Players can read the attack by shape
 even with the sound off.
 
-The markings appear 46 ticks apart. Contacts start at 42, 88, 134 and
-180. Each wave of glass starts at the inside of the marked area and
-spreads outward. For the first ring, compare the `spire` spawns at
+The markings appear 46 ticks apart. The action requests the effect at
+tick 0. Because the effect starts one update later, effect tick 0 falls
+on action tick 1. The first crystals rise at effect tick 41, right as
+contact starts at action tick 42. The next three contacts start at
+action ticks 88, 134 and 180.
+
+Each wave of glass starts at the inside of the marked area and spreads
+outward. For the first ring, compare the `spire` spawns at
 effect ticks 41 and 43. The first eight clusters grow at radius 313,
 then the next eight rise at radius 401. Both rows stay within the
 marked band. The camera pulls back for all four strikes. Reaction
@@ -279,6 +284,12 @@ at ticks 0, 21 and 42. Open
 Zero velocity keeps the mark there as the target runs. At age 39 the
 crystal lands. With `survives_contact` and `repeat_limit` set this way,
 two characters standing together can each be hit once per crystal.
+
+A projectile runs tick 0 of its `birth` effect when it appears and
+tick 1 during the same update. In both `fall` and `mirror`, the six
+`spire` clusters start at effect tick 40. That puts them on the first
+update that can hit a fighter, when the projectile is 39 ticks old.
+
 Try interrupting the Golem as soon as the first circle appears.
 Watch what happens to the crystal above it.
 
