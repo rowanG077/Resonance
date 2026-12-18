@@ -1,15 +1,11 @@
 use std::{collections::BTreeMap, fs, path::Path};
 
-pub const SUPPLEMENT: [&str; 9] = [
+pub const FIXTURE_FILES: [&str; 5] = [
     "EV/sce_084_090.afs",
     "EV/sce_091_100.afs",
     "EV/sce_101_110.afs",
     "EV/sce_111_120.afs",
     "EV/sce_121_132.afs",
-    "MOV/as2.h4m",
-    "MOV/as3.h4m",
-    "MOV/s09.h4m",
-    "MOV/s10.h4m",
 ];
 
 pub fn image(path: &Path, disc: u8, files: &[&str]) -> std::io::Result<Vec<u8>> {
