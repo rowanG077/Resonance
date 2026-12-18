@@ -4967,6 +4967,31 @@ name = "resonance-simulation-memory"
 version = "0.7.0"
 
 [[package]]
+name = "resonance-steam-importer"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "encoding_rs",
+ "flate2",
+ "glam 0.34.1",
+ "hound",
+ "image",
+ "resonance-asset-writer",
+ "resonance-audio",
+ "resonance-content",
+ "resonance-events",
+ "resonance-importer",
+ "serde",
+ "serde_json",
+ "sha2",
+ "symphonia-constants",
+ "symphonia-script",
+ "symphonia-script-compiler",
+ "symphonia-script-vm",
+ "tempfile",
+]
+
+[[package]]
 name = "ron"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
