@@ -119,6 +119,41 @@ impl Handles {
     }
 }
 
+/// Prepare the first program and its child effects for the standalone viewer.
+pub fn preview_effect(
+    files: &resonance_content::prepared::Files,
+    source: &Arc<resonance_content::battle_effect::SourceBank>,
+) -> Result<(
+    resonance_battle::EffectBank,
+    super::RenderEffect,
+    Vec<RenderModel>,
+)> {
+    let mut handles = Handles::new(ResourceId(0));
+    let resource = handles.resource();
+    let mut models = Vec::new();
+    let bank = render::scene_bank(
+        files,
+        source,
+        resource,
+        || handles.resource(),
+        &mut models,
+        &Default::default(),
+    )?;
+    let mut requests = battle::ActionResources::default();
+    requests.effect_member(&bank, 0)?;
+    let members = &requests.effects[&resource].members;
+    let render = render::effects(resource, source, members, None, files.diagnostics())?;
+    let effects = battle::effect_program::prepare(
+        source,
+        resource,
+        members,
+        bank.models,
+        &mut |_| Ok(None),
+        files.diagnostics(),
+    )?;
+    Ok((effects, render, models))
+}
+
 struct EquipmentAttachments {
     models: Vec<RenderModel>,
     render_trails: Vec<super::RenderTrail>,

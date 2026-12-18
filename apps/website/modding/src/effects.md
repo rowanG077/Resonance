@@ -26,7 +26,7 @@ The preview shows the visual in isolation, with no audio, battle or save.
 | V | Switch between the front view and a wider view from above. Each switch resets pan and zoom. |
 | Up and Down | Zoom in and out. |
 | W, A, S, D | Pan around the origin. |
-| R | Read the mod files and textures again and restart the effect. |
+| R | Read the mod files, models and textures again and restart the effect. |
 | Esc | Close the preview. |
 
 Use the tick number in the window title to compare two versions.
