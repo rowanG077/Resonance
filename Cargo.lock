@@ -4784,17 +4784,13 @@ version = "0.7.0"
 dependencies = [
  "anyhow",
  "clap",
- "nod",
  "resonance-content",
- "resonance-game",
  "resonance-importer",
  "resonance-persistence",
- "serde",
+ "resonance-steam-importer",
  "serde_json",
  "sha2",
- "symphonia-constants",
  "tempfile",
- "toml",
 ]
 
 [[package]]
