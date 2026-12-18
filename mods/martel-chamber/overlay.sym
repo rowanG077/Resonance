@@ -85,7 +85,8 @@ pub fn patch(original: Library) -> Library {
     rush.execution = Some("battle/artes/enemies/martel-chamber/prism-rush");
     rush.weight = 80;
     rush.range = [155, 0];
-    rush.approach_range = 560;
+    // Close the gap before the first fist swings past the target.
+    rush.approach_range = 400;
 
     // Lock each mark onto the floor under the farthest opponent.
     let mut rain = cut;

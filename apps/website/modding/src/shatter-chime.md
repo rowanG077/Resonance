@@ -208,19 +208,26 @@ warden.rules.actions.rows = [cut, chime, rush, rain, choir, echo];
 
 Open `battle/artes/enemies/martel-chamber/double-cut/action.jsonc`.
 The spin clip makes one full turn in four animation frames. It starts
-at tick 20 with a four-tick blend. The first six ticks of rotation
-advance at 0.05 frames per tick. The two `animation_rate` events speed
+at tick 20 with a four-tick blend. After the blend, the clip advances
+at 0.05 frames per tick. The two `animation_rate` events speed
 it up to 0.1 at tick 30 and slow it back to 0.05 at tick 64. By tick 70
 the Golem has turned once and can ease back into its resting pose.
 
-Shatter Chime checks for hits around the Golem's center. Double Cut
-follows the moving hands. On this model, `"groups": [1]` selects the
-right fist (`at01_Bone_te_R`) and `"groups": [0]` selects the left
-(`at00_Bone_te_L`). Each gets a 15-tick contact window, starting
-at ticks 30 and 50 respectively. Try guarding the first sweep and
-stepping away before the second. Prism Rush uses `"groups": [0, 1]`
-in one contact window so either fist can catch a passing fighter,
-with at most one hit per fighter.
+Double Cut follows a curled finger inside each fist. On this model,
+`"body_bone": 25` selects the right finger (`ns_Bone_yubi02_02_R`)
+and `"body_bone": 14` selects the left (`ns_Bone_yubi02_02_L`).
+These joints sit near the middle of the clenched fists, so the inner
+edge of each sweep can catch a fighter standing close to the Golem.
+Each fist gets a 15-tick contact window, starting at ticks 30 and 50
+respectively. Try guarding the first sweep and stepping away before
+the second.
+
+Prism Rush uses `"groups": [0, 1]` to select both hand markers
+(`at00_Bone_te_L` and `at01_Bone_te_R`) in one contact window.
+Either fist can catch a passing fighter, with at most one hit per fighter.
+The Golem walks until the gap is at most 400 units before starting
+the rush. If you increase `rush.approach_range` too far, the first
+fist can swing past before the Golem reaches its target.
 
 ## Turn the puzzle into an attack
 
