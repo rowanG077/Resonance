@@ -28,8 +28,8 @@ directions. Disabling the mod while saved here returns you to the world
 map. Enabling it again restores any Glass Orb you were carrying.
 
 The Glass Golem rushes through the front line and calls down crystals on
-the farthest party member. Once its HP falls to 60%, listen for four
-rising notes. Each note lights up one of the puzzle bands on the floor.
+the farthest party member. Once its HP falls to 60%, watch the floor.
+The four puzzle colors return in turn, each followed by a wave of glass.
 The hollow rings leave room to fight at its feet. Back away or guard
 when the center fills in. Watch for a gold mark when it slips past you
 afterward. The mark bursts just before the Golem swings back.

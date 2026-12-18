@@ -162,7 +162,7 @@ Golem's center. A player who backs away during the windup can escape.
 | Shatter Chime | Gap 0–215 | A slow, protected slam that hits all around the boss |
 | Prism Rush | Gap 155 or more | Light gathers, then the Golem spins through the target and turns around |
 | Crystal Rain | HP 88% or less | Three delayed strikes aimed at the farthest party member |
-| Glass Choir | HP 60% or less, once | Four rising notes with alternating danger zones |
+| Glass Choir | HP 60% or less, once | Four bands alternate between a hollow ring and a filled disk |
 | Afterimage | HP 60% or less, gap 0–200 | A dash leaves a gold trap behind, then the Golem swings back |
 
 If only Double Cut and Shatter Chime qualify, Chime gets 30 chances
@@ -194,8 +194,8 @@ warden.rules.actions.rows = [cut, chime, rush, rain, choir, echo];
 ## Turn the puzzle into an attack
 
 The four bands from the pillars return in order from widest to narrowest.
-Each bell gives the player 42 ticks to read the floor. Try the effect
-from above with **V**.
+Each band lights up 42 ticks before it erupts. Try the effect from
+above with **V**.
 
 ```sh
 ./resonance --no-default-mods --mod workshop/choir-full --preview-effect battle/effects/martel-chamber/glass-choir
@@ -213,7 +213,7 @@ The bright band runs from 235 to 485 units. The other two contacts
 use a `cylinder` of radius 187. Players can read the attack by shape
 even with the sound off.
 
-The bells ring 46 ticks apart. Contacts start at 42, 88, 134 and 180.
+The markings appear 46 ticks apart. Contacts start at 42, 88, 134 and 180.
 Each group of `spire` particles starts one tick earlier in the effect
 to account for the delay before its first update. The camera pulls back
 for all four beats. Reaction armor ends on the last beat, leaving time
@@ -227,8 +227,8 @@ moves. Restore `Some(60)` afterward.
 
 ## Leave a trap on the floor
 
-Crystal Rain plays three bells in descending order. At ticks 0, 21
-and 42 it places a projectile at the target's feet. Open
+Crystal Rain places a projectile at the target's feet three times,
+at ticks 0, 21 and 42. Open
 `battle/projectiles/martel-chamber/fall/projectile.jsonc`.
 
 ```json
@@ -239,8 +239,8 @@ and 42 it places a projectile at the target's feet. Open
 Zero velocity keeps the mark there as the target runs. At age 39 the
 crystal lands. With `survives_contact` and `repeat_limit` set this way,
 two characters standing together can each be hit once per crystal.
-Try interrupting the Golem after the first bell. Watch what happens to
-the marks it has already placed.
+Try interrupting the Golem as soon as the first circle appears.
+Watch what happens to the crystal above it.
 
 Compare this with `mirror/projectile.jsonc` in the same directory.
 Afterimage uses `actor` as its origin, leaving the gold mark where

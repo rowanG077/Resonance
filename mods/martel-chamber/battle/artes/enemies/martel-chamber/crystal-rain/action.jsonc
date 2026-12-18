@@ -12,14 +12,11 @@
     "events": [
       [0, {"reaction_armor": 20}],
       [0, {"pose": {"clip": "strike", "rate": 0.075, "blend": 3}}],
-      [0, {"sound": "audio/sounds/martel-chamber/bell-high"}],
       [0, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
       [18, {"pose": {"clip": "strike", "rate": 0.37, "blend": 2, "start": 1.5}}],
       [21, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
-      [21, {"sound": "audio/sounds/martel-chamber/bell-mid"}],
       [36, {"pose": {"clip": "wind", "rate": 0.38, "blend": 4}}],
       [42, {"projectile": {"member": "battle/projectiles/martel-chamber/fall"}}],
-      [42, {"sound": "audio/sounds/martel-chamber/bell-low"}],
       [51, {"pose": {"clip": "spin", "rate": 0.33, "blend": 2, "repeat": true}}],
       [70, {"pose": {"clip": "rest", "rate": 0.5, "blend": 9, "repeat": true}}]
     ]
