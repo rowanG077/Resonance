@@ -1,57 +1,60 @@
-//! Figurine names and converted model variations.
-use crate::model_preview::ModelPreview;
+//! Named figurine records with lazily prepared preview models.
+use crate::model_preview::Key as PreviewKey;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-
+use std::sync::Arc;
 pub const FIGURINE_COUNT: usize = 288;
-pub const FIGURINE_VERSION: u32 = 3;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FigurineBook {
-    pub title: String,
-    pub records: Vec<Figurine>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Figurine {
-    pub version: u32,
-    pub id: u16,
-    pub name: String,
-    pub preview: ModelPreview,
-}
-impl Figurine {
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.version == FIGURINE_VERSION
-                && usize::from(self.id) < FIGURINE_COUNT
-                && !self.name.is_empty(),
-            "invalid figurine record"
-        );
-        self.preview.validate_definition()
-    }
-}
-impl FigurineBook {
-    pub fn load(files: &crate::prepared::Files) -> anyhow::Result<Self> {
-        let value = files.json(crate::menu_data::FIGURINES_PATH)?;
-        let (value, paths) =
-            crate::model_preview::document::expand_catalogue(value, |path| files.read(path))?;
-        let mut book: Self = serde_json::from_value(value)?;
-        for (record, path) in book.records.iter_mut().zip(paths) {
-            record.preview.document = Some(path);
-        }
-        Ok(book)
-    }
-
-    pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            !self.title.is_empty() && self.records.len() == FIGURINE_COUNT,
-            "incomplete figurine catalogue"
-        );
-        for (id, record) in self.records.iter().enumerate() {
-            anyhow::ensure!(usize::from(record.id) == id, "unordered figurine catalogue");
-            record.validate()?;
-        }
+pub const BINDINGS: &str = "bindings/figurines.jsonc";
+pub type Key = crate::resources::Key<Figurine>;
+impl crate::resources::Resource for Figurine {
+    const FAMILY: &'static str = "figurine";
+    const ROOT: &'static str = "figurines";
+    const ENTRY: &'static str = "figurine.jsonc";
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.name.is_empty(), "empty figurine name");
         Ok(())
     }
-    pub fn texts(&self) -> impl Iterator<Item = &str> {
-        std::iter::once(self.title.as_str()).chain(self.records.iter().map(|r| r.name.as_str()))
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Labels {
+    pub title: String,
+}
+#[derive(Debug, Clone)]
+pub struct FigurineBook {
+    pub labels: Arc<Labels>,
+    pub records: crate::resources::Catalogue<Figurine>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Figurine<P = PreviewKey> {
+    pub number: u16,
+    pub name: String,
+    pub preview: P,
+}
+impl FigurineBook {
+    pub fn load(files: &crate::prepared::Files) -> Result<Self> {
+        let labels = files.document_arc::<Labels>(crate::menu_data::FIGURINES_PATH)?;
+        ensure!(!labels.title.is_empty(), "empty figurine book title");
+        Ok(Self {
+            labels,
+            records: files.catalogue::<Figurine>()?.clone(),
+        })
     }
+}
+pub fn capture(
+    snapshot: &mut crate::library::Snapshot,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    snapshot.read(
+        crate::menu_data::FIGURINES_PATH,
+        crate::preparation::JSON_LIMIT,
+    )?;
+    let entries = snapshot.catalogue::<Figurine>()?.clone();
+    for (key, entry) in entries.iter() {
+        ensure!(!cancelled(), "figurine catalogue capture cancelled");
+        snapshot.resource(key)?;
+        snapshot.resource(&entry.preview)?;
+    }
+    Ok(())
 }

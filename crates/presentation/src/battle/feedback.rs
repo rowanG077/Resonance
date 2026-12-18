@@ -1135,7 +1135,8 @@ mod tests {
             resource: ResourceId(1),
             member: 20,
         };
-        let sound = resonance_battle::Sound::Cue(resonance_game::battle::audio::RESULT_ADVANCEMENT);
+        let sound =
+            resonance_battle::Sound::Cue(symphonia_constants::BattleCue::ResultAdvancement.raw());
         let mut feedback = Feedback::new(
             Resources {
                 result_advancement: Some(effect),

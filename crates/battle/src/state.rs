@@ -143,6 +143,7 @@ pub struct Actor {
     pub hit_stop: u8,
     /// Remaining world ticks with this actor's commands, motion, and common timers frozen.
     pub time_stop: u16,
+    pub haste: crate::ActionRate,
 }
 
 impl Actor {
@@ -185,6 +186,7 @@ impl Actor {
             effect_scale: 1.,
             hit_stop: 0,
             time_stop: 0,
+            haste: Default::default(),
         }
     }
 
@@ -1030,6 +1032,7 @@ pub(crate) struct ActorRuntime {
     pub(crate) angel_tear_armed: bool,
     pub(crate) support_target: ActorId,
     pub(crate) special_guard_pending: Option<crate::TechniqueId>,
+    pub(crate) free_arte_pending: bool,
 }
 
 impl ActorRuntime {
@@ -1102,6 +1105,7 @@ pub struct Battle {
     pub(crate) timed_hold: Option<crate::overlimit::Hold>,
     pub(crate) event_boss: Option<ActorId>,
     pub(crate) clock: BattleClock,
+    pub(crate) action_substep: Option<ActorSet>,
     paused_actors: Vec<ActorId>,
     pub(crate) hourglass_actors: ActorSet,
     pub(crate) next_action: u64,
@@ -1117,6 +1121,8 @@ pub struct EquipmentAttributes {
     pub max_hp: i32,
     pub max_tp: u16,
     pub tp_cost_reduction: bool,
+    pub free_arte_chance: u8,
+    pub combo_damage: Vec<resonance_content::menu_data::ComboDamage>,
     pub quick_escape: bool,
     pub taunt_enabled: bool,
     pub taunt_guard: bool,
@@ -1151,6 +1157,8 @@ impl EquipmentAttributes {
             max_tp,
             stats,
             tp_cost_reduction: false,
+            free_arte_chance: 0,
+            combo_damage: Vec::new(),
             quick_escape: false,
             taunt_enabled: false,
             taunt_guard: false,
@@ -1200,7 +1208,7 @@ pub struct EquipmentReplacement {
     pub actor: ActorId,
     pub attributes: EquipmentAttributes,
     pub conditions: crate::conditions::Conditions,
-    pub equipment: Option<[u16; 2]>,
+    pub equipment: Option<[Option<u16>; 2]>,
 }
 
 enum SequenceStep {
@@ -1213,6 +1221,12 @@ enum ActionTransition {
     Advance,
     Recover { remaining: u32, landed: bool },
     FinishRecovery,
+}
+
+pub(crate) enum VolleyPass {
+    All,
+    Transitions,
+    ReleasedSince(ActionId),
 }
 
 impl Battle {
@@ -1261,6 +1275,9 @@ impl Battle {
 
     pub(crate) fn action_quote(&self, actor: ActorId, key: crate::ActionKey) -> u32 {
         let action = &self.prepared.actions[key];
+        if self.runtime[actor.index()].free_arte_pending && action.normal.is_none() {
+            return 0;
+        }
         self.prepared
             .special_guard(actor)
             .filter(|&binding| binding == key && self.special_guard_learned(actor, binding))
@@ -1318,6 +1335,7 @@ impl Battle {
                         angel_tear_armed: actor.equipment.recovery.lethal.angel_tear,
                         support_target: ActorId(index as u8),
                         special_guard_pending: None,
+                        free_arte_pending: false,
                     })
                 })
                 .collect::<Result<Vec<_>>>()?,
@@ -1380,6 +1398,7 @@ impl Battle {
             timed_hold: None,
             event_boss: None,
             clock: BattleClock::Running,
+            action_substep: None,
             paused_actors: Vec::new(),
             hourglass_actors: ActorSet::default(),
             next_action: 1,
@@ -1907,7 +1926,7 @@ impl Battle {
         if self.unison.holds_world() && !self.clock.paused() {
             self.paused_actors.clear();
         } else if self.clock == BattleClock::SpellTransition {
-            self.advance_volleys(&mut cues, true)?;
+            self.advance_volleys(&mut cues, VolleyPass::Transitions)?;
         } else if self.clock.paused() {
             self.advance_timed_hold();
         } else {
@@ -1955,18 +1974,90 @@ impl Battle {
                 self.start(request, cues)?;
             }
         }
+        self.advance_action_phase(&input.controllers, cues, items)?;
+        let mut visits = [ActorSet::default(); crate::ActionRate::MAX_EXTRA];
+        for index in 0..self.actors.len() {
+            let actor = ActorId(index as u8);
+            let previous_rate = self.actors[index].haste.multiplier();
+            let extra = self.actors[index].haste.advance();
+            if extra != 0
+                && !self.paused_actors.contains(&actor)
+                && self.haste_action_eligible(actor)
+            {
+                for visit in &mut visits[..extra] {
+                    visit.insert(actor);
+                }
+            }
+            self.refresh_haste_motion(actor, previous_rate);
+        }
+        for visit in visits {
+            if visit == ActorSet::default() || self.summon_entry.active() {
+                break;
+            }
+            let paused = self.paused_actors.clone();
+            self.action_substep = Some(visit);
+            let result = self.advance_action_phase(&input.controllers, cues, items);
+            self.action_substep = None;
+            self.paused_actors = paused;
+            result?;
+        }
+        Ok(())
+    }
+
+    fn haste_action_eligible(&self, actor: ActorId) -> bool {
+        let owner = &self.actors[actor.index()];
+        if !owner.available()
+            || owner.hit_stop != 0
+            || owner.time_stop != 0
+            || self.is_captured(actor)
+            || self.unison.staged()
+        {
+            return false;
+        }
+        match &self.runtime[actor.index()].task {
+            ActorTask::Recovering {
+                after_hit: false, ..
+            } => true,
+            ActorTask::Action { sequence, .. } if !sequence.unison && !sequence.learning => {
+                match &sequence.execution {
+                    Execution::Attack(_) | Execution::Recovering { .. } => true,
+                    Execution::Casting(crate::casting::CastingRun::Running(cast)) => {
+                        cast.haste_eligible()
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    fn advance_action_phase(
+        &mut self,
+        controllers: &[crate::ControlInput],
+        cues: &mut Vec<Cue>,
+        items: &mut dyn crate::item::Provider,
+    ) -> Result<()> {
+        // Existing spells have already advanced when Haste grants an extra action visit.
+        let volleys = if self.action_substep.is_some() {
+            VolleyPass::ReleasedSince(ActionId(self.next_action))
+        } else {
+            VolleyPass::All
+        };
         let mut contacts = Contacts::default();
         let mut transitions = BTreeMap::new();
         let body_positions: Vec<_> = self.actors.iter().map(|actor| actor.position).collect();
         let mut body_steps = vec![0.; self.actors.len()];
         if let Some(models) = &mut self.models {
             models.prepare_approach_geometry(&self.actors)?;
-            models.begin_draw_movement(&self.actors, self.update + 1);
+            // All action visits share the draw origin and visibility from the start of the update.
+            if self.action_substep.is_none() {
+                models.begin_draw_movement(&self.actors, self.update + 1);
+            }
         }
         self.sample_weapon_return_hands();
         self.defer_projectile_anchors = true;
         let actor_result = self.advance_actors(
-            &input.controllers,
+            controllers,
             &mut body_steps,
             &mut contacts,
             &mut transitions,
@@ -2006,7 +2097,14 @@ impl Battle {
                 finished
             },
         );
-        self.prepare_contact_models(resolve_contacts, crate::model::UpdatePhase::PoseOnly)?;
+        self.prepare_contact_models(
+            resolve_contacts,
+            if self.action_substep.is_some() {
+                crate::model::UpdatePhase::ActionPose
+            } else {
+                crate::model::UpdatePhase::PoseOnly
+            },
+        )?;
         for cue in cues.iter_mut() {
             if let Cue::InitializedBoneEffect { request, anchor } = cue {
                 request.origin = self
@@ -2056,21 +2154,23 @@ impl Battle {
         }
         self.attach_defense_arms(defense_arm_positions);
         self.follow_hosted_participants(hosted_positions);
-        for index in 0..self.actors.len() {
-            // The hand uses the current pose at its placement before movement.
-            self.advance_weapon_flights(
-                ActorId(index as u8),
-                body_placements.get(index).copied().flatten(),
-                &mut contacts,
-                cues,
-            )?;
+        if self.action_substep.is_none() {
+            for index in 0..self.actors.len() {
+                // The hand uses the current pose at its placement before movement.
+                self.advance_weapon_flights(
+                    ActorId(index as u8),
+                    body_placements.get(index).copied().flatten(),
+                    &mut contacts,
+                    cues,
+                )?;
+            }
         }
 
         let ids: Vec<_> = self.projectiles.keys().rev().copied().collect();
         self.defer_projectile_anchors = true;
         let projectile_result: Result<()> = (|| {
             for &id in &ids {
-                if !self.projectiles[&id].pending_launch {
+                if self.action_substep.is_none() && !self.projectiles[&id].pending_launch {
                     self.visit_projectile(id, true, &mut contacts, cues)?;
                 }
             }
@@ -2087,7 +2187,14 @@ impl Battle {
             }
         }
         // Refresh placement and late requests; this update's pose clock already advanced.
-        self.prepare_contact_models(resolve_contacts, crate::model::UpdatePhase::FinishPose)?;
+        self.prepare_contact_models(
+            resolve_contacts,
+            if self.action_substep.is_some() {
+                crate::model::UpdatePhase::ActionFinish
+            } else {
+                crate::model::UpdatePhase::FinishPose
+            },
+        )?;
         let launches: Vec<_> = self
             .projectiles
             .iter()
@@ -2135,7 +2242,7 @@ impl Battle {
         }
         self.advance_action_weapons(cues)?;
         if resolve_contacts {
-            self.advance_volleys(cues, false)?;
+            self.advance_volleys(cues, volleys)?;
         }
         self.release_hosted_participants(cues)?;
         Ok(())
@@ -2268,17 +2375,16 @@ impl Battle {
     }
 
     /// Volleys run after contacts in release order, independently of their casters.
-    pub(crate) fn advance_volleys(
-        &mut self,
-        cues: &mut Vec<Cue>,
-        transitions_only: bool,
-    ) -> Result<()> {
+    pub(crate) fn advance_volleys(&mut self, cues: &mut Vec<Cue>, pass: VolleyPass) -> Result<()> {
         let first_projectile = ProjectileId(self.next_projectile);
         let ids: Vec<_> = self
             .volleys
             .iter()
-            .filter(|(_, volley)| !transitions_only || volley.transitioning())
-            .map(|(&id, _)| id)
+            .filter_map(|(&id, volley)| match pass {
+                VolleyPass::All => Some(id),
+                VolleyPass::Transitions => volley.transitioning().then_some(id),
+                VolleyPass::ReleasedSince(first) => (id >= first).then_some(id),
+            })
             .collect();
         for id in ids {
             let mut volley = self.volleys.remove(&id).unwrap();
@@ -2344,6 +2450,12 @@ impl Battle {
                 break;
             }
             let actor = ActorId(index as u8);
+            if self.action_substep.is_some_and(|selected| {
+                !selected.contains(actor) || !self.haste_action_eligible(actor)
+            }) {
+                self.paused_actors.push(actor);
+                continue;
+            }
             let before = self.actors[index].position;
             if self.actors[index].hit_stop != 0 || self.actors[index].time_stop != 0 {
                 self.paused_actors.push(actor);
@@ -2447,7 +2559,11 @@ impl Battle {
             "battle movement overflow"
         );
         owner.movement.validate()?;
-        self.advance_actor_common_after_action(index, action_advanced, cues)?;
+        if self.action_substep.is_none() {
+            self.advance_actor_common_after_action(index, action_advanced, cues)?;
+        } else {
+            self.advance_enemy_behavior(index, action_advanced)?;
+        }
         Ok(step)
     }
 
@@ -2464,7 +2580,10 @@ impl Battle {
         let index = actor.index();
         self.advance_enemy_victory(actor, cues);
         let already_stopping = self.actors[index].movement.locomotion == crate::Locomotion::Stop;
-        if self.phase() == crate::BattlePhase::Combat && self.actors[index].hit_stop == 0 {
+        if self.action_substep.is_none()
+            && self.phase() == crate::BattlePhase::Combat
+            && self.actors[index].hit_stop == 0
+        {
             self.advance_enemy_transformation(index)?;
         }
         let mut next = None;
@@ -2478,7 +2597,7 @@ impl Battle {
             .action()
             .is_some_and(|(_, sequence)| sequence.unison)
             || self.unison.owns_commands(actor);
-        if !unison {
+        if !unison && self.action_substep.is_none() {
             if matches!(self.runtime[index].task, ActorTask::EnteringGuard)
                 && self.actors[index].hit_stop == 0
             {
@@ -2512,7 +2631,7 @@ impl Battle {
             }
             self.advance_ai(actor, cues)?;
         }
-        if self.advance_enemy_departure(actor, cues)? {
+        if self.action_substep.is_none() && self.advance_enemy_departure(actor, cues)? {
             return Ok(None);
         }
         let player_ground_approach = self.player_ground_approach(index);
@@ -2610,7 +2729,7 @@ impl Battle {
             if linked_normal {
                 return sequence.age == 0;
             }
-            sequence.started_at == self.update
+            sequence.at_admission(self.update)
                 && !self.enemy_physical_arte(actor, sequence.action)
                 && !(self.actors[index].side == Side::Party && self.actors[index].airborne())
                 && matches!(
@@ -2858,7 +2977,7 @@ impl Battle {
             return Ok(SequenceStep::Finished);
         }
         let index = sequence.actor.index();
-        if actor_action && sequence.started_at != self.update {
+        if actor_action && self.action_substep.is_none() && !sequence.at_admission(self.update) {
             self.sample_action_combo(sequence);
         }
         if actor_action && self.actors[index].hit_stop != 0 {
@@ -2876,9 +2995,13 @@ impl Battle {
             )
         {
             // A linked attack is selected one update before it plays its opening pose.
-            let cost = self.action_quote(sequence.actor, sequence.action);
+            let cost = self.action_quote(sequence.actor, sequence.tp_action);
             let owner = &mut self.actors[index];
-            owner.tp = u32::from(owner.tp).saturating_sub(cost) as u16;
+            let paid = cost.min(u32::from(owner.tp));
+            owner.tp -= paid as u16;
+            if sequence.definition.normal.is_none() {
+                self.settle_arte_payment(sequence.actor, paid);
+            }
         }
         let landing_combo_visit = sequence.in_normal_landing_window();
         if let Execution::Recovering { remaining } = &mut sequence.execution {
@@ -3325,13 +3448,14 @@ impl Battle {
                 learning = true;
             } else {
                 ensure!(
-                    self.action_quote(request.actor, action)
+                    self.action_quote(request.actor, request.action)
                         <= u32::from(self.actors[request.actor.index()].tp),
                     "admitted action exceeds available TP"
                 );
             }
         }
         let (id, mut sequence) = self.allocate_sequence(action, request.actor, request.target)?;
+        sequence.tp_action = request.action;
         if action == selected
             && let Some(definition) = variation
         {
@@ -3688,8 +3812,8 @@ impl Battle {
         #[cfg(any(test, feature = "test-support"))]
         let input_key = crate::random_inputs::Key {
             clock: self.ledger.elapsed_ticks,
-            owner: owner,
-            target: target,
+            owner,
+            target,
             action: action.0,
             contact: crate::random_inputs::Contact::Projectile(id.0),
         };

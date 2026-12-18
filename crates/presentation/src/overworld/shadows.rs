@@ -16,14 +16,14 @@ const NOISHE: Model = Model::Actor(WorldActorId::Noishe.raw());
 pub(super) struct Anchor;
 
 pub(super) fn is_anchor(model: Model, flight: Option<usize>) -> bool {
-    matches!(model, Model::Actor(1..=9) | SHIP) || (model == RHEAIRD && flight == Some(0))
+    matches!(model, Model::Character(_, false) | SHIP) || (model == RHEAIRD && flight == Some(0))
 }
 
 pub(super) fn casts(instance: &Instance) -> bool {
     instance.enemy.is_some()
         || matches!(
             instance.model,
-            Model::Actor(1..=9 | 204..=212) | RHEAIRD | SHIP | NOISHE | TREASURE
+            Model::Character(..) | RHEAIRD | SHIP | NOISHE | TREASURE
         )
 }
 
@@ -39,7 +39,8 @@ pub(super) fn update_range(
     let position = if instance.model == TREASURE {
         instance
             .landmark
-            .and_then(|id| scene.landmarks.get(&id).copied())
+            .as_ref()
+            .and_then(|id| scene.landmarks.get(id).copied())
     } else {
         instance
             .enemy
@@ -99,12 +100,16 @@ fn setup(mut commands: Commands, mut images: ResMut<Assets<Image>>) {
     ));
 }
 
+type ShadowAnchors<'w, 's> = Query<
+    'w,
+    's,
+    (&'static Instance, &'static Transform, &'static Visibility),
+    (With<Anchor>, Without<crate::native::ShadowCamera>),
+>;
+
 fn follow(
     owner: State,
-    anchors: Query<
-        (&Instance, &Transform, &Visibility),
-        (With<Anchor>, Without<crate::native::ShadowCamera>),
-    >,
+    anchors: ShadowAnchors<'_, '_>,
     field: Query<
         &Camera,
         (
@@ -119,7 +124,7 @@ fn follow(
     };
     let anchor = owner.get().and_then(|scene| {
         let model = match scene.session.travel.displayed_mount() {
-            Mount::Foot | Mount::Noishe => Model::Actor(scene.leader()),
+            Mount::Foot | Mount::Noishe => Model::Character(scene.leader().clone(), false),
             Mount::Rheairds => RHEAIRD,
             Mount::Ship => SHIP,
         };

@@ -1,44 +1,15 @@
 //! Shared song recordings, captured once with their effective mod-selected files.
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_audio::recording::{Player, Prepared};
+use resonance_audio::stream::{StreamIdentity, StreamReader};
 use resonance_content::{library::Snapshot, music};
 use std::{
     collections::BTreeMap,
-    fs::{File, Metadata},
     sync::{Arc, Weak},
-    time::SystemTime,
 };
 
-#[derive(PartialEq, Eq)]
-struct Identity {
-    length: u64,
-    modified: SystemTime,
-    created: Option<SystemTime>,
-    #[cfg(unix)]
-    file: (u64, u64),
-}
-
-impl Identity {
-    fn new(metadata: &Metadata) -> Option<Self> {
-        #[cfg(unix)]
-        use std::os::unix::fs::MetadataExt;
-        let created = metadata.created().ok();
-        #[cfg(not(unix))]
-        if created.is_none() {
-            return None;
-        }
-        Some(Self {
-            length: metadata.len(),
-            modified: metadata.modified().ok()?,
-            created,
-            #[cfg(unix)]
-            file: (metadata.dev(), metadata.ino()),
-        })
-    }
-}
-
 struct Entry {
-    identity: Identity,
+    identity: StreamIdentity,
     tables: Arc<[u8]>,
     recording: Weak<Recording>,
 }
@@ -55,7 +26,7 @@ impl Cache {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Recording>> {
         let file = music::capture(snapshot, path, cancelled)?;
-        let identity = Identity::new(&file.metadata()?);
+        let identity = file.identity()?;
         let tables = snapshot.read(resonance_audio::effect::recipe::TABLES, 4 * 1024 * 1024)?;
         self.0.retain(|_, entry| entry.recording.strong_count() > 0);
         if let Some(entry) = self.0.get(path)
@@ -123,12 +94,12 @@ impl Recording {
     }
 
     fn prepare(
-        captured: File,
+        captured: StreamReader,
         tables: &[u8],
         path: &str,
         cancelled: &impl Fn() -> bool,
     ) -> Result<Arc<Self>> {
-        let main = Prepared::new(captured).with_context(|| format!("music FLAC {path}"))?;
+        let main = Prepared::from_source(captured).with_context(|| format!("music FLAC {path}"))?;
         // Baking removes the synthesizer that used to apply this curve. Keep
         // the user's music slider on the same scale as the live effect mixer.
         #[derive(serde::Deserialize)]

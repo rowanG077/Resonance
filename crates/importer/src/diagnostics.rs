@@ -1,7 +1,7 @@
 //! Isolated native-source observations for the external replay tools.
 use crate::{
-    battle_effect_recipes::NativeBank, battle_enemy_media, battle_party_mappings,
-    battle_party_model, character_models, dol, world_gpl, world_motion,
+    battle_effect_recipes::NativeBank, battle_enemy_media, battle_party_mappings, character_models,
+    dol, world_gpl, world_motion,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{animation::Motion, battle_effect::declaration::Declaration};
@@ -18,7 +18,11 @@ pub fn inspect_effect_templates(bytes: &[u8]) -> Result<serde_json::Value> {
                 })
         })
         .collect::<Vec<_>>();
-    Ok(serde_json::from_slice(&serde_json::to_vec(&declarations)?)?)
+    let mut graph = symphonia_script::schema::Graph::default();
+    let schema = graph.register::<Vec<Declaration>>();
+    graph
+        .normalize(schema, serde_json::to_value(declarations)?)
+        .map_err(anyhow::Error::msg)
 }
 
 /// Bind an observed enemy-package motion to its native receiving party body.
@@ -45,10 +49,10 @@ pub fn bind_fixture_motion(
     ensure!(field < 0x160, "fixture clip exceeds package motion table");
     let source = battle_enemy_media::member(&bytes, field)?.context("fixture motion absent")?;
     let offset = dol::u32(&bytes, field)? as usize;
-    let native = battle_party_model::expanded_motion(source)?;
+    let native = world_motion::expand(source)?;
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let declared = battle_party_mappings::source_name(&exe, 0x801f_ace4, character, costume)?;
-    let body_path = battle_party_mappings::native_path(&root.join("disc1/files"), &declared)?
+    let body_path = crate::native_archive::path(&root.join("disc1/files"), &declared)?
         .context("fixture party body absent")?;
     let body = character_models::party_body(root, character, costume)?;
     let (paths, alpha, _) = character_models::texture_paths(

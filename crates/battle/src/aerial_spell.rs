@@ -54,10 +54,7 @@ impl Battle {
         if u32::from(self.actors[index].tp) < quote {
             return Ok(false);
         }
-        let (cost, lucky) = crate::tp::commit_spell_cost(&self.actors[index], quote, || {
-            self.random.next_u16() % 100
-        });
-        self.actors[index].tp -= cost as u16;
+        let lucky = self.pay_spell_cost(actor, quote);
         self.record_immediate_spell_use(actor, action)?;
         if lucky {
             let owner = &self.actors[index];

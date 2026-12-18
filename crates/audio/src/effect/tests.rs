@@ -103,13 +103,13 @@ fn shared_programs_expand_current_code_and_reject_conflicting_sample_bindings() 
     let tables: Arc<[u8]> = serde_json::to_vec(&tables)?.into();
     let shared = json!({"instructions":[{"operation":"start_sample","sample":2},{"operation":"end"}],
         "samples":{"2":{"path":"shared.flac"}}});
-    let definition = json!({"kind":"synthesized","programs":{"1":"audio/programs/bell.json"},
+    let definition = json!({"kind":"synthesized","programs":{"1":"audio/effects/programs/bell/program.jsonc"},
         "voices":[{"group":3,"notes":[{"program":1}]}]});
     let expand = |definition: serde_json::Value, shared: serde_json::Value| -> Result<Program> {
         let definition: Definition = serde_json::from_value(definition)?;
         let shared: Arc<[u8]> = serde_json::to_vec(&shared)?.into();
         definition.into_program(&mut |path, _| match path {
-            "audio/programs/bell.json" => Ok(Arc::clone(&shared)),
+            "audio/effects/programs/bell/program.jsonc" => Ok(Arc::clone(&shared)),
             recipe::TABLES => Ok(Arc::clone(&tables)),
             _ => anyhow::bail!("missing shared program {path}"),
         })
@@ -139,10 +139,10 @@ fn shared_programs_expand_current_code_and_reject_conflicting_sample_bindings() 
             .contains("conflicting sample 2")
     );
     let mut missing = definition.clone();
-    missing["programs"]["1"] = "missing.json".into();
+    missing["programs"]["1"] = "audio/effects/programs/missing/program.jsonc".into();
     assert!(expand(missing, shared.clone()).is_err());
     let mut recursive = shared.clone();
-    recursive["instructions"] = "another-program.json".into();
+    recursive["instructions"] = "audio/effects/programs/another/program.jsonc".into();
     assert!(expand(definition.clone(), recursive).is_err());
     let mut malformed = shared;
     malformed["instructions"][0] = json!({"operation":"not-an-instruction"});

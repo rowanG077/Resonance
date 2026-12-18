@@ -20,13 +20,20 @@ pub(super) fn write(root: &Path, path: &str, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Republish a whole document as granular owners, so a mod can override one.
-fn granular(root: &Path, path: &str) -> Result<()> {
-    let whole = root.join(path);
-    let document = serde_json::from_slice(&fs::read(&whole)?)?;
-    fs::remove_file(whole)?;
-    resonance_content::authoring::publish(root, path, &document)?;
-    Ok(())
+pub(super) fn music_key() -> resonance_content::music::Key {
+    resonance_content::music::Key::new("audio/music/test-song").unwrap()
+}
+
+pub(super) fn sound_key(id: u32) -> resonance_content::sound::Key {
+    resonance_content::sound::Key::new(match id {
+        3 => "audio/sounds/test-cue",
+        65543 => "audio/sounds/archive-a",
+        131079 => "audio/sounds/archive-b",
+        42 => "audio/sounds/skit-arrival",
+        43 => "audio/sounds/skit-pause",
+        _ => panic!("unknown fixture selector"),
+    })
+    .unwrap()
 }
 
 pub(super) fn fixture() -> Result<tempfile::TempDir> {
@@ -55,43 +62,51 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
             serde_json::to_value(&program.tables)?,
         ),
         (
-            "content.json",
+            resonance_content::library::DESCRIPTOR,
             serde_json::to_value(resonance_content::library::Descriptor {
                 version: resonance_content::library::VERSION,
                 game: resonance_content::library::GAME.into(),
             })?,
         ),
-        ("fields/mappings.json", json!({"330":"iselia"})),
+        ("bindings/fields.jsonc", json!({"330":"fields/iselia"})),
         (
-            "fields/iselia/field.json",
+            "fields/iselia/field.jsonc",
             json!({
-                "script":"fields/iselia/scenario.ssb", "messages":"fields/iselia/messages.json",
-                "scene":"fields/iselia/scene.json", "collision":"fields/iselia/collision.json",
-                "actors":"fields/iselia/actors.json", "audio":{
-                    "music":[7], "effects":[3],
-                    "speech":[{"ids":[65543],"sample_rate":32028},{"ids":[131079]}]
+                "script":"fields/iselia/scenario.sym",
+                "scene":"fields/iselia/scene.jsonc", "collision":"fields/iselia/collision.jsonc",
+                "actors":"fields/iselia/actors.jsonc", "audio":{
+                    "music":["audio/music/test-song"], "effects":["audio/sounds/test-cue"],
+                    "speech":[{"ids":["audio/sounds/archive-a"],"sample_rate":32028},{"ids":["audio/sounds/archive-b"]}]
                 }, "movies":[]
             }),
         ),
-        ("audio/music/mappings.json", json!({"7":"test-song.flac"})),
+        (document::MUSIC, json!({"7":"audio/music/test-song"})),
         (
-            "audio/mappings.json",
-            serde_json::to_value(
-                std::iter::once(3)
-                    .chain(resonance_content::field_audio::FOOTSTEP_EFFECTS)
-                    .map(|id| (id, "effects/test-cue.json"))
-                    .collect::<BTreeMap<_, _>>(),
-            )?,
+            "audio/music/test-song/music.jsonc",
+            json!({"file":"audio/music/test-song.flac"}),
+        ),
+        (document::EFFECTS, json!({"3":"audio/sounds/test-cue"})),
+        (
+            "audio/sounds/test-cue/sound.jsonc",
+            json!({"kind":"effect","file":"audio/sounds/test-cue/recipe.jsonc"}),
         ),
         (
-            "audio/effects/test-cue.json",
+            "audio/sounds/archive-a/sound.jsonc",
+            json!({"kind":"voice","source":"audio/speech/archive-a/line.flac"}),
+        ),
+        (
+            "audio/sounds/archive-b/sound.jsonc",
+            json!({"kind":"voice","source":"audio/speech/archive-b/line.flac"}),
+        ),
+        (
+            "audio/sounds/test-cue/recipe.jsonc",
             serde_json::to_value(resonance_audio::effect::Definition::Synthesized(
                 resonance_audio::effect::Recipe::from_program(&program)?,
             ))?,
         ),
         (
             document::SPEECH,
-            json!({"7":"archive-a/line.flac", "65543":"archive-a/line.flac", "131079":"archive-b/line.flac"}),
+            json!({"65543":"audio/sounds/archive-a", "131079":"audio/sounds/archive-b"}),
         ),
         (
             resonance_content::field_audio::mix::PATH,
@@ -100,7 +115,6 @@ pub(super) fn fixture() -> Result<tempfile::TempDir> {
                     "field":{"coloration":0.5,"mix":0.5,"decay_seconds":1.,"damping":0.5,"predelay_seconds":0.},
                     "battle":{"coloration":0.5,"mix":0.5,"decay_seconds":2.,"damping":0.5,"predelay_seconds":0.}
                 },
-                "music_reverbs":{"keep_current":[0,1,2,3,4,5,6,7]},
                 "field_reverbs":{"auxiliary_a":"field","auxiliary_b":"field"},
                 "battle_reverbs":{"auxiliary_a":"battle","auxiliary_b":"field"},
                 "voice_gains":(0..128).map(|value| value as f32 / 127.).collect::<Vec<_>>()
@@ -142,20 +156,23 @@ impl Cache {
         cancelled: impl Fn() -> bool,
     ) -> Result<Arc<Assets>> {
         ensure!(!cancelled(), "audio preparation cancelled");
-        let field: resonance_content::field::document::Definition =
-            snapshot.json(path, resonance_content::preparation::JSON_LIMIT)?;
+        let key = resonance_content::field::document::Key::new(
+            path.strip_suffix("/field.jsonc")
+                .context("field entry path")?,
+        )?;
+        let field = resonance_content::field::document::Definition::read(snapshot, &key)?;
         self.capture_named(&field.audio, snapshot, diagnostics, cancelled)
     }
 }
 
 pub(super) fn read_choices(root: &Path) -> Result<document::Definition> {
     let field: resonance_content::field::document::Definition =
-        serde_json::from_slice(&fs::read(root.join("fields/iselia/field.json"))?)?;
+        serde_json::from_slice(&fs::read(root.join("fields/iselia/field.jsonc"))?)?;
     Ok(field.audio)
 }
 
 pub(super) fn write_choices(root: &Path, audio: &document::Definition) -> Result<()> {
-    let path = root.join("fields/iselia/field.json");
+    let path = root.join("fields/iselia/field.jsonc");
     let mut field: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
     field["audio"] = serde_json::to_value(audio)?;
     fs::write(path, serde_json::to_vec(&field)?)?;
@@ -167,7 +184,7 @@ fn inline_speech_edits_change_only_selected_clocks_and_reject_ambiguity() -> Res
     let root = fixture()?;
     let mut choices = document::Definition {
         speech: vec![document::Speech {
-            ids: [65543, 131079].into(),
+            ids: [sound_key(65543), sound_key(131079)].into(),
             sample_rate: Some(24000),
         }],
         ..Default::default()
@@ -177,48 +194,58 @@ fn inline_speech_edits_change_only_selected_clocks_and_reject_ambiguity() -> Res
     let mut pinned = library.snapshot();
     let mut cache = Cache::default();
     let before = cache.capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut pinned,
         Diagnostics::new(true),
         || false,
     )?;
-    assert!(before.recordings.is_empty());
-    assert_eq!(
-        before.sounds.len(),
-        resonance_content::field_audio::FOOTSTEP_EFFECTS.len()
+    assert!(before.named_recordings.is_empty());
+    assert!(
+        before
+            .named_sounds
+            .values()
+            .all(|source| source.effect().is_none())
     );
     assert_eq!(
-        before.voices.keys().copied().collect::<Vec<_>>(),
-        [65543, 131079]
+        before.named_sounds.keys().cloned().collect::<Vec<_>>(),
+        [sound_key(65543), sound_key(131079)]
     );
-    assert!(before.voices.values().all(|voice| voice.rate == 24000));
+    assert!(
+        before
+            .named_sounds
+            .values()
+            .all(|source| source.clip().is_some_and(|voice| voice.rate == 24000))
+    );
     choices.speech = vec![document::Speech {
-        ids: [131079].into(),
+        ids: [sound_key(131079)].into(),
         sample_rate: None,
     }];
     write_choices(root.path(), &choices)?;
     let after = cache.capture_test_field(
-        "fields/iselia/field.json",
-        &mut library.snapshot(),
+        "fields/iselia/field.jsonc",
+        &mut Library::open(root.path(), &[])?.snapshot(),
         Diagnostics::new(true),
         || false,
     )?;
-    assert_eq!(after.voices.keys().copied().collect::<Vec<_>>(), [131079]);
-    assert_eq!(after.voices[&131079].rate, RATE);
+    assert_eq!(
+        after.named_sounds.keys().cloned().collect::<Vec<_>>(),
+        [sound_key(131079)]
+    );
+    assert_eq!(after.native_voice(131079)?.rate, RATE);
     assert_eq!(
         cache
             .capture_test_field(
-                "fields/iselia/field.json",
+                "fields/iselia/field.jsonc",
                 &mut pinned,
                 Diagnostics::new(true),
                 || false
             )?
-            .voices[&131079]
+            .native_voice(131079)?
             .rate,
         24000
     );
     choices.speech.push(document::Speech {
-        ids: [131079].into(),
+        ids: [sound_key(131079)].into(),
         sample_rate: Some(32028),
     });
     assert!(
@@ -240,23 +267,21 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_flac() -> Result<(
     let root = fixture()?;
     write(
         root.path(),
-        document::SPEECH,
+        "audio/sounds/archive-a/sound.jsonc",
         &serde_json::to_vec(&json!({
-            "65543":{"name":"archive-a/pause", "silence":{"frames":64000,"sample_rate":32000,"channels":1}},
-            "131079":"archive-b/line.flac"
+            "kind":"voice","source":{"silence":{"frames":64000,"sample_rate":32000,"channels":1}}
         }))?,
     )?;
-    granular(root.path(), document::SPEECH)?;
     fs::remove_file(root.path().join("audio/speech/archive-a/line.flac"))?;
     let diagnostics = Diagnostics::default();
     let base = Library::open(root.path(), &[])?;
     let assets = Cache::default().capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut base.snapshot(),
         diagnostics.clone(),
         || false,
     )?;
-    let pause = &assets.voices[&65543];
+    let pause = assets.native_voice(65543)?;
     assert!(pause.bytes.is_empty());
     assert_eq!((pause.sample_count(), pause.rate), (64000, 32028));
     assert_eq!(pause.sample(63999, 1, [1.; 2]), Some([0.; 2]));
@@ -266,8 +291,8 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_flac() -> Result<(
     let dub = tempfile::tempdir()?;
     write(
         dub.path(),
-        "audio/speech/mappings/65543.json",
-        br#""dub.flac""#,
+        "audio/sounds/archive-a/sound.jsonc",
+        br#"{"kind":"voice","source":"audio/speech/dub.flac"}"#,
     )?;
     write(
         dub.path(),
@@ -282,39 +307,39 @@ fn silent_speech_keeps_timing_and_a_mod_can_replace_it_with_a_flac() -> Result<(
         }],
     )?;
     let assets = Cache::default().capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut modified.snapshot(),
         diagnostics.clone(),
         || false,
     )?;
-    assert_eq!(assets.voices[&65543].sample_count(), 8);
-    assert_eq!(assets.voices[&65543].value(0), 12000);
-    assert_eq!(assets.voices[&65543].rate, 32028);
-    assert_eq!(assets.voices[&131079].value(0), 6000);
+    assert_eq!(assets.native_voice(65543)?.sample_count(), 8);
+    assert_eq!(assets.native_voice(65543)?.value(0), 12000);
+    assert_eq!(assets.native_voice(65543)?.rate, 32028);
+    assert_eq!(assets.native_voice(131079)?.value(0), 6000);
     assert!(diagnostics.entries().is_empty());
     Ok(())
 }
 
 #[test]
-fn missing_named_media_remains_isolated_and_capture_cancellation_is_fatal() -> Result<()> {
+fn missing_selected_media_is_fatal_and_capture_cancellation_is_not_swallowed() -> Result<()> {
     let root = fixture()?;
     let library = Library::open(root.path(), &[])?;
     fs::remove_file(root.path().join("audio/speech/archive-a/line.flac"))?;
     let diagnostics = Diagnostics::default();
-    let assets = Cache::default().capture_test_field(
-        "fields/iselia/field.json",
-        &mut library.snapshot(),
-        diagnostics.clone(),
-        || false,
-    )?;
-    assert!(assets.recordings.contains_key(&7));
-    assert!(!assets.voices.contains_key(&65543));
-    assert!(assets.voices.contains_key(&131079));
-    assert_eq!(diagnostics.entries().len(), 1);
+    let error = Cache::default()
+        .capture_test_field(
+            "fields/iselia/field.jsonc",
+            &mut library.snapshot(),
+            diagnostics.clone(),
+            || false,
+        )
+        .err()
+        .context("missing selected speech was skipped")?;
+    assert!(format!("{error:#}").contains("archive-a/line.flac"));
     let checks = std::cell::Cell::new(0);
     let diagnostics = Diagnostics::default();
     let result = Cache::default().capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut library.snapshot(),
         diagnostics.clone(),
         || {
@@ -332,67 +357,177 @@ fn missing_named_media_remains_isolated_and_capture_cancellation_is_fatal() -> R
 fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
     use resonance_content::skit::document as skits;
     let root = fixture()?;
+    let skit_key = skits::Key::new("skits/arrival")?;
+    let script = "skits/arrival/scenario.sym";
     for (path, value) in [
         (
-            skits::PATH,
-            json!({
-                "skits":[], "preview_order":[],
-                "media":{"ids":[42,43,44],"speed":1.000875}
-            }),
+            "skits/arrival/skit.jsonc",
+            json!({"script":script,"media":{"speed":1.000875}}),
         ),
         (
-            skits::portraits::PATH,
-            json!({"mappings":{},"images":{},"animations":{}}),
+            "audio/sounds/skit-arrival/sound.jsonc",
+            json!({"kind":"voice","source":"audio/speech/skits/arrival.flac"}),
         ),
-        (skits::MAPPINGS, json!({})),
+        (
+            "audio/sounds/skit-pause/sound.jsonc",
+            json!({"kind":"voice","source":{"silence":{"frames":2400,"sample_rate":24000,"channels":1}}}),
+        ),
         (
             document::SPEECH,
-            json!({
-                "42":"skits/arrival.flac",
-                "43":{"name":"skits/arrival/silence", "silence":{"frames":2400,"sample_rate":24000,"channels":1}},
-                "44":"skits/arrival.flac",
-                "65543":"archive-a/line.flac", "131079":"archive-b/line.flac"
-            }),
+            json!({"42":"audio/sounds/skit-arrival","43":"audio/sounds/skit-pause",
+            "65543":"audio/sounds/archive-a","131079":"audio/sounds/archive-b"}),
         ),
     ] {
         write(root.path(), path, &serde_json::to_vec(&value)?)?;
     }
+    write(
+        root.path(),
+        script,
+        b"script scenario;
+        events { entry entry; auxiliary messages; }
+        task entry() { native::play_voice(42); native::play_voice(43); end; }
+        messages: data { word(0); word(0); }",
+    )?;
     let path = "audio/speech/skits/arrival.flac";
     write(root.path(), path, &flac(&[15000, 7500], 24000)?)?;
     let library = Library::open(root.path(), &[])?;
     let mut cache = Cache::default();
-    let prepare = |cache: &mut Cache| -> Result<Arc<Assets>> {
+    let prepare = |cache: &mut Cache| -> Result<(Arc<Assets>, resonance_events::EventRuntime)> {
         let mut snapshot = library.snapshot();
         let mut assets = cache.capture_test_field(
-            "fields/iselia/field.json",
+            "fields/iselia/field.jsonc",
             &mut snapshot,
             Diagnostics::new(true),
             || false,
         )?;
-        let skits = skits::capture(&mut snapshot, &|| false)?;
-        Arc::make_mut(&mut assets).capture_skits(&skits, &mut snapshot, &|| false)?;
-        assert!(Arc::ptr_eq(&assets.voices[&42], &assets.voices[&44]));
-        Ok(assets)
+        let (skits, program) = skits::capture_scenario(&mut snapshot, &skit_key, &|| false)?;
+        let skits = Arc::new(skits);
+        cache.capture_skits(&mut assets, &skits, Vec::new(), &mut snapshot, &|| false)?;
+        let resources = Arc::new(resonance_events::ResourceLibrary {
+            library: Some(library.clone()),
+            skits: Some(skits),
+            ..Default::default()
+        });
+        let mut world = resonance_events::GameWorld::default();
+        world.skit = Some(resonance_events::skit::Scene {
+            definition: Some(skit_key.clone()),
+            ..Default::default()
+        });
+        let events = resonance_events::EventRuntime::with_state(
+            program,
+            resources,
+            world,
+            Default::default(),
+        )?;
+        Ok((assets, events))
     };
-    let first = prepare(&mut cache)?;
-    assert_eq!(first.voices[&42].value(0), 15000);
-    assert_eq!(first.voices[&42].rate, 24021);
-    assert!(!first.voices.contains_key(&43));
-    assert!(first.voices.contains_key(&65543));
+    let applied_rate = |assets: &Arc<Assets>,
+                        mut events: resonance_events::EventRuntime,
+                        expected_rate|
+     -> Result<()> {
+        let (source, control) = assets.clone().session();
+        let mut frames = source.decoder();
+        let mut requested = false;
+        for _ in 0..32 {
+            for command in events.world.audio_commands.drain(..) {
+                let selected = matches!(&command, AudioCommand::Named(NamedAudioCommand::Voice { sound, .. }) if sound == &sound_key(42));
+                if let AudioCommand::Named(NamedAudioCommand::Voice { sample_rate, .. }) = &command
+                    && selected
+                {
+                    assert_eq!(*sample_rate, Some(expected_rate));
+                }
+                control.send(command)?;
+                if selected {
+                    requested = true;
+                    break;
+                }
+            }
+            if requested {
+                break;
+            }
+            events.step()?;
+        }
+        ensure!(requested, "skit did not emit its selected recorded voice");
+        assert!(
+            frames.voice.is_none(),
+            "enqueueing a voice must not apply it"
+        );
+        let clip = assets.native_voice(42)?;
+        let end = (clip.sample_count() as u64 * u64::from(RATE)).div_ceil(u64::from(expected_rate));
+        for frame in 0..end {
+            let expected = clip
+                .sample(
+                    frame * u64::from(expected_rate),
+                    RATE,
+                    [std::f32::consts::FRAC_1_SQRT_2; 2],
+                )
+                .unwrap();
+            assert_eq!(
+                frames.frame()?.unwrap(),
+                expected,
+                "applied skit PCM frame {frame}"
+            );
+            let Some(FieldVoice {
+                source: VoiceSource::Recorded(clip),
+                frame: position,
+                ..
+            }) = &frames.voice
+            else {
+                anyhow::bail!("skit voice was not installed in the mixer")
+            };
+            assert_eq!(clip.rate, expected_rate);
+            assert_eq!(*position, frame + 1);
+        }
+        assert_eq!(frames.frame()?.unwrap(), [0.; 2]);
+        assert!(
+            frames.voice.is_none(),
+            "skit voice clock did not reach its real sample end"
+        );
+        Ok(())
+    };
+    let (first, first_events) = prepare(&mut cache)?;
+    assert_eq!(first.native_voice(42)?.value(0), 15000);
+    assert_eq!(first.native_voice(42)?.rate, 24000);
+    assert_eq!(
+        library
+            .catalogue::<skits::Definition>()?
+            .get(&skit_key)?
+            .media
+            .playback_rate(first.native_voice(42)?.rate)?,
+        24021
+    );
+    applied_rate(&first, first_events, 24021)?;
+    assert!(first.native_voice(43)?.bytes.is_empty());
+    assert!(matches!(
+        first.named_sounds.get(&sound_key(65543)),
+        Some(PreparedSound::Stream(_))
+    ));
     write(root.path(), path, &flac(&[4000, 2000, 1000], 48000)?)?;
-    let edited = prepare(&mut cache)?;
-    assert_eq!(edited.voices[&42].value(0), 4000);
-    assert_eq!(edited.voices[&42].sample_count(), 3);
-    assert_eq!(edited.voices[&42].rate, 48042);
-    assert_eq!(first.voices[&42].value(0), 15000);
-    assert_eq!(first.voices[&65543].bytes, edited.voices[&65543].bytes);
+    let (edited, edited_events) = prepare(&mut cache)?;
+    assert_eq!(edited.native_voice(42)?.value(0), 4000);
+    assert_eq!(edited.native_voice(42)?.sample_count(), 3);
+    assert_eq!(edited.native_voice(42)?.rate, 48000);
+    assert_eq!(
+        library
+            .catalogue::<skits::Definition>()?
+            .get(&skit_key)?
+            .media
+            .playback_rate(edited.native_voice(42)?.rate)?,
+        48042
+    );
+    applied_rate(&edited, edited_events, 48042)?;
+    assert_eq!(first.native_voice(42)?.value(0), 15000);
+    assert_eq!(
+        first.native_voice(65543)?.bytes,
+        edited.native_voice(65543)?.bytes
+    );
     let diagnostics = Diagnostics::default();
     let mut snapshot = library.snapshot();
-    let skits = skits::capture(&mut snapshot, &|| false)?;
+    let (skits, _) = skits::capture_scenario(&mut snapshot, &skit_key, &|| false)?;
     let mut assets = Arc::new(Assets::silent(diagnostics.clone()));
     assert!(
-        Arc::make_mut(&mut assets)
-            .capture_skits(&skits, &mut snapshot, &|| true)
+        cache
+            .capture_skits(&mut assets, &skits, Vec::new(), &mut snapshot, &|| true)
             .is_err()
     );
     assert!(diagnostics.entries().is_empty());
@@ -402,26 +537,27 @@ fn named_skit_audio_joins_the_field_bank_and_uses_current_pcm() -> Result<()> {
 #[test]
 fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> Result<()> {
     let root = fixture()?;
-    granular(root.path(), document::MUSIC)?;
     let library = Library::open(root.path(), &[])?;
     let mut cache = Cache::default();
     let prepare = |cache: &mut Cache, library: &Library| {
         cache.capture_test_field(
-            "fields/iselia/field.json",
+            "fields/iselia/field.jsonc",
             &mut library.snapshot(),
             Diagnostics::new(true),
             || false,
         )
     };
     let before = prepare(&mut cache, &library)?;
+    let before_program = before.native_sound(3)?.program().unwrap();
     let same = prepare(&mut cache, &library)?;
+    let same_program = same.native_sound(3)?.program().unwrap();
     assert_eq!(
-        before.sounds[&3].program().unwrap().resources().samples[&1].pcm,
-        same.sounds[&3].program().unwrap().resources().samples[&1].pcm
+        before_program.resources().samples[&1].pcm,
+        same_program.resources().samples[&1].pcm
     );
-    assert_eq!(before.voices[&65543].value(0), 12000);
-    assert_eq!(before.voices[&131079].value(0), 6000);
-    assert_eq!(before.voices[&65543].rate, 32028);
+    assert_eq!(before.native_voice(65543)?.value(0), 12000);
+    assert_eq!(before.native_voice(131079)?.value(0), 6000);
+    assert_eq!(before.native_voice(65543)?.rate, 32028);
     write(
         root.path(),
         "audio/instruments/test.flac",
@@ -433,28 +569,26 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
         &flac(&[5000, 4000, 3000], 22050)?,
     )?;
     let edited = prepare(&mut cache, &library)?;
+    let edited_program = edited.native_sound(3)?.program().unwrap();
+    assert_eq!(edited_program.resources().samples[&1].pcm, [8192, 4096]);
+    assert_eq!(edited_program.resources().samples[&1].rate, 22050);
+    assert_eq!(before_program.resources().samples[&1].pcm, [16384]);
+    assert!(!Arc::ptr_eq(
+        before.native_sound(3)?,
+        edited.native_sound(3)?
+    ));
+    assert_eq!(edited.native_voice(65543)?.sample_count(), 3);
+    assert_eq!(edited.native_voice(65543)?.rate, 32028);
     assert_eq!(
-        edited.sounds[&3].program().unwrap().resources().samples[&1].pcm,
-        [8192, 4096]
+        before.native_voice(131079)?.bytes,
+        edited.native_voice(131079)?.bytes
     );
-    assert_eq!(
-        edited.sounds[&3].program().unwrap().resources().samples[&1].rate,
-        22050
-    );
-    assert_eq!(
-        before.sounds[&3].program().unwrap().resources().samples[&1].pcm,
-        [16384]
-    );
-    assert!(!Arc::ptr_eq(&before.sounds[&3], &edited.sounds[&3]));
-    assert_eq!(edited.voices[&65543].sample_count(), 3);
-    assert_eq!(edited.voices[&65543].rate, 32028);
-    assert_eq!(before.voices[&131079].bytes, edited.voices[&131079].bytes);
 
     let overlay = tempfile::tempdir()?;
     write(
         overlay.path(),
-        "audio/music/mappings/7.json",
-        br#""replacement.flac""#,
+        "audio/music/test-song/music.jsonc",
+        br#"{"file":"audio/music/replacement.flac"}"#,
     )?;
     write(
         overlay.path(),
@@ -470,21 +604,25 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
     )?;
     let mut snapshot = modded.snapshot();
     let changed = cache.capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut snapshot,
         Diagnostics::new(true),
         || false,
     )?;
-    let first = changed.recordings[&7].start()?.next_frame()?.unwrap();
+    let music = music_key();
+    let first = changed.named_recordings[&music]
+        .start()?
+        .next_frame()?
+        .unwrap();
     assert_eq!(first, [4000. * std::f32::consts::FRAC_1_SQRT_2; 2]);
     assert!(
         snapshot
             .overrides()
             .iter()
-            .any(|entry| entry.path == "audio/music/mappings/7.json")
+            .any(|entry| entry.path == "audio/music/test-song/music.jsonc")
     );
     assert_eq!(
-        prepare(&mut cache, &library)?.recordings[&7]
+        prepare(&mut cache, &library)?.named_recordings[&music]
             .start()?
             .next_frame()?
             .unwrap(),
@@ -493,7 +631,7 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
     assert!(
         cache
             .capture_test_field(
-                "fields/iselia/field.json",
+                "fields/iselia/field.jsonc",
                 &mut library.snapshot(),
                 Diagnostics::default(),
                 || true
@@ -535,12 +673,11 @@ fn named_audio_edits_rates_lengths_and_scoped_mapping_mods_reach_playback() -> R
 #[test]
 fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> Result<()> {
     let root = fixture()?;
-    granular(root.path(), document::EFFECTS)?;
     let overlay = tempfile::tempdir()?;
     write(
         overlay.path(),
-        "audio/mappings/3.json",
-        br#""effects/door-close.flac""#,
+        "audio/sounds/test-cue/sound.jsonc",
+        br#"{"kind":"effect","file":"audio/effects/door-close.flac"}"#,
     )?;
     write(
         overlay.path(),
@@ -557,12 +694,12 @@ fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> R
     let mut cache = Cache::default();
     let mut snapshot = library.snapshot();
     let before = cache.capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut snapshot,
         Diagnostics::new(true),
         || false,
     )?;
-    assert!(before.sounds[&3].program().is_none());
+    assert!(before.native_sound(3)?.program().is_none());
     let render = |assets: &Arc<Assets>| -> Result<[f32; 2]> {
         let (audio, _control) = assets.clone().session();
         let mut frames = audio.decoder();
@@ -583,19 +720,22 @@ fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> R
         &flac(&[-8000; 96], 48000)?,
     )?;
     let pinned = cache.capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut snapshot,
         Diagnostics::new(true),
         || false,
     )?;
     assert_eq!(render(&before)?, render(&pinned)?);
     let edited = cache.capture_test_field(
-        "fields/iselia/field.json",
+        "fields/iselia/field.jsonc",
         &mut library.snapshot(),
         Diagnostics::new(true),
         || false,
     )?;
-    assert!(!Arc::ptr_eq(&before.sounds[&3], &edited.sounds[&3]));
+    assert!(!Arc::ptr_eq(
+        before.native_sound(3)?,
+        edited.native_sound(3)?
+    ));
     assert!(render(&edited)?[0] < 0.);
     assert!(
         render(&before)?[0] > 0.,
@@ -604,7 +744,7 @@ fn ordinary_flac_effect_mods_reach_field_cues_and_keep_prepared_snapshots() -> R
     fs::remove_file(overlay.path().join("audio/effects/door-close.flac"))?;
     let error = cache
         .capture_test_field(
-            "fields/iselia/field.json",
+            "fields/iselia/field.jsonc",
             &mut library.snapshot(),
             Diagnostics::new(true),
             || false,

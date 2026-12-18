@@ -16,138 +16,158 @@ fn attacks() -> Result<[Attack; 7]> {
     Ok(std::array::from_fn(|_| attack.clone()))
 }
 
+fn document() -> Result<NativeAttacks> {
+    Ok(Role::ALL.into_iter().zip(attacks()?).collect())
+}
+
 #[test]
-fn named_roles_and_shared_hit_edits_preserve_timelines_and_explicit_values() -> Result<()> {
-    let original = attacks()?;
-    let mut document = Character::from_attacks(original.clone())?;
-    assert_eq!(document.hits.len(), 1);
-    assert!(matches!(
-        document.attacks[&Role::AerialThrust],
-        Track::Shared(Role::Neutral)
-    ));
-    let text = serde_json::to_string(&document)?;
-    assert!(text.contains(r#""directions":["rising","thrust","low"]"#));
-    assert!(text.contains(r#""fallback":"finisher""#));
-    assert!(text.contains(r#""rate":0.0"#));
-    let decoded: Character = serde_json::from_str(&text)?;
+fn named_roles_and_independent_edits_preserve_timelines_and_explicit_values() -> Result<()> {
+    let original = document()?;
+    let text = serde_json::to_string(&original)?;
+    assert!(text.contains("aerial-thrust") && text.contains(r#""rate":0.0"#));
+    let mut decoded: NativeAttacks = serde_json::from_str(&text)?;
     assert_eq!(
-        serde_json::to_value(decoded.prepare()?)?,
+        serde_json::to_value(&decoded)?,
         serde_json::to_value(&original)?
     );
-
-    document.hits.get_mut("neutral").unwrap().power = crate::battle_action::Power::Fixed(0);
-    let changed = document.prepare()?;
-    for attack in &changed {
-        let Event::Contact(contact) = &attack.events[1].1 else {
+    validate_native(&decoded)?;
+    for attack in decoded.values_mut() {
+        let super::super::Event::Contact(contact) = &mut attack.events[1].1 else {
             panic!()
         };
-        assert_eq!(contact.hit.power, crate::battle_action::Power::Fixed(0));
-        let Event::Projectile { hit, .. } = &attack.events[2].1 else {
+        contact.hit.power = crate::battle_action::Power::Fixed(0);
+        let super::super::Event::Projectile { hit, .. } = &attack.events[2].1 else {
             panic!()
         };
         assert!(
             hit.is_none(),
-            "absent projectile hit must keep the inherited recipe"
+            "absent projectile hit retains the inherited recipe"
         );
-        assert_eq!(attack.continuation, original[0].continuation);
     }
-    // An inline replacement deliberately stops sharing with the local hit recipe.
-    let Track::Inline(mut isolated) = document.attacks[&Role::Neutral].clone() else {
+    let super::super::Event::Contact(contact) =
+        &mut decoded.get_mut(&Role::AerialThrust).unwrap().events[1].1
+    else {
         panic!()
     };
-    isolated.events[1].1 = map_hits(isolated.events[1].1.clone(), |_| {
-        Ok(Hit::Inline(ActionHit {
-            power: crate::battle_action::Power::Percent(250),
-            ..document.hits["neutral"]
-        }))
-    })?;
-    document
-        .attacks
-        .insert(Role::AerialThrust, Track::Inline(isolated));
-    let isolated = document.prepare()?;
-    let Event::Contact(contact) = &isolated[6].events[1].1 else {
-        panic!()
-    };
-    assert_eq!(contact.hit.power, crate::battle_action::Power::Percent(250));
-    let Event::Contact(contact) = &isolated[0].events[1].1 else {
-        panic!()
-    };
-    assert_eq!(contact.hit.power, crate::battle_action::Power::Fixed(0));
+    contact.hit.power = crate::battle_action::Power::Percent(250);
+    for (role, attack) in &decoded {
+        let super::super::Event::Contact(contact) = &attack.events[1].1 else {
+            panic!()
+        };
+        assert_eq!(
+            contact.hit.power,
+            if *role == Role::AerialThrust {
+                crate::battle_action::Power::Percent(250)
+            } else {
+                crate::battle_action::Power::Fixed(0)
+            }
+        );
+        assert_eq!(attack.duration, original[role].duration);
+        assert_eq!(attack.continuation, original[role].continuation);
+    }
     Ok(())
 }
-
 #[test]
-fn named_normals_reject_missing_roles_hits_chained_aliases_and_old_arrays() -> Result<()> {
-    let document = Character::from_attacks(attacks()?)?;
-    let mut missing = document.clone();
-    missing.hits.clear();
-    assert!(
-        missing
-            .prepare()
-            .unwrap_err()
-            .to_string()
-            .contains("missing hit recipe")
-    );
-    let mut missing = document.clone();
-    missing.attacks.remove(&Role::Rising);
-    assert!(missing.prepare().is_err());
-    let mut chained = document.clone();
-    chained
-        .attacks
-        .insert(Role::Rising, Track::Shared(Role::Thrust));
-    assert!(
-        chained
-            .prepare()
-            .unwrap_err()
-            .to_string()
-            .contains("directly")
-    );
-    let mut cyclic = document.clone();
-    cyclic
-        .attacks
-        .insert(Role::Neutral, Track::Shared(Role::Neutral));
-    assert!(cyclic.prepare().is_err());
-    assert!(
-        Choices::try_from(Continuation {
+fn native_normals_require_roles_and_valid_directional_choices() -> Result<()> {
+    let mut missing = document()?;
+    missing.remove(&Role::Rising);
+    assert!(validate_native(&missing).is_err());
+    for invalid in [
+        Continuation {
             directions: 128,
-            fallback: None
-        })
-        .is_err()
-    );
-    assert!(
-        Choices::try_from(Continuation {
+            fallback: None,
+        },
+        Continuation {
             directions: 0,
-            fallback: Some(7)
-        })
-        .is_err()
-    );
+            fallback: Some(7),
+        },
+    ] {
+        assert!(Choices::try_from(invalid).is_err());
+        let mut malformed = document()?;
+        malformed.get_mut(&Role::Thrust).unwrap().continuation = invalid;
+        assert!(validate_native(&malformed).is_err());
+    }
     assert!(serde_json::from_value::<Choices>(json!({"directions":["up"]})).is_err());
-    assert!(
-        serde_json::from_value::<NormalAttacks>(serde_json::to_value(vec![attacks()?])?).is_err()
+    let choices = Choices::try_from(Continuation {
+        directions: 14,
+        fallback: Some(4),
+    })?;
+    let json = serde_json::to_value(&choices)?;
+    assert_eq!(
+        json,
+        json!({"directions":["rising","thrust","low"],"fallback":"finisher"})
     );
+    assert_eq!(
+        Continuation::from(choices),
+        Continuation {
+            directions: 14,
+            fallback: Some(4)
+        }
+    );
+    assert!(
+        serde_json::from_value::<NativeAttacks>(serde_json::to_value(vec![attacks()?])?).is_err()
+    );
+    Ok(())
+}
+#[test]
+fn direction_names_are_explicit_and_do_not_select_party_identity() -> Result<()> {
+    let native: crate::battle_rules::NativeNormals =
+        [(crate::overworld::PartyCharacter::Lloyd, document()?)].into();
+    let restored: crate::battle_rules::NativeNormals =
+        crate::library::decode(&serde_json::to_vec(&native)?)?;
+    assert_eq!(
+        serde_json::to_value(&restored)?,
+        serde_json::to_value(&native)?
+    );
+    assert_eq!(
+        restored.len(),
+        1,
+        "a native adapter is not an authored nine-owner registration gate"
+    );
+    let malformed = json!({"lloyd":{"unknown-role":{}}});
+    assert!(serde_json::from_value::<crate::battle_rules::NativeNormals>(malformed).is_err());
     Ok(())
 }
 
 #[test]
-fn character_mapping_names_are_editable_and_do_not_select_runtime_slots() -> Result<()> {
-    let character = Character::from_attacks(attacks()?)?;
-    let mut document = NormalAttacks {
-        mappings: Mappings::new((1..=9).map(|id| (id, format!("custom-{id}"))).collect())?,
-        characters: (1..=9)
-            .map(|id| (format!("custom-{id}"), character.clone()))
-            .collect(),
+fn structural_mapping_stops_in_field_and_nested_array_order() {
+    use std::cell::RefCell;
+    let calls = RefCell::new(Vec::new());
+    let event = super::super::Event::<u8, u8, u8, u8, u8, u8, u8>::Projectile {
+        member: 1,
+        hit: Some(2),
+        feedback: Some(3),
     };
-    assert_eq!(document.clone().prepare()?.len(), 9);
-    document.characters.remove("custom-4");
-    assert!(
-        document
-            .clone()
-            .prepare()
-            .unwrap_err()
-            .to_string()
-            .contains("character 4")
+    let result = event.try_map(
+        |_| {
+            calls.borrow_mut().push("hit");
+            Err::<u8, _>("stop")
+        },
+        Ok,
+        Ok,
+        Ok,
+        |id| {
+            calls.borrow_mut().push("projectile");
+            Ok(id)
+        },
+        |id| {
+            calls.borrow_mut().push("feedback");
+            Ok(id)
+        },
+        Ok,
     );
-    document.mappings = Mappings::new([(1, "custom-1".into())].into())?;
-    assert!(document.prepare().is_err());
-    Ok(())
+    assert_eq!(result.unwrap_err(), "stop");
+    assert_eq!(*calls.borrow(), ["projectile", "hit"]);
+    let voices = crate::battle_voice::Voices {
+        hurt: [Some(1), Some(2)],
+        defeat: Some(3),
+        ..Default::default()
+    };
+    let mut calls = Vec::new();
+    let result = voices.try_map(|id| {
+        calls.push(id);
+        if id == 2 { Err("stop") } else { Ok(id) }
+    });
+    assert_eq!(result.unwrap_err(), "stop");
+    assert_eq!(calls, [1, 2]);
 }

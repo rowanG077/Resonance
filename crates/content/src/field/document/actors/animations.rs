@@ -1,7 +1,7 @@
 //! Animation names select IDs; explicit paths share media with other owners.
 use super::*;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum AnimationTarget {
     Named(String),
@@ -17,7 +17,7 @@ impl AnimationTarget {
     }
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
 pub struct AnimationMappings(pub BTreeMap<u32, AnimationTarget>);
 
@@ -31,7 +31,7 @@ impl<'de> Deserialize<'de> for AnimationMappings {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AnimationJoint {
     pub id: u16,
@@ -85,24 +85,21 @@ impl SharedBankBindings {
         &self,
         resource: u32,
         motions: &AnimationMappings,
-        models: &ModelMappings,
+        models: &crate::resources::Catalogue<Model>,
         actors: &mut [ActorAssets],
-    ) -> Result<bool> {
+    ) -> Result<()> {
         let Some(tracks) = self.tracks.get(&motions.resource(resource)?) else {
-            return Ok(false);
+            return Ok(());
         };
-        let mut applied = false;
         for actor in actors {
-            let model = models.0.get(&actor.resource);
+            let model = models.key(usize::try_from(actor.resource)?)?;
             for (part_index, target) in actor.parts.iter_mut().enumerate() {
                 let Some(rig) = self.rigs.get(&target.mesh) else {
                     continue;
                 };
                 if self.banks.get(&resource).is_some_and(|rows| {
                     rows.iter().any(|row| {
-                        model
-                            .is_some_and(|model| row.actors.iter().any(|name| name == model.name()))
-                            && row.parts.contains(&(part_index as u16))
+                        row.actors.contains(model) && row.parts.contains(&(part_index as u16))
                     })
                 }) {
                     continue;
@@ -168,9 +165,8 @@ impl SharedBankBindings {
                 } else {
                     target.clips.push(clip);
                 }
-                applied = true;
             }
         }
-        Ok(applied)
+        Ok(())
     }
 }

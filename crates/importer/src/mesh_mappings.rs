@@ -3,13 +3,57 @@
 //! These maintained names describe the native model catalogues. They are
 //! importer input, not a copy of the cooked mapping document.
 
-use crate::{character_attachments, character_models, field_wings};
+use crate::{character_models, output};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     appearance::costume_resource,
-    field::document::{ModelAlias, ModelBinding, ModelMappings, ModelTarget},
+    field::document::{Actor, Model, ModelGroup, ModelKey},
+    resources::NativeBindings,
 };
 use std::{collections::BTreeMap, path::Path};
+use symphonia_constants::FieldModelId;
+
+/// Maintained native names and explicitly declared physical aliases, used only
+/// while parsing the original source. The cooked wire is NativeBindings<Model>.
+pub(crate) enum ModelTarget {
+    Model(String),
+    Alias(ModelAlias),
+}
+pub(crate) struct ModelAlias {
+    pub name: String,
+    pub model: String,
+}
+impl ModelTarget {
+    pub fn name(&self) -> &str {
+        match self {
+            Self::Model(name) => name,
+            Self::Alias(alias) => &alias.name,
+        }
+    }
+    pub fn model(&self) -> &str {
+        match self {
+            Self::Model(name) => name,
+            Self::Alias(alias) => &alias.model,
+        }
+    }
+    pub fn key(&self) -> Result<ModelKey> {
+        ModelKey::new(format!("models/field/{}", self.name()))
+    }
+}
+pub(crate) struct SourceNames(pub BTreeMap<u32, ModelTarget>);
+impl SourceNames {
+    pub fn by_name(&self) -> Result<BTreeMap<&str, (u32, &str)>> {
+        let mut names = BTreeMap::new();
+        for (&id, target) in &self.0 {
+            ensure!(
+                names.insert(target.name(), (id, target.model())).is_none(),
+                "duplicate native model name {}",
+                target.name()
+            );
+        }
+        Ok(names)
+    }
+}
 
 fn merge(
     mappings: &mut BTreeMap<u32, ModelTarget>,
@@ -33,13 +77,15 @@ fn merge(
 }
 
 /// Combine the maintained names with party costumes and their physical owners.
-pub fn mesh_mappings() -> Result<ModelMappings> {
-    let names: BTreeMap<u32, String> = serde_json::from_str(include_str!("mesh-model-names.json"))?;
+pub(crate) fn mesh_mappings() -> Result<SourceNames> {
     let aliases: BTreeMap<u32, String> =
         serde_json::from_str(include_str!("mesh-model-aliases.json"))?;
-    let mut mappings = names
+    let mut mappings = FieldModelId::ALL
         .into_iter()
-        .map(|(id, name)| (id, ModelTarget::Model(name)))
+        .filter_map(|id| {
+            id.resource_name()
+                .map(|name| (id.raw(), ModelTarget::Model(name.to_owned())))
+        })
         .collect();
     merge(&mut mappings, character_models::party_model_mappings()?)?;
     for (id, name) in aliases {
@@ -53,20 +99,24 @@ pub fn mesh_mappings() -> Result<ModelMappings> {
         );
         *previous = ModelTarget::Alias(ModelAlias { name, model: owner });
     }
-    merge(&mut mappings, character_attachments::attachment_mappings())?;
-    merge(&mut mappings, field_wings::field_wing_mappings())?;
-    let mappings = ModelMappings(mappings);
+    let mappings = SourceNames(mappings);
     mappings.by_name()?;
     Ok(mappings)
 }
 
-fn party_group(mappings: &ModelMappings) -> Result<BTreeMap<String, Vec<ModelBinding>>> {
+fn party_group(mappings: &SourceNames) -> Result<BTreeMap<String, ModelGroup>> {
     let mut party = Vec::new();
+    let mut native = BTreeMap::new();
     for id in 1..=9 {
         for costume in 0..=4 {
             let resource = costume_resource(id, costume);
             if let Some(model) = mappings.0.get(&resource) {
-                party.push(ModelBinding::Shared(model.name().to_owned()));
+                let key = model.key()?;
+                native.insert(resource, key.clone());
+                party.push(Actor {
+                    model: key,
+                    hidden_geometry: None,
+                });
             }
         }
     }
@@ -74,30 +124,49 @@ fn party_group(mappings: &ModelMappings) -> Result<BTreeMap<String, Vec<ModelBin
         party.len() == character_models::party_model_mappings()?.len(),
         "party group does not contain every costume"
     );
-    Ok(BTreeMap::from([("party".into(), party)]))
+    Ok(BTreeMap::from([(
+        "party".into(),
+        ModelGroup {
+            models: party,
+            native_models: NativeBindings::new(native)?,
+        },
+    )]))
 }
 
-fn write(library: &Path, name: &str, bytes: &[u8]) -> Result<()> {
-    crate::output::write(&library.join("meshes").join(name), bytes)
-}
-
-/// Publish the complete shared model lookup, party roster, and joint labels.
-pub fn cook_mesh_mappings(extracted: &Path, library: &Path) -> Result<()> {
-    let mut mappings = mesh_mappings()?;
+/// Publish actual model entries, native selectors, the party roster and joint labels.
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
+    let mut source = mesh_mappings()?;
     merge(
-        &mut mappings.0,
+        &mut source.0,
         crate::field_npc_models::npc_mappings(extracted)?,
     )?;
     merge(
-        &mut mappings.0,
+        &mut source.0,
         crate::field_resource_models::mappings(extracted)?,
     )?;
-    mappings.by_name()?;
-    let groups = party_group(&mappings)?;
-    let model_bytes = resonance_asset_writer::json::encode(&mappings)?;
-    let group_bytes = resonance_asset_writer::json::encode(&groups)?;
-    let joint_bytes = include_bytes!("model-joints.json");
-    write(library, "mappings.json", &model_bytes)?;
-    write(library, "groups.json", &group_bytes)?;
-    write(library, "joint-mappings.json", joint_bytes)
+    source.by_name()?;
+    for (&id, target) in &source.0 {
+        if let ModelTarget::Alias(alias) = target {
+            let owner = ModelKey::new(format!("models/field/{}", alias.model))?;
+            let mut value: Model = crate::authoring::read_json(library, &owner.entry_path())?;
+            value.native_resource = Some(id);
+            output::resource(library, &target.key()?, &value)?;
+        }
+    }
+    let bindings = NativeBindings::new(
+        source
+            .0
+            .iter()
+            .map(|(&id, target)| Ok((id, target.key()?)))
+            .collect::<Result<Vec<_>>>()?,
+    )?;
+    output::json(&library.join("bindings/field-models.jsonc"), &bindings)?;
+    output::json(
+        &library.join("bindings/field-model-groups.jsonc"),
+        &party_group(&source)?,
+    )?;
+    output::write(
+        &library.join("bindings/field-model-joints.jsonc"),
+        include_bytes!("model-joints.json"),
+    )
 }

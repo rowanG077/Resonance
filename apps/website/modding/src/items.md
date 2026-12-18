@@ -1,0 +1,124 @@
+# Stock a shop with a new item
+
+Let's make **Pear Gel**, a consumable that restores 40% of one character's
+maximum HP. We'll sell it at Marble's in Palmacosta and use the same key
+in a later [quest](story.md). This is a two-file mod.
+
+```text
+workshop/orchard/
+├── items/
+│   └── orchard/
+│       └── pear-gel/
+│           └── item.jsonc
+└── overlay.sym
+```
+
+The outer `orchard` names your installation folder. The inner `orchard`
+keeps your items grouped under a stable key even if somebody renames
+the installation folder to `000300-orchard`.
+
+## Define the item
+
+Save this as `workshop/orchard/items/orchard/pear-gel/item.jsonc`.
+
+```json
+{
+  "category": "gel",
+  "price": 85,
+  "text": {
+    "name": "Pear Gel",
+    "description": "A gel made with ripe pears.\n",
+    "details": "Restores 40% of Max HP."
+  },
+  "field_usable": true,
+  "field_use": { "kind": "recover", "hp": 40 },
+  "battle_usable": true,
+  "battle_use": {
+    "kind": "recover",
+    "hp": 40,
+    "tp": 0,
+    "party": false,
+    "records_gel_use": true
+  }
+}
+```
+
+The field menu and battle inventory each have a flag and an action. For
+example, you can make a battle-only item by leaving out the two field
+properties. The battle action here targets one member and counts as gel
+use. The caption is ordinary text. If you rebalance the percentages,
+remember to edit the caption as well.
+
+At this point the item exists, but nobody sells it. Loading a save grants
+nothing. Next, borrow the Pear icon and make the new item available.
+
+## Connect it to Marble's
+
+Save the following complete program as `workshop/orchard/overlay.sym`.
+
+```text
+script assets;
+use assets::Library;
+use std;
+
+pub fn patch(original: Library) -> Library {
+    let mut library = original;
+    let mut gel = library.items["items/orchard/pear-gel"];
+    gel.icon = library.items["items/pear"].icon;
+    library.items["items/orchard/pear-gel"] = gel;
+
+    let mut shop = library.shops["shops/marble-s"];
+    shop.stock = std::map::insert(shop.stock, "items/orchard/pear-gel", 5000);
+    library.shops["shops/marble-s"] = shop;
+    return library;
+}
+```
+
+The overlay sees your new document because it runs after the full files in
+its layer. The first block copies an existing icon reference, including its
+rectangle and coordinate size. The second adds a new offer to the inherited
+shop. No image bytes need to travel with the mod.
+
+**Follow the assignments.** `std::map::insert` returns a map. Assign it
+to `shop.stock`, put the edited shop back, then return the edited library.
+Changing a local copy alone has no effect on the library you return.
+
+## Check both ends
+
+```sh
+./resonance --no-default-mods --mod workshop/orchard --check-mods items/orchard/pear-gel/item.jsonc
+./resonance --no-default-mods --mod workshop/orchard --check-mods shops/marble-s/shop.jsonc
+```
+
+Look for the icon in the first result and `"items/orchard/pear-gel":5000`
+in the second. The number sets display order. Lower values appear first.
+Two items can both use 5000. The game breaks the tie by full path. Inserting
+one path twice changes its order. It won't create extra stock.
+
+Launch the game with the mod, buy a Pear Gel for **170 Gald** without a
+discount, and try it on an injured character. Check both the field and
+battle menus. Use a character missing at least 40% of maximum HP so that
+the HP cap doesn't hide the difference from Apple Gel.
+
+## Try a different battle action
+
+The [repository examples](https://github.com/rowanG077/Resonance/tree/main/mods)
+use this pattern with other supported actions. Open each project's
+`items/<name>/item.jsonc` and `overlay.sym` to follow it from the definition
+to the shop.
+
+| What to buy | How to test `battle_use.kind` |
+| --- | --- |
+| [Unison Force](https://github.com/rowanG077/Resonance/tree/main/mods/unison-force) at Marble's | Use `unison_gauge` after the story unlocks Unison Attacks. Earlier use consumes the item without filling the gauge. |
+| [Unlock Limit](https://github.com/rowanG077/Resonance/tree/main/mods/unlock-limit) at Belteon | Choose one ally. With `over_limit`, that ally enters Over Limit. |
+| [All-Multiply](https://github.com/rowanG077/Resonance/tree/main/mods/all-multiply) at Halo | Watch contact damage double for both sides with `all_multiply`. |
+
+Load Unison Force with Pear Gel and check the same shop again.
+
+```sh
+./resonance --no-default-mods --mod workshop/orchard --mod mods/unison-force --check-mods shops/marble-s/shop.jsonc
+```
+
+Both mods insert at 5000. You should find both paths alongside the existing
+offers. In a release, a unique item key and an insertion like this let
+other authors extend the shop without coordinating numbers with you.

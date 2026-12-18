@@ -1,0 +1,123 @@
+{
+  "execution": {
+    "kind": "spell",
+    "cast_ticks": 240,
+    "recovery_ticks": 120,
+    "duration": 134,
+    "origin": {
+      "kind": "target",
+      "toward_caster": 0
+    },
+    "effects": [
+      [
+        12,
+        "battle/effects/haste"
+      ]
+    ],
+    "benefits": [
+      [
+        12,
+        {
+          "kind": "haste",
+          "percent": 20,
+          "updates": 1800
+        }
+      ]
+    ],
+    "sounds": [
+      [
+        12,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        27,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        40,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        51,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        61,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        70,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        78,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        85,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        91,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        96,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        101,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        105,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        109,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        112,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        115,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        118,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        120,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        122,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        124,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        126,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        128,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        130,
+        "audio/sounds/effects/navigate"
+      ],
+      [
+        132,
+        "audio/sounds/effects/navigate"
+      ]
+    ],
+    "voice": "audio/sounds/speech/battle/raine/sharpness"
+  }
+}

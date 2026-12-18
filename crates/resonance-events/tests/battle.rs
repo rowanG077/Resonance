@@ -1,6 +1,49 @@
 use resonance_events::{Actor, ActorMotion, EventRuntime, GameWorld, ResourceLibrary, battle};
 use std::sync::Arc;
 use symphonia_script::{NativeCall, Program, Width};
+#[path = "../../game/tests/common/menu_fixture.rs"]
+mod source;
+
+fn resources() -> Arc<ResourceLibrary> {
+    static SOURCE: std::sync::OnceLock<Arc<ResourceLibrary>> = std::sync::OnceLock::new();
+    SOURCE
+        .get_or_init(|| {
+            let (_, library) = source::library_with(|root| {
+                use serde_json::json;
+                source::write(
+                    root,
+                    "battle/formations/bridge/formation.jsonc",
+                    &json!({"actors":[]}),
+                )?;
+                source::write(
+                    root,
+                    "bindings/formations.jsonc",
+                    &json!({"1":"battle/formations/bridge"}),
+                )?;
+                source::write(
+                    root,
+                    "battle/arenas/bridge/arena.jsonc",
+                    &json!({"light_position":[0.,0.,0.],"layers":[]}),
+                )?;
+                source::write(
+                    root,
+                    "bindings/arenas.jsonc",
+                    &json!({"13":"battle/arenas/bridge"}),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let session =
+                resonance_content::session::SessionData::load(&source::files(&library).unwrap())
+                    .unwrap();
+            Arc::new(ResourceLibrary {
+                library: Some(library),
+                session_data: Some(Arc::new(session)),
+                ..Default::default()
+            })
+        })
+        .clone()
+}
 
 fn native(words: &mut Vec<u16>, call: NativeCall, args: &[i32]) {
     for &arg in args {
@@ -17,17 +60,14 @@ fn native(words: &mut Vec<u16>, call: NativeCall, args: &[i32]) {
 
 fn world() -> GameWorld {
     let mut world = GameWorld::default();
-    // This bridge never reads or changes the roster; encounter preparation
-    // validates playable members before activation.
-    world.party = Some(
-        serde_json::from_value(serde_json::json!({
-            "members": [], "formation": [], "items": {}, "found_items": [],
-            "battles": resonance_events::party::BattleStatistics::default(),
-            "recent_items": [], "gald": 500, "spent_gald": 0,
-            "settings": {"battle_controls": [1,2,2,2]}
-        }))
-        .unwrap(),
-    );
+    // The bridge retains this admitted party; combat preparation owns activation.
+    let mut party = resonance_events::party::Party::new(
+        resources().session_data.as_ref().unwrap(),
+        Default::default(),
+    )
+    .unwrap();
+    party.gald = 500;
+    world.party = Some(party);
     world.input_enabled = true;
     world.tick = 12;
     let mut actor = Actor::new(1, [0.; 3]);
@@ -53,12 +93,7 @@ fn start(args: &[i32], world: GameWorld) -> anyhow::Result<EventRuntime> {
             .flat_map(u16::to_be_bytes)
             .collect::<Vec<_>>(),
     )?;
-    EventRuntime::with_state(
-        Arc::new(program),
-        Arc::new(ResourceLibrary::default()),
-        world,
-        Default::default(),
-    )
+    EventRuntime::with_state(Arc::new(program), resources(), world, Default::default())
 }
 
 fn arguments(defeat_allowed: i32) -> [i32; 12] {
@@ -85,13 +120,9 @@ fn battle_entry_holds_the_last_presented_facing_when_a_script_unlocks_it() {
             .collect::<Vec<_>>(),
     )
     .unwrap();
-    let mut events = EventRuntime::with_state(
-        Arc::new(program),
-        Arc::new(ResourceLibrary::default()),
-        world,
-        Default::default(),
-    )
-    .unwrap();
+    let mut events =
+        EventRuntime::with_state(Arc::new(program), resources(), world, Default::default())
+            .unwrap();
     for _ in 0..3 {
         events.step().unwrap();
         assert_eq!(events.world.actors[&1].model_heading(), 25.);
@@ -115,8 +146,18 @@ fn battle_holds_the_field_after_request_transfer_and_resumes_each_caller_once() 
         first.setup,
         battle::Setup {
             route: [0; 5],
-            encounter: resonance_events::battle::Encounter::Formation(1),
-            arena: 13,
+            encounter: resonance_events::battle::Encounter::Formation(
+                resources()
+                    .key::<resonance_content::battle_rules::Formation>(
+                        &symphonia_script_vm::NativeValue::Scalar(1)
+                    )
+                    .unwrap()
+            ),
+            arena: resources()
+                .key::<resonance_content::battle_stage::document::Definition>(
+                    &symphonia_script_vm::NativeValue::Scalar(13)
+                )
+                .unwrap(),
             defeat: battle::DefeatPolicy::GameOver,
             music: None,
         }
@@ -253,13 +294,8 @@ fn request_pass_keeps_foreground_dispatch_but_holds_later_background_events() {
         )
         .unwrap(),
     );
-    let mut events = EventRuntime::with_state(
-        program,
-        Arc::new(ResourceLibrary::default()),
-        world(),
-        Default::default(),
-    )
-    .unwrap();
+    let mut events =
+        EventRuntime::with_state(program, resources(), world(), Default::default()).unwrap();
     assert!(events.trigger(43, false).unwrap());
     events.step().unwrap();
     assert_eq!(events.tick(), 13);
@@ -295,17 +331,7 @@ fn battle_result_is_published_before_the_caller_runs_its_reward_once() {
         )
         .unwrap(),
     );
-    // AddGald does not read item or character definitions.
-    let resources = Arc::new(ResourceLibrary {
-        session_data: Some(Arc::new(resonance_content::session::SessionData {
-            rules: None,
-            version: 1,
-            items: Vec::new(),
-            characters: Vec::new(),
-            experience: Vec::new(),
-        })),
-        ..Default::default()
-    });
+    let resources = resources();
     let mut events =
         EventRuntime::with_state(program, resources, world(), Default::default()).unwrap();
     let request = events.world.battle_request.take().unwrap();

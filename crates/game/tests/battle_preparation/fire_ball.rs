@@ -1,5 +1,4 @@
 use super::*;
-use resonance_battle::TechniqueId;
 use resonance_battle::{ContactSource, Cue};
 use resonance_events::party::Party;
 
@@ -8,21 +7,25 @@ use resonance_events::party::Party;
 fn prepared_genis_cast_pays_once_and_releases_a_damaging_volley() -> Result<()> {
     let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
     let mut party = Party::new(&fixture.session, Default::default())?;
-    party.formation = vec![1, 3, 2];
+    party.formation = [1, 3, 2]
+        .map(|id| native_key::<resonance_content::characters::Entry>(&fixture.files, id))
+        .into_iter()
+        .collect::<Result<_>>()?;
     party.settings.battle_controls = [1, 1, 1, 0];
     let (_, prepared) = fixture.prepare(&party)?;
     let owner = prepared.results.actors[1].0;
     let mut battle = prepared.core;
     enter_battle(&mut battle)?;
     const FIRE_BALL: u16 = 66;
-    let action = battle.record_technique_acquisition(owner, TechniqueId(FIRE_BALL))?;
+    let action =
+        battle.record_technique_acquisition(owner, technique_id(&fixture.files, FIRE_BALL)?)?;
     let target = battle.target(owner).context("Fire Ball has no target")?;
     let cost = battle
         .technique_tp_cost(owner, action)
         .context("missing prepared spell cost")?;
     let tp = battle.actors()[owner.index()].tp;
     let uses = battle
-        .technique_uses(owner, TechniqueId(FIRE_BALL))
+        .technique_uses(owner, technique_id(&fixture.files, FIRE_BALL)?)
         .unwrap_or(0);
     let mut released = None;
     let mut projectiles = std::collections::BTreeSet::new();
@@ -75,7 +78,7 @@ fn prepared_genis_cast_pays_once_and_releases_a_damaging_volley() -> Result<()> 
         u32::from(tp) - cost
     );
     assert_eq!(
-        battle.technique_uses(owner, TechniqueId(FIRE_BALL)),
+        battle.technique_uses(owner, technique_id(&fixture.files, FIRE_BALL)?),
         Some(uses + 1)
     );
     Ok(())

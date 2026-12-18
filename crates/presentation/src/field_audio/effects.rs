@@ -25,8 +25,8 @@ mod tests {
     };
     use resonance_content::{diagnostics::Diagnostics, library::Library, prepared::Files};
 
-    const PATH: &str = "audio/effects/test-cue.json";
-    const SHARED: &str = "audio/programs/shared.json";
+    const PATH: &str = "audio/sounds/test-cue/recipe.jsonc";
+    const SHARED: &str = "audio/effects/programs/shared/program.jsonc";
     const SAMPLE: &str = "audio/instruments/test.flac";
     const REVERBS: [[f32; 5]; 2] = [[0.5, 0.5, 1., 0.5, 0.]; 2];
 
@@ -68,7 +68,7 @@ mod tests {
             .insert(1, ProgramSource::Shared(SHARED.into()));
         write(root.path(), PATH, &serde_json::to_vec(&definition)?)?;
         write(root.path(), SHARED, &serde_json::to_vec(&shared)?)?;
-        let library = Library::open(root.path(), &[])?;
+        let mut library = Library::open(root.path(), &[])?;
         let mut cache = Cache::default();
         let mut owners = Vec::new();
         let (mut previous, files) = prepare(&mut cache, &library, REVERBS)?;
@@ -107,6 +107,7 @@ mod tests {
                 }
                 _ => unreachable!(),
             }
+            library = Library::open(root.path(), &[])?;
             let (current, files) = prepare(&mut cache, &library, REVERBS)?;
             owners.push(files);
             assert!(
@@ -132,6 +133,7 @@ mod tests {
             PATH,
             br#"{"kind":"silence","frames":128,"sample_rate":32000}"#,
         )?;
+        library = Library::open(root.path(), &[])?;
         let (_, files) = prepare(&mut cache, &library, REVERBS)?;
         assert_eq!(files.keys().map(String::as_str).collect::<Vec<_>>(), [PATH]);
         Ok(())

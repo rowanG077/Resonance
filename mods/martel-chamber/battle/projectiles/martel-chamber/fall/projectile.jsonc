@@ -1,0 +1,14 @@
+{
+  "lifetime": 46,
+  "velocity": [0, 0, 0],
+  "active": [39, 44],
+  "motion": {"origin": "target_floor"},
+  "contact": {
+    "shape": {"kind": "cylinder"},
+    "radius": 98, "height": 220,
+    "recoil_direction": "away_from_contact",
+    "survives_contact": true, "repeat_limit": 1
+  },
+  "birth": "battle/effects/martel-chamber/fall",
+  "hit": {"kind": "slash", "power": {"percent": 88}, "arte": true, "hitstun": 14, "recoil": 1, "effect": "battle/effects/martel-chamber/glass-hit", "sound": "audio/sounds/martel-chamber/cut"}
+}

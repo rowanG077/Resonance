@@ -16,9 +16,11 @@ resonance-audio-cook.workspace = true
 resonance-asset-writer = { workspace = true, features = ["encode"] }
 resonance-content.workspace = true
 resonance-script-content.workspace = true
+same-file = "1"
 serde.workspace = true
 serde_json.workspace = true
 symphonia-constants.workspace = true
 symphonia-script.workspace = true
+symphonia-script-compiler.workspace = true
 tempfile = "3"
 sha2.workspace = true

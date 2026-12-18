@@ -3,11 +3,14 @@ use super::{PreparedAttack, Sound, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, bail};
 use resonance_battle::{
-    AttackEvent, AttackPose, EffectAppearance, HitShape, ModelDefinition,
-    ProjectileContactFeedback, ProjectileDefinition,
+    AttackEvent, AttackPose, HitShape, ModelDefinition, ProjectileContactFeedback,
+    ProjectileDefinition,
 };
 use resonance_content::{battle_action::ActionHit, battle_martial::ProjectileFeedback};
 use std::sync::Arc;
+use symphonia_constants::BattleCue;
+use symphonia_constants::TechniqueEffect;
+use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_lightning_blade(
@@ -20,7 +23,8 @@ impl Technique {
             .callback_hits
             .get(&1)
             .context("missing Lightning Blade follow-up hit")?;
-        let follow_up = resources.lightning_blade_follow_up(hit, self.catalogue == 151)?;
+        let follow_up = resources
+            .lightning_blade_follow_up(hit, self.catalogue == TechniqueId::SLightningBlade)?;
         let mut action = self.prepare_authored_attack(resources, model, timeline)?;
         action.events.push(follow_up);
         action.events.sort_by_key(|(at, _)| *at);
@@ -33,8 +37,8 @@ impl Technique {
         model: Option<&ModelDefinition>,
         tp_cost: u16,
     ) -> Result<PreparedAttack> {
-        let elemental = resonance_content::arte::elemental::find(self.catalogue);
-        let base = elemental.map_or(self.catalogue, |variant| variant.base);
+        let elemental = resonance_content::arte::elemental::find(self.catalogue.raw());
+        let base = elemental.map_or(self.catalogue.raw(), |variant| variant.base);
         let member = resources
             .voices
             .party_table()
@@ -102,7 +106,9 @@ impl Technique {
             ));
             action.events.push((
                 landing_at,
-                AttackEvent::Sound((resources.sound)(Sound::Cue(138))?),
+                AttackEvent::Sound((resources.sound)(Sound::from(
+                    BattleCue::RisingFalconLanding,
+                ))?),
             ));
             action.events.push((
                 landing_at,
@@ -191,7 +197,7 @@ impl Technique {
         let mut model = model.context("missing Falcon's Crest model")?.clone();
         for weapon in resources
             .skill_weapons
-            .get(&(self.character, self.catalogue))
+            .get(&(resources.party_owner()?.clone(), self.catalogue.raw()))
             .context("missing Falcon's Crest sword")?
         {
             model.weapons.retain(|old| old.slot != weapon.slot);
@@ -202,19 +208,15 @@ impl Technique {
         action
             .events
             .retain(|(at, event)| *at != action.end_at || !matches!(event, AttackEvent::Pose(_)));
-        let scene = resonance_content::battle_scene::document::load(
-            resources.files,
-            resonance_content::battle_scene::document::Kind::Skill,
-            self.catalogue,
-        )?;
-        let bank = resources
+        let scene = resources
             .skill_scenes
-            .get(&self.catalogue)
-            .context("missing Falcon's Crest artwork")?
-            .clone();
+            .get(&self.catalogue.raw())
+            .context("missing Falcon's Crest artwork")?;
+        let bank = &scene.bank;
         let recoil = resources.recoil;
         for (at, member, rule) in [(30, 1, 0), (105, 2, 1), (237, 3, 2), (284, 4, 3)] {
             let row = scene
+                .choreography
                 .projectiles
                 .get(member)
                 .context("missing Falcon's Crest projectile")?;
@@ -228,7 +230,7 @@ impl Technique {
                 &[
                     (0, &resources.common),
                     (1, &resources.techniques),
-                    (2, &bank),
+                    (2, bank),
                 ],
             )?;
             Arc::make_mut(&mut projectile)
@@ -253,29 +255,19 @@ impl Resources<'_> {
         with_impact: bool,
     ) -> Result<(u16, AttackEvent)> {
         let recoil = self.recoil;
-        const LIGHTNING_EFFECT: u16 = 75;
-        const IMPACT_EFFECT: u16 = 107;
         const RELEASE_AT: u16 = 34;
-        self.effect(true, &[LIGHTNING_EFFECT])?;
-        if with_impact {
-            self.effect(true, &[IMPACT_EFFECT])?;
-        }
         let projectile = Arc::new(ProjectileDefinition {
             clamp_ground: true,
-            birth: Some(EffectAppearance {
-                resource: self.techniques.resource,
-                member: LIGHTNING_EFFECT,
-            }),
+            birth: Some(self.technique_effect(TechniqueEffect::LightningBurst)?),
             ..super::stationary_contact(hit, recoil, 20, HitShape::Cylinder, [40., 400.])?
         });
         Ok((
             RELEASE_AT,
             AttackEvent::ContactBurst {
                 definition: projectile,
-                appearance: with_impact.then_some(EffectAppearance {
-                    resource: self.techniques.resource,
-                    member: IMPACT_EFFECT,
-                }),
+                appearance: with_impact
+                    .then(|| self.technique_effect(TechniqueEffect::ImpactBurst))
+                    .transpose()?,
             },
         ))
     }
@@ -293,11 +285,11 @@ pub(super) fn projectile(
         rule.sound = (resources.sound)(sound)?;
     }
     if let Some(member) = hit.effect {
-        resources.effect(true, &[member])?;
-        rule.effect = Some(EffectAppearance {
-            resource: resources.techniques.resource,
-            member,
-        });
+        rule.effect = Some(
+            resources
+                .prepared
+                .effect_member(&resources.techniques, member)?,
+        );
     }
     let mut projectile = resources.prepared.projectile(
         resources.files,
@@ -312,12 +304,10 @@ pub(super) fn projectile(
         .context("martial projectile has no contact")?
         .cooldown = hit.cooldown;
     if let Some(feedback) = feedback {
-        resources.effect(true, &[feedback.effect])?;
         projectile_mut.effects.contact = Some(ProjectileContactFeedback {
-            appearance: EffectAppearance {
-                resource: resources.techniques.resource,
-                member: feedback.effect,
-            },
+            appearance: resources
+                .prepared
+                .effect_member(&resources.techniques, feedback.effect)?,
             on_guard: feedback.on_guard,
             sound: if feedback.sound == 0 {
                 None

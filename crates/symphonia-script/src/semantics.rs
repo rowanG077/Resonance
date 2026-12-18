@@ -1,10 +1,5 @@
 //! Recovered calculator semantics and data-driven native-call naming.
 
-use std::collections::BTreeMap;
-
-use serde::{Deserialize, Serialize};
-use thiserror::Error;
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OperatorForm {
     Drop,
@@ -17,6 +12,53 @@ pub enum OperatorForm {
     CompoundAssignment,
 }
 
+/// Scalar result before any reference write or postfix restoration.
+#[must_use]
+pub fn calculator_unary_value(op: u8, value: i32) -> Option<i32> {
+    Some(match op {
+        1 | 3 => value.wrapping_add(1),
+        2 | 4 => value.wrapping_sub(1),
+        5 => value.wrapping_neg(),
+        6 => value,
+        7 => !value,
+        8 => i32::from(value == 0),
+        _ => return None,
+    })
+}
+
+/// Value computation shared by the original VM and constant source encodings.
+/// Reference writes for assignment operations are performed by the VM caller.
+#[must_use]
+pub fn calculator_binary_value(op: u8, left: i32, right: i32) -> Option<i32> {
+    let divide = |a: i32, b: i32| a.checked_div(b).unwrap_or(if a < 0 { -1 } else { 0 });
+    Some(match op {
+        0x10 => right,
+        0x11 | 0x31 => left.wrapping_add(right),
+        0x12 | 0x32 => left.wrapping_sub(right),
+        0x13 | 0x33 => left.wrapping_mul(right),
+        0x14 | 0x34 => divide(left, right),
+        0x15 | 0x35 => left.wrapping_sub(divide(left, right).wrapping_mul(right)),
+        0x16 | 0x36 => left & right,
+        0x17 | 0x37 => left | right,
+        0x18 | 0x38 => left ^ right,
+        // PowerPC variable shifts use six count bits. Counts >=32 shift out
+        // the full word; Rust's wrapping shifts would mask these to five bits.
+        0x19 | 0x39 => left.checked_shl((right as u32) & 63).unwrap_or(0),
+        0x1a | 0x3a => left
+            .checked_shr((right as u32) & 63)
+            .unwrap_or(if left < 0 { -1 } else { 0 }),
+        0x20 => i32::from(left == right),
+        0x21 => i32::from(left != right),
+        0x22 => i32::from(left <= right),
+        0x23 => i32::from(left >= right),
+        0x24 => i32::from(left > right),
+        0x25 => i32::from(left < right),
+        0x26 => i32::from(left != 0 && right != 0),
+        0x27 => i32::from(left != 0 || right != 0),
+        _ => return None,
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CalculatorSpec {
     pub opcode: u8,
@@ -27,361 +69,166 @@ pub struct CalculatorSpec {
     pub writes_reference: bool,
 }
 
+type CalculatorEncoding = (&'static str, &'static str, OperatorForm, u8);
+// One source/wire definition: mnemonic, displayed symbol, form, infix precedence.
+// The sparse index keeps runtime VM lookups constant-time.
+const CALCULATORS: [Option<CalculatorEncoding>; 0x3b] = {
+    use OperatorForm::*;
+    let mut table = [None; 0x3b];
+    table[0x00] = Some(("expression_end", "drop", Drop, 0));
+    table[0x01] = Some(("post_increment", "post++", Postfix, 0));
+    table[0x02] = Some(("post_decrement", "post--", Postfix, 0));
+    table[0x03] = Some(("pre_increment", "pre++", Prefix, 0));
+    table[0x04] = Some(("pre_decrement", "pre--", Prefix, 0));
+    table[0x05] = Some(("negate", "-", Prefix, 0));
+    table[0x06] = Some(("positive", "+", Noop, 0));
+    table[0x07] = Some(("bitwise_not", "~", Prefix, 0));
+    table[0x08] = Some(("logical_not", "!", Prefix, 0));
+    table[0x0f] = Some(("indexed_reference", "[]", Index, 0));
+    table[0x10] = Some(("assign", "=", Assignment, 1));
+    table[0x11] = Some(("add_assign", "+=", CompoundAssignment, 1));
+    table[0x12] = Some(("subtract_assign", "-=", CompoundAssignment, 1));
+    table[0x13] = Some(("multiply_assign", "*=", CompoundAssignment, 1));
+    table[0x14] = Some(("divide_assign", "/=", CompoundAssignment, 1));
+    table[0x15] = Some(("remainder_assign", "%=", CompoundAssignment, 1));
+    table[0x16] = Some(("and_assign", "&=", CompoundAssignment, 1));
+    table[0x17] = Some(("or_assign", "|=", CompoundAssignment, 1));
+    table[0x18] = Some(("xor_assign", "^=", CompoundAssignment, 1));
+    table[0x19] = Some(("shift_left_assign", "<<=", CompoundAssignment, 1));
+    table[0x1a] = Some(("shift_right_assign", ">>=", CompoundAssignment, 1));
+    table[0x20] = Some(("equal", "==", Binary, 7));
+    table[0x21] = Some(("not_equal", "!=", Binary, 7));
+    table[0x22] = Some(("less_equal", "<=", Binary, 8));
+    table[0x23] = Some(("greater_equal", ">=", Binary, 8));
+    table[0x24] = Some(("greater", ">", Binary, 8));
+    table[0x25] = Some(("less", "<", Binary, 8));
+    table[0x26] = Some(("logical_and", "&&", Binary, 3));
+    table[0x27] = Some(("logical_or", "||", Binary, 2));
+    table[0x31] = Some(("add", "+", Binary, 10));
+    table[0x32] = Some(("subtract", "-", Binary, 10));
+    table[0x33] = Some(("multiply", "*", Binary, 11));
+    table[0x34] = Some(("divide", "/", Binary, 11));
+    table[0x35] = Some(("remainder", "%", Binary, 11));
+    table[0x36] = Some(("bitwise_and", "&", Binary, 6));
+    table[0x37] = Some(("bitwise_or", "|", Binary, 4));
+    table[0x38] = Some(("bitwise_xor", "^", Binary, 5));
+    table[0x39] = Some(("shift_left", "<<", Binary, 9));
+    table[0x3a] = Some(("shift_right", ">>", Binary, 9));
+    table
+};
+
 /// Decode the stack effects and argument layout of a calculator opcode.
 #[must_use]
 pub const fn calculator(opcode: u8) -> Option<CalculatorSpec> {
-    let (symbol, form, inputs, stack_delta, writes_reference) = match opcode {
-        0x00 => ("drop", OperatorForm::Drop, 1, -1, false),
-        0x01 => ("post++", OperatorForm::Postfix, 1, 0, true),
-        0x02 => ("post--", OperatorForm::Postfix, 1, 0, true),
-        0x03 => ("pre++", OperatorForm::Prefix, 1, 0, true),
-        0x04 => ("pre--", OperatorForm::Prefix, 1, 0, true),
-        0x05 => ("-", OperatorForm::Prefix, 1, 0, false),
-        0x06 => ("+", OperatorForm::Noop, 1, 0, false),
-        0x07 => ("~", OperatorForm::Prefix, 1, 0, false),
-        0x08 => ("!", OperatorForm::Prefix, 1, 0, false),
-        0x0f => ("[]", OperatorForm::Index, 2, -1, false),
-        0x10 => ("=", OperatorForm::Assignment, 2, -1, true),
-        0x11 => ("+=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x12 => ("-=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x13 => ("*=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x14 => ("/=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x15 => ("%=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x16 => ("&=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x17 => ("|=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x18 => ("^=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x19 => ("<<=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x1a => (">>=", OperatorForm::CompoundAssignment, 2, -1, true),
-        0x20 => ("==", OperatorForm::Binary, 2, -1, false),
-        0x21 => ("!=", OperatorForm::Binary, 2, -1, false),
-        0x22 => ("<=", OperatorForm::Binary, 2, -1, false),
-        0x23 => (">=", OperatorForm::Binary, 2, -1, false),
-        0x24 => (">", OperatorForm::Binary, 2, -1, false),
-        0x25 => ("<", OperatorForm::Binary, 2, -1, false),
-        0x26 => ("&&", OperatorForm::Binary, 2, -1, false),
-        0x27 => ("||", OperatorForm::Binary, 2, -1, false),
-        0x31 => ("+", OperatorForm::Binary, 2, -1, false),
-        0x32 => ("-", OperatorForm::Binary, 2, -1, false),
-        0x33 => ("*", OperatorForm::Binary, 2, -1, false),
-        0x34 => ("/", OperatorForm::Binary, 2, -1, false),
-        0x35 => ("%", OperatorForm::Binary, 2, -1, false),
-        0x36 => ("&", OperatorForm::Binary, 2, -1, false),
-        0x37 => ("|", OperatorForm::Binary, 2, -1, false),
-        0x38 => ("^", OperatorForm::Binary, 2, -1, false),
-        0x39 => ("<<", OperatorForm::Binary, 2, -1, false),
-        0x3a => (">>", OperatorForm::Binary, 2, -1, false),
-        _ => return None,
+    if opcode as usize >= CALCULATORS.len() {
+        return None;
+    }
+    let Some((_, symbol, form, _)) = CALCULATORS[opcode as usize] else {
+        return None;
+    };
+    let inputs = if matches!(
+        form,
+        OperatorForm::Index
+            | OperatorForm::Assignment
+            | OperatorForm::Binary
+            | OperatorForm::CompoundAssignment
+    ) {
+        2
+    } else {
+        1
     };
     Some(CalculatorSpec {
         opcode,
         symbol,
         form,
         inputs,
-        stack_delta,
-        writes_reference,
+        stack_delta: if inputs == 2 || matches!(form, OperatorForm::Drop) {
+            -1
+        } else {
+            0
+        },
+        writes_reference: matches!(
+            form,
+            OperatorForm::Postfix | OperatorForm::Assignment | OperatorForm::CompoundAssignment
+        ) || matches!(opcode, 3 | 4),
     })
 }
 
 /// Resolve the stable source mnemonic for a recovered calculator operation.
 #[must_use]
 pub fn calculator_by_name(name: &str) -> Option<CalculatorSpec> {
-    let opcode = match name {
-        "expression_end" => 0x00,
-        "post_increment" => 0x01,
-        "post_decrement" => 0x02,
-        "pre_increment" => 0x03,
-        "pre_decrement" => 0x04,
-        "negate" => 0x05,
-        "positive" => 0x06,
-        "bitwise_not" => 0x07,
-        "logical_not" => 0x08,
-        "indexed_reference" => 0x0f,
-        "assign" => 0x10,
-        "add_assign" => 0x11,
-        "subtract_assign" => 0x12,
-        "multiply_assign" => 0x13,
-        "divide_assign" => 0x14,
-        "remainder_assign" => 0x15,
-        "and_assign" => 0x16,
-        "or_assign" => 0x17,
-        "xor_assign" => 0x18,
-        "shift_left_assign" => 0x19,
-        "shift_right_assign" => 0x1a,
-        "equal" => 0x20,
-        "not_equal" => 0x21,
-        "less_equal" => 0x22,
-        "greater_equal" => 0x23,
-        "greater" => 0x24,
-        "less" => 0x25,
-        "logical_and" => 0x26,
-        "logical_or" => 0x27,
-        "add" => 0x31,
-        "subtract" => 0x32,
-        "multiply" => 0x33,
-        "divide" => 0x34,
-        "remainder" => 0x35,
-        "bitwise_and" => 0x36,
-        "bitwise_or" => 0x37,
-        "bitwise_xor" => 0x38,
-        "shift_left" => 0x39,
-        "shift_right" => 0x3a,
-        _ => return None,
-    };
-    calculator(opcode)
+    let opcode = CALCULATORS
+        .iter()
+        .position(|entry| entry.as_ref().is_some_and(|entry| entry.0 == name))?;
+    calculator(opcode as u8)
 }
 
-/// Return the stable source mnemonic for a calculator opcode.
-///
-/// This is the inverse of [`calculator_by_name`].  Keeping this mapping next
-/// to the decoder's opcode table lets the script formatter emit names
-/// without changing the serialized instruction stream.
+/// Inverse of [`calculator_by_name`], from the same source/wire definition.
 #[must_use]
 pub fn calculator_name(opcode: u8) -> Option<&'static str> {
-    Some(match opcode {
-        0x00 => "expression_end",
-        0x01 => "post_increment",
-        0x02 => "post_decrement",
-        0x03 => "pre_increment",
-        0x04 => "pre_decrement",
-        0x05 => "negate",
-        0x06 => "positive",
-        0x07 => "bitwise_not",
-        0x08 => "logical_not",
-        0x0f => "indexed_reference",
-        0x10 => "assign",
-        0x11 => "add_assign",
-        0x12 => "subtract_assign",
-        0x13 => "multiply_assign",
-        0x14 => "divide_assign",
-        0x15 => "remainder_assign",
-        0x16 => "and_assign",
-        0x17 => "or_assign",
-        0x18 => "xor_assign",
-        0x19 => "shift_left_assign",
-        0x1a => "shift_right_assign",
-        0x20 => "equal",
-        0x21 => "not_equal",
-        0x22 => "less_equal",
-        0x23 => "greater_equal",
-        0x24 => "greater",
-        0x25 => "less",
-        0x26 => "logical_and",
-        0x27 => "logical_or",
-        0x31 => "add",
-        0x32 => "subtract",
-        0x33 => "multiply",
-        0x34 => "divide",
-        0x35 => "remainder",
-        0x36 => "bitwise_and",
-        0x37 => "bitwise_or",
-        0x38 => "bitwise_xor",
-        0x39 => "shift_left",
-        0x3a => "shift_right",
-        _ => return None,
+    CALCULATORS
+        .get(opcode as usize)?
+        .as_ref()
+        .map(|entry| entry.0)
+}
+
+/// Precedence and native opcode for one infix source operator.
+#[must_use]
+pub fn calculator_infix(symbol: &str) -> Option<(u8, u8)> {
+    CALCULATORS.iter().enumerate().find_map(|(opcode, entry)| {
+        let (_, spelling, _, precedence) = entry.as_ref()?;
+        (*precedence != 0 && *spelling == symbol).then_some((*precedence, opcode as u8))
     })
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
+/// The same static declaration describes decoding, authoring and host dispatch.
+#[derive(Debug, Clone, Copy)]
 pub struct NativeProcedure {
     pub opcode: u8,
-    pub name: String,
-    #[serde(default)]
-    pub arguments: Vec<String>,
-    #[serde(default)]
-    pub argument_types: Vec<String>,
-    #[serde(default)]
-    pub result_type: Option<String>,
-    #[serde(default = "default_true")]
+    pub name: &'static str,
+    pub arguments: &'static [&'static str],
+    pub argument_types: &'static [&'static str],
+    /// Allowed resource families per argument. The content schema disambiguates inline paths.
+    pub asset_families: &'static [&'static [&'static str]],
+    pub actors: &'static [usize],
+    pub result_type: Option<&'static str>,
     pub authoring_available: bool,
-    #[serde(default)]
     pub returns_value: Option<bool>,
-    #[serde(default)]
     pub yields: bool,
-    #[serde(default)]
     pub control_flow: bool,
+    /// Excludes the VM's return word. None denotes unknown effects, Some(&[]) proves no writes.
+    pub memory_writes: Option<&'static [u16]>,
 }
 
-const fn default_true() -> bool {
-    true
+impl crate::NativeCall {
+    pub const fn procedure(self) -> &'static NativeProcedure {
+        NativeProcedure::get(self as u8).unwrap()
+    }
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct RegistryDocument {
-    schema_version: u32,
-    game: String,
-    #[serde(default)]
-    dispatch_entry_count: Option<usize>,
-    #[serde(default)]
-    procedures: Vec<NativeProcedure>,
-}
-
-#[derive(Debug)]
-pub struct NativeRegistry {
-    pub game: String,
-    calls: BTreeMap<u8, NativeProcedure>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct ControlSurfaceEntry {
-    pub opcode: u8,
-    pub name: String,
-    pub arguments: Vec<String>,
-    pub argument_types: Vec<String>,
-    pub returns_value: Option<bool>,
-    pub result_type: Option<String>,
-    pub yields: bool,
-    pub domain: &'static str,
-}
-
-#[derive(Debug, Error)]
-pub enum RegistryError {
-    #[error("invalid native registry JSON: {0}")]
-    Json(#[from] serde_json::Error),
-    #[error("unsupported native registry schema version {0}")]
-    Schema(u32),
-    #[error("duplicate native procedure opcode 0x{0:02X}")]
-    Duplicate(u8),
-    #[error("native procedure name {0:?} is not a valid SymphoniaScript identifier")]
-    InvalidName(String),
-    #[error("native registry declares {declared} dispatch entries but contains {actual}")]
-    DispatchCount { declared: usize, actual: usize },
-}
-
-impl NativeRegistry {
-    /// Load the checked-in registry recovered for the active retail revision.
-    ///
-    /// # Panics
-    ///
-    /// Panics only if the registry shipped in this crate fails its own schema
-    /// validation, which is also covered by the test suite.
-    #[must_use]
-    pub fn gqseaf() -> Self {
-        Self::from_json(include_str!("../data/GQSEAF/native_procedures.json"))
-            .expect("the checked-in native procedure registry must be valid")
+impl NativeProcedure {
+    pub const fn get(opcode: u8) -> Option<&'static Self> {
+        crate::native::PROCEDURES[opcode as usize].as_ref()
     }
 
-    /// Load and validate a game-specific native procedure registry.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for invalid JSON, schema versions, opcodes, or names.
-    pub fn from_json(source: &str) -> Result<Self, RegistryError> {
-        let document: RegistryDocument = serde_json::from_str(source)?;
-        if document.schema_version != 2 {
-            return Err(RegistryError::Schema(document.schema_version));
-        }
-        if let Some(declared) = document.dispatch_entry_count
-            && declared != document.procedures.len()
-        {
-            return Err(RegistryError::DispatchCount {
-                declared,
-                actual: document.procedures.len(),
-            });
-        }
-        let mut calls = BTreeMap::new();
-        for call in document.procedures {
-            if !valid_identifier(&call.name) {
-                return Err(RegistryError::InvalidName(call.name));
-            }
-            let opcode = call.opcode;
-            if calls.insert(opcode, call).is_some() {
-                return Err(RegistryError::Duplicate(opcode));
-            }
-        }
-        Ok(Self {
-            game: document.game,
-            calls,
+    pub fn iter() -> impl Iterator<Item = &'static Self> {
+        crate::native::PROCEDURES.iter().flatten()
+    }
+
+    pub fn get_by_name(name: &str) -> Option<&'static Self> {
+        Self::iter().find(|call| call.name == name).or_else(|| {
+            // Numeric names also identify opcodes with unresolved semantic names.
+            Self::get(u8::from_str_radix(name.strip_prefix("native_")?, 16).ok()?)
         })
     }
 
-    #[must_use]
-    pub fn get(&self, opcode: u8) -> Option<&NativeProcedure> {
-        self.calls.get(&opcode)
-    }
-
-    #[must_use]
-    pub fn get_by_name(&self, name: &str) -> Option<&NativeProcedure> {
-        if let Some(call) = self.calls.values().find(|call| call.name == name) {
-            return Some(call);
+    pub fn memory_effect(&self, arguments: &[Option<i32>]) -> Option<&[u16]> {
+        // Resource readiness is checked synchronously by NativeHost::yield_values.
+        if self.opcode == crate::NativeCall::YieldCommand as u8
+            && arguments.first() == Some(&Some(1))
+        {
+            return Some(&[]);
         }
-        // Numeric names also identify opcodes with unresolved semantic names.
-        let opcode = name
-            .strip_prefix("native_")
-            .and_then(|hex| u8::from_str_radix(hex, 16).ok())?;
-        self.calls.get(&opcode)
+        self.memory_writes
     }
-
-    pub fn iter(&self) -> impl Iterator<Item = &NativeProcedure> {
-        self.calls.values()
-    }
-
-    /// List native procedures with their argument types and control domains.
-    #[must_use]
-    pub fn control_surface(&self) -> Vec<ControlSurfaceEntry> {
-        self.iter()
-            .map(|call| ControlSurfaceEntry {
-                opcode: call.opcode,
-                name: call.name.clone(),
-                arguments: call.arguments.clone(),
-                argument_types: call.argument_types.clone(),
-                returns_value: call.returns_value,
-                result_type: call.result_type.clone(),
-                yields: call.yields,
-                domain: domain_for(call),
-            })
-            .collect()
-    }
-}
-
-fn domain_for(call: &NativeProcedure) -> &'static str {
-    let name = call.name.as_str();
-    if call.control_flow {
-        return "interpreter.control_flow";
-    }
-    if name.contains("dialogue")
-        || name.contains("message")
-        || name.contains("choice")
-        || name == "yield_command"
-    {
-        return "dialogue_and_yield";
-    }
-    if name.contains("camera") {
-        return "camera";
-    }
-    if name.contains("actor") || name.contains("object") || name.contains("animation") {
-        return "actors_and_objects";
-    }
-    if name.contains("field")
-        || name.contains("stage")
-        || name.contains("encounter")
-        || name.contains("transition")
-    {
-        return "field_and_stage";
-    }
-    if name.contains("sound") || name.contains("audio") {
-        return "audio";
-    }
-    if name.contains("item") || name.contains("inventory") {
-        return "inventory";
-    }
-    if name.contains("event_bit") || name.contains("global") || name.contains("counter") {
-        return "persistent_state";
-    }
-    if name.contains("input") {
-        return "input";
-    }
-    if name.contains("resource") {
-        return "resource_lifecycle";
-    }
-    "unknown_native_side_effect"
-}
-
-fn valid_identifier(name: &str) -> bool {
-    let mut characters = name.chars();
-    characters
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && characters.all(|character| character == '_' || character.is_ascii_alphanumeric())
 }

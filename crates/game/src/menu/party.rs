@@ -1,4 +1,5 @@
 use super::*;
+use symphonia_constants::ServiceCue;
 
 pub(super) fn page_shift(input: Input, length: usize, first: usize) -> isize {
     use MenuAction::*;
@@ -33,15 +34,15 @@ impl Menu {
         }
     }
 
-    pub(super) fn page_party(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn page_party(&mut self, input: Input) -> Option<ServiceCue> {
         let length = self.checkpoint.as_ref()?.progress().party.formation.len();
         let shift = page_shift(input, length, self.first_character);
         self.first_character = self.first_character.saturating_add_signed(shift);
         self.character = self.character.saturating_add_signed(shift);
-        (shift != 0).then_some(0x26)
+        (shift != 0).then_some(ServiceCue::Page)
     }
 
-    pub(super) fn move_party_cursor(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn move_party_cursor(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         let length = self.checkpoint.as_ref()?.progress().party.formation.len();
         let previous = self.character;
@@ -52,16 +53,16 @@ impl Menu {
         } else {
             return self.page_party(input);
         }
-        (previous != self.character).then_some(1)
+        (previous != self.character).then_some(ServiceCue::Navigate)
     }
 
-    pub(super) fn step_party(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_party(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         if input == Some(Cancel) {
             if self.swap_character.take().is_none() {
                 self.page = Page::Main;
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if matches!(input, Some(Confirm | Menu)) {
             let party = &mut self.checkpoint.as_mut()?.progress_mut().party;
@@ -69,20 +70,24 @@ impl Menu {
                 party.formation.swap(origin, self.character);
             } else if input == Some(Menu) {
                 self.swap_character = Some(self.character);
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             } else {
-                let id = party.formation[self.character];
-                if party.leader_locked || !party.members[usize::from(id - 1)].can_lead_field() {
-                    return Some(4);
+                let id = party.formation[self.character].clone();
+                if party.leader_locked
+                    || !party
+                        .member(&id)
+                        .is_some_and(|member| member.can_lead_field())
+                {
+                    return Some(ServiceCue::Error);
                 }
-                party.field_leader = id;
+                party.field_leader = Some(id);
             }
             self.party_changed = true;
-            return Some(2);
+            return Some(ServiceCue::Confirm);
         }
         if input == Some(Up) && self.character == 0 && self.swap_character.is_none() {
             self.page = Page::Main;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         self.move_party_cursor(input)
     }
@@ -94,23 +99,12 @@ mod tests {
     use crate::field::FieldInput;
     use resonance_events::input::Button;
 
-    fn menu(page: Page, length: usize) -> anyhow::Result<Menu> {
-        let checkpoint = serde_json::from_value(serde_json::json!({
-            "map_id": 330, "position": [0, 0, 0], "heading": 0, "played_ticks": 0,
-            "progress": {
-                "script_globals": [], "event_flags": [], "random_state": 0, "tick": 0,
-                "gameplay_random": resonance_events::GameplayRandom::default(),
-                "event_records": {},
-                "party": {
-                    "battles": resonance_events::party::BattleStatistics::default(),
-                    "members": [], "formation": (1..=length).collect::<Vec<_>>(),
-                    "items": {}, "found_items": [], "recent_items": [],
-                    "gald": 0, "spent_gald": 0,
-                    "settings": resonance_events::party::Settings::default()
-                }
-            }
-        }))?;
-        Ok(Menu::new(page, Some(Checkpoint::Field(checkpoint)), false))
+    use crate::menu_fixture::character;
+
+    fn menu(page: Page, length: usize) -> Menu {
+        let mut checkpoint = crate::field::FieldCheckpoint::fixture();
+        checkpoint.progress.party.formation.truncate(length);
+        Menu::new(page, Some(Checkpoint::Field(checkpoint)), false)
     }
 
     fn page_input(down: bool, shoulder: bool) -> FieldInput {
@@ -137,7 +131,7 @@ mod tests {
     }
 
     #[test]
-    fn party_page_inputs_preserve_visible_row_and_stop_at_both_edges() -> anyhow::Result<()> {
+    fn party_page_inputs_preserve_visible_row_and_stop_at_both_edges() {
         for shoulder in [false, true] {
             for page in [
                 Page::Main,
@@ -150,7 +144,7 @@ mod tests {
                 // A partial final page must shift by the number of remaining
                 // members, not four, and retain the cursor's visible row.
                 for length in [4, 5, 6, 8] {
-                    let mut menu = menu(page, length)?;
+                    let mut menu = menu(page, length);
                     menu.character = 2;
                     let shift = length - VISIBLE_PARTY;
                     let expected = (shift != 0).then_some(0x26);
@@ -166,13 +160,12 @@ mod tests {
                 }
             }
         }
-        Ok(())
     }
 
     #[test]
-    fn exchange_origin_survives_page_inputs_and_cancel() -> anyhow::Result<()> {
+    fn exchange_origin_survives_page_inputs_and_cancel() {
         for shoulder in [false, true] {
-            let mut menu = menu(Page::Party, 8)?;
+            let mut menu = menu(Page::Party, 8);
             menu.character = 2;
             let exchange = FieldInput {
                 pressed_buttons: [Button::Menu].into(),
@@ -185,7 +178,10 @@ mod tests {
             assert_eq!(menu.swap_character, Some(2));
             menu.step(Default::default());
             assert_eq!(menu.step(exchange), Some(2));
-            assert_eq!(menu.party().formation, [1, 2, 7, 4, 5, 6, 3, 8]);
+            assert_eq!(
+                menu.party().formation,
+                [1, 2, 7, 4, 5, 6, 3, 8].map(character)
+            );
             assert_eq!(menu.swap_character, None);
             menu.step(Default::default());
             assert_eq!(menu.step(exchange), Some(2));
@@ -202,8 +198,10 @@ mod tests {
             );
             assert_eq!(menu.swap_character, None);
             assert_eq!(menu.page, Page::Party);
-            assert_eq!(menu.party().formation, [1, 2, 7, 4, 5, 6, 3, 8]);
+            assert_eq!(
+                menu.party().formation,
+                [1, 2, 7, 4, 5, 6, 3, 8].map(character)
+            );
         }
-        Ok(())
     }
 }

@@ -3,7 +3,7 @@ use anyhow::{Result, ensure};
 use resonance_battle::conditions::{
     Condition::*, ConditionSet, Conditions, GearRegeneration, Layers, PHYSICAL_AILMENTS, POISON,
 };
-use resonance_content::battle_profile::Profile;
+use resonance_content::battle_profile::ProfileBody;
 use resonance_content::menu_data::{EquipmentAilment, EquipmentProperties, MenuData, TpDiscount};
 use resonance_events::party::{Ailments, Member, Poison, StatBuff};
 use std::collections::BTreeSet;
@@ -33,8 +33,8 @@ impl GearEffects {
 
     pub fn equipped(menus: &MenuData, member: &Member) -> Self {
         let mut gear = Self::default();
-        for item in member.equipment.into_iter().filter(|&item| item != 0) {
-            gear.contribute(&menus.items[usize::from(item)].properties);
+        for item in member.equipment.iter().flatten() {
+            gear.contribute(&menus.items[item].properties);
         }
         gear
     }
@@ -161,7 +161,7 @@ pub(super) fn prepare_reload(
     gear.refresh(&conditions)
 }
 
-pub(super) fn apply_profile(profile: &Profile, conditions: &mut Conditions) -> Result<()> {
+pub(super) fn apply_profile(profile: &ProfileBody, conditions: &mut Conditions) -> Result<()> {
     // Petrification is an actor ailment, not a static profile trait.
     ensure!(
         !profile

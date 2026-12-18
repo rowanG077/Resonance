@@ -4,13 +4,14 @@ use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result, bail};
 use resonance_battle::{AttackEvent, AttackOrigin};
 use resonance_content::{
-    arte::elemental,
     battle_action::{HitElement, Power},
     battle_martial::Binding,
     battle_normal::Event,
     menu_data::Element,
 };
 use std::sync::Arc;
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::TechniqueId;
 
 impl Technique {
     pub(super) fn prepare_super_swallow_dance(
@@ -23,7 +24,7 @@ impl Technique {
             .party_table()
             .martial_attacks
             .variant(Binding {
-                member: 119,
+                member: symphonia_constants::MartialActionId::SwallowDance.raw(),
                 variant: 1,
             })?
             .clone();
@@ -42,15 +43,15 @@ impl Technique {
         tp_cost: u16,
     ) -> Result<PreparedAttack> {
         match self.catalogue {
-            elemental::RISING_PHOENIX => self.prepare_rising_falcon(resources, model, tp_cost),
-            elemental::GRAVE_BLADE | elemental::KNIGHT_GRAVE_BLADE => Self {
+            TechniqueId::RisingPhoenix => self.prepare_rising_falcon(resources, model, tp_cost),
+            TechniqueId::GraveBladeLloyd | TechniqueId::GraveBladeZelosAndKratos => Self {
                 sequence: Sequence::FierceDemonFang,
                 ..self
             }
             .prepare_fierce_fang(resources, model, tp_cost, true),
-            elemental::ICE_HAMMER => self.prepare_hammer(resources, model, tp_cost, true),
-            elemental::SUPER_SWALLOW_DANCE => self.prepare_super_swallow_dance(resources, model),
-            elemental::LIGHTNING_THRUST | elemental::LIGHTNING_TIGER => {
+            TechniqueId::IceHammer => self.prepare_hammer(resources, model, tp_cost, true),
+            TechniqueId::SuperSwallowDance => self.prepare_super_swallow_dance(resources, model),
+            TechniqueId::LightningThrust | TechniqueId::LightningTiger => {
                 self.prepare_lightning_variant(resources, model)
             }
             _ => bail!("unknown elemental arte"),
@@ -62,15 +63,15 @@ impl Technique {
         resources: &mut Resources<'_>,
         model: Option<&resonance_battle::ModelDefinition>,
     ) -> Result<PreparedAttack> {
-        let tiger = self.catalogue == elemental::LIGHTNING_TIGER;
+        let tiger = self.catalogue == TechniqueId::LightningTiger;
         let binding = if tiger {
             Binding {
-                member: 6,
+                member: symphonia_constants::MartialActionId::TigerBlade.raw(),
                 variant: 1,
             }
         } else {
             Binding {
-                member: 10,
+                member: symphonia_constants::MartialActionId::SonicThrust.raw(),
                 variant: 3,
             }
         };
@@ -105,15 +106,13 @@ impl Technique {
         let recoil = resources.recoil;
         let mut projectile = resources
             .projectiles
-            .records
-            .get(4)
-            .context("missing lightning projectile")?
+            .resident(ResidentProjectile::Lightning)?
             .clone();
         const LIGHTNING_STRIKE_EFFECT: u8 = 74;
-        projectile.birth_effect.member = LIGHTNING_STRIKE_EFFECT;
+        projectile.bindings.birth_effect.member = LIGHTNING_STRIKE_EFFECT;
         projectile.contact.bypass_guard = false;
         if tiger {
-            projectile.spawn_offset[2] = 120.;
+            projectile.bindings.spawn_offset[2] = 120.;
         }
         let mut projectile = resources.prepared.projectile(
             resources.files,

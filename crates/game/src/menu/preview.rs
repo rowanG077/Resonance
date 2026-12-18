@@ -1,6 +1,6 @@
 //! Shared model-view state for catalogue menus.
 use super::*;
-use resonance_content::model_preview::ModelPreview;
+use resonance_content::model_preview::Key as PreviewKey;
 
 /// Page movement and the independently fading, retained catalogue model.
 #[derive(Clone, Default, serde::Serialize)]
@@ -35,17 +35,17 @@ impl View {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PreviewId {
-    Monster(u8),
-    Figurine(u16),
+    Monster(resonance_content::monster::Key),
+    Figurine(resonance_content::figurine::Key),
 }
 
 #[derive(Clone)]
 pub struct Preview<'a> {
     pub id: PreviewId,
-    pub model: &'a ModelPreview,
+    pub model: &'a PreviewKey,
     pub yaw: f32,
     pub distance: f32,
     pub animation_tick: u32,
@@ -97,20 +97,23 @@ impl Menu {
     }
     pub fn preview(&self) -> Option<Preview<'_>> {
         match self.page {
-            Page::Monsters => self.displayed_monster().map(|(record, _)| Preview {
-                id: PreviewId::Monster(record.id),
-                model: &record.preview,
-                yaw: self.monsters.yaw,
-                distance: self.monsters.distance,
-                animation_tick: self.monsters.view.animation_tick,
-                opacity: self.monsters.view.model_opacity,
-                page_fade: self.monsters.view.page_fade,
-            }),
+            Page::Monsters => self
+                .monster_entries()
+                .get(self.monsters.view.model_row)
+                .map(|(key, record, _)| Preview {
+                    id: PreviewId::Monster((*key).clone()),
+                    model: &record.preview,
+                    yaw: self.monsters.yaw,
+                    distance: self.monsters.distance,
+                    animation_tick: self.monsters.view.animation_tick,
+                    opacity: self.monsters.view.model_opacity,
+                    page_fade: self.monsters.view.page_fade,
+                }),
             Page::Figurines => self
-                .figurine_records()
+                .figurine_entries()
                 .get(self.figurines.view.model_row)
-                .map(|record| Preview {
-                    id: PreviewId::Figurine(record.id),
+                .map(|(key, record)| Preview {
+                    id: PreviewId::Figurine((*key).clone()),
                     model: &record.preview,
                     yaw: 330.,
                     distance: 1200.,

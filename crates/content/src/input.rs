@@ -2,7 +2,17 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(tag = "device", content = "input", rename_all = "snake_case")]
 pub enum PhysicalInput {
     Key(String),
@@ -10,7 +20,18 @@ pub enum PhysicalInput {
     Axis(AxisDirection),
     Direction(ArteDirection),
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectionSource {
     Keyboard,
@@ -26,7 +47,18 @@ impl DirectionSource {
         Self::RightStick,
     ];
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum DirectionSlot {
     Left,
@@ -46,12 +78,34 @@ impl DirectionSlot {
         matches!(self, Self::Up | Self::Down)
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 pub struct ArteDirection {
     pub source: DirectionSource,
     pub slot: DirectionSlot,
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum AxisDirection {
     LeftLeft,
@@ -129,7 +183,9 @@ impl PhysicalInput {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 #[repr(usize)]
 pub enum StandardAction {
@@ -153,7 +209,6 @@ pub enum StandardAction {
     CameraRight,
     CameraDown,
     CameraUp,
-    #[serde(alias = "run")]
     Walk,
     Perspective,
     Fullscreen,
@@ -177,6 +232,16 @@ impl StandardAction {
         )
     }
 
+    /// Original battle button order shared by the options document and input sampling.
+    pub const BATTLE: [Self; 7] = [
+        Self::Confirm,
+        Self::Cancel,
+        Self::Alternate,
+        Self::Menu,
+        Self::Previous,
+        Self::Next,
+        Self::Skit,
+    ];
     pub const HOST: [Self; 6] = [
         Self::Fullscreen,
         Self::PerformanceOverlay,
@@ -272,18 +337,18 @@ impl StandardAction {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Keymap {
     /// Alternatives for each standard action. Keyboard and controller bindings coexist.
-    #[serde(deserialize_with = "Keymap::load_bindings")]
-    pub bindings: Vec<Vec<PhysicalInput>>,
+    pub bindings: [Vec<PhysicalInput>; StandardAction::ALL.len()],
 }
 impl Default for Keymap {
     fn default() -> Self {
         use AxisDirection::*;
         use PhysicalInput::*;
         let keys = |names: &[&str]| names.iter().map(|s| Key((*s).into())).collect::<Vec<_>>();
-        let mut bindings = vec![
+        let mut bindings = [
             keys(&["Enter", "Space"]),
             keys(&["Escape"]),
             keys(&["KeyX"]),
@@ -354,27 +419,12 @@ impl Default for Keymap {
     }
 }
 impl Keymap {
-    /// Preserve older keymaps, leaving newly introduced actions unbound.
-    fn load_bindings<'de, D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<Vec<Vec<PhysicalInput>>, D::Error> {
-        let mut bindings = Vec::<Vec<PhysicalInput>>::deserialize(deserializer)?;
-        // The original 22 actions are required; only trailing host actions may
-        // be absent in an older map. Validation still rejects malformed maps.
-        if (StandardAction::Fullscreen as usize..StandardAction::ALL.len())
-            .contains(&bindings.len())
-        {
-            bindings.resize_with(StandardAction::ALL.len(), Vec::new);
-        }
-        Ok(bindings)
-    }
-
     /// Physical directions and remapped movement keys share one classification.
     pub fn direction(&self, input: &PhysicalInput) -> Option<ArteDirection> {
         use DirectionSlot::*;
         use DirectionSource::*;
-        if matches!(input, PhysicalInput::Key(_) | PhysicalInput::Button(_)) {
-            if let Some(slot) = [
+        if matches!(input, PhysicalInput::Key(_) | PhysicalInput::Button(_))
+            && let Some(slot) = [
                 (StandardAction::MoveLeft, Left),
                 (StandardAction::MoveRight, Right),
                 (StandardAction::MoveDown, Down),
@@ -382,12 +432,11 @@ impl Keymap {
             ]
             .into_iter()
             .find_map(|(action, slot)| self.get(action).contains(input).then_some(slot))
-            {
-                return Some(ArteDirection {
-                    source: if input.keyboard() { Keyboard } else { DPad },
-                    slot,
-                });
-            }
+        {
+            return Some(ArteDirection {
+                source: if input.keyboard() { Keyboard } else { DPad },
+                slot,
+            });
         }
         let (source, slot) = match input {
             PhysicalInput::Direction(direction) => return Some(*direction),
@@ -436,10 +485,7 @@ impl Keymap {
         }
     }
     pub fn get(&self, action: StandardAction) -> &[PhysicalInput] {
-        self.bindings
-            .get(action as usize)
-            .map(Vec::as_slice)
-            .unwrap_or(&[])
+        &self.bindings[action as usize]
     }
     pub fn assign(&mut self, action: StandardAction, input: PhysicalInput) {
         let previous: Vec<_> = self.bindings[action as usize]
@@ -496,10 +542,6 @@ impl Keymap {
         })
     }
     pub fn validate(&self) -> anyhow::Result<()> {
-        anyhow::ensure!(
-            self.bindings.len() == StandardAction::ALL.len(),
-            "invalid keymap action count"
-        );
         for row in &self.bindings {
             anyhow::ensure!(
                 row.iter().collect::<BTreeSet<_>>().len() == row.len(),
@@ -530,9 +572,20 @@ impl Keymap {
 
 /// An unordered chord held together on the character's controller port.
 /// Keyboard and the first controller share port one.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct InputChord(pub Vec<PhysicalInput>);
 impl InputChord {
+    /// Assigned movement keys are already stored as directions. Interpret only
+    /// intrinsic directions here, since the player's keymap lives outside the save.
+    pub fn stored_inputs(&self) -> Option<Vec<PhysicalInput>> {
+        const UNMAPPED: Keymap = Keymap {
+            bindings: [const { Vec::new() }; StandardAction::ALL.len()],
+        };
+        self.validate_shape().ok()?;
+        self.single_direction_per_source(&UNMAPPED)
+            .then(|| self.clone().normalized(&UNMAPPED).0)
+    }
+
     /// Canonical storage form for captured, assigned and loaded arte bindings.
     /// Retain duplicates so validation can still reject malformed assignments.
     pub fn normalized(mut self, keymap: &Keymap) -> Self {
@@ -641,7 +694,7 @@ impl InputChord {
         }
         Ok(())
     }
-    pub fn single_direction_per_source(&self, keymap: &Keymap) -> bool {
+    fn single_direction_per_source(&self, keymap: &Keymap) -> bool {
         let mut seen = [false; 4];
         self.0.iter().all(|input| {
             keymap.direction(input).is_none_or(|direction| {
@@ -683,9 +736,9 @@ impl InputChord {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ArteBinding {
-    pub technique: u16,
+    pub technique: crate::arte::document::Key,
     pub chord: InputChord,
 }
 
@@ -718,23 +771,14 @@ mod tests {
     }
 
     #[test]
-    fn missing_host_actions_stay_unbound_and_preserve_existing_bindings() {
-        let mut legacy = Keymap::default();
-        legacy.assign(StandardAction::Confirm, PhysicalInput::Key("F1".into()));
-        legacy.assign(StandardAction::Skit, PhysicalInput::Key("F7".into()));
-        legacy
-            .bindings
-            .truncate(StandardAction::Fullscreen as usize);
-        let loaded: Keymap =
-            serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
-        loaded.validate().unwrap();
-        assert_eq!(
-            &loaded.bindings[..legacy.bindings.len()],
-            legacy.bindings.as_slice()
-        );
+    fn unbound_host_actions_preserve_existing_bindings() {
+        let mut loaded = Keymap::default();
         for action in StandardAction::HOST {
-            assert!(loaded.get(action).is_empty());
+            loaded.clear(action).unwrap();
         }
+        loaded.assign(StandardAction::Confirm, PhysicalInput::Key("F1".into()));
+        loaded.assign(StandardAction::Skit, PhysicalInput::Key("F7".into()));
+        loaded.validate().unwrap();
         let mut explicit = loaded.clone();
         explicit.clear(StandardAction::PerformanceOverlay).unwrap();
         let again: Keymap =
@@ -770,28 +814,10 @@ mod tests {
     }
 
     #[test]
-    fn legacy_keymaps_preserve_arte_shortcuts_and_only_pad_missing_host_actions() {
-        let defaults = Keymap::default();
-        let arte = InputChord(vec![PhysicalInput::Key("F1".into())]);
-        for count in StandardAction::Fullscreen as usize..=StandardAction::ALL.len() {
-            let mut legacy = defaults.clone();
-            legacy.bindings.truncate(count);
-            let loaded: Keymap =
-                serde_json::from_value(serde_json::to_value(&legacy).unwrap()).unwrap();
-            loaded.validate().unwrap();
-            assert_eq!(&loaded.bindings[..count], &legacy.bindings);
-            assert!(loaded.bindings[count..].iter().all(Vec::is_empty));
-            if count == StandardAction::Fullscreen as usize {
-                arte.validate(&loaded).unwrap();
-            }
-        }
-        for count in [21, StandardAction::ALL.len() + 1] {
-            let mut malformed = defaults.clone();
-            malformed.bindings.resize_with(count, Vec::new);
-            let loaded: Keymap =
-                serde_json::from_value(serde_json::to_value(&malformed).unwrap()).unwrap();
-            assert!(loaded.validate().is_err());
-        }
+    fn keymaps_require_every_action() {
+        let mut map = serde_json::to_value(Keymap::default()).unwrap();
+        map["bindings"].as_array_mut().unwrap().pop();
+        assert!(serde_json::from_value::<Keymap>(map).is_err());
     }
 
     #[test]
@@ -865,7 +891,6 @@ mod tests {
             (RightHorizontal, RightUp),
         ] {
             let binding = chord(horizontal, vertical);
-            // The old serialized shape remains readable for save migration.
             binding.validate_shape().unwrap();
             assert!(
                 binding

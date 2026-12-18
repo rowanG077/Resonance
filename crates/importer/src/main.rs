@@ -1,6 +1,12 @@
 use anyhow::{Context, Result, ensure};
-use resonance_importer as cooker;
-use std::{env, ffi::OsString, fmt::Display, path::PathBuf, str::FromStr};
+use resonance_importer::*;
+use std::{
+    env,
+    ffi::OsString,
+    fmt::Display,
+    path::{Path, PathBuf},
+    str::FromStr,
+};
 
 fn number<T: FromStr>(args: &[OsString], index: usize) -> Result<T>
 where
@@ -16,310 +22,274 @@ where
         .map_err(|error| anyhow::anyhow!("invalid selection {value:?}: {error}"))
 }
 
-fn selection<T: FromStr>(args: &[OsString]) -> Result<Option<T>>
-where
-    T::Err: Display,
-{
-    args.get(3).map(|_| number(args, 3)).transpose()
+/// The selected owner determines the native integer type of each argument.
+struct Selections<'a> {
+    args: &'a [OsString],
+    extracted: &'a Path,
+    library: &'a Path,
+}
+
+impl Selections<'_> {
+    fn one<T: FromStr>(&self, cook: fn(&Path, &Path, T) -> Result<()>) -> Result<()>
+    where
+        T::Err: Display,
+    {
+        cook(self.extracted, self.library, number(self.args, 3)?)
+    }
+
+    fn optional<T: FromStr>(&self, cook: fn(&Path, &Path, Option<T>) -> Result<()>) -> Result<()>
+    where
+        T::Err: Display,
+    {
+        let id = self.args.get(3).map(|_| number(self.args, 3)).transpose()?;
+        cook(self.extracted, self.library, id)
+    }
+
+    fn pair<T: FromStr, U: FromStr>(&self, cook: fn(&Path, &Path, T, U) -> Result<()>) -> Result<()>
+    where
+        T::Err: Display,
+        U::Err: Display,
+    {
+        cook(
+            self.extracted,
+            self.library,
+            number(self.args, 3)?,
+            number(self.args, 4)?,
+        )
+    }
 }
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     ensure!(
-        args.len() == 3
-            || args.len() == 4 && args[0] == "movies"
-            || args.len() == 4 && args[0] == "character-attachments"
-            || args.len() == 4 && args[0] == "character-models"
-            || args.len() == 4 && args[0] == "music"
-            || args.len() == 4 && args[0] == "effect"
-            || args.len() == 4 && args[0] == "field-core"
-            || args.len() == 4 && args[0] == "field-actors"
-            || args.len() == 4 && args[0] == "field-local-models"
-            || args.len() == 4 && args[0] == "field-definition"
-            || args.len() == 4 && args[0] == "field-scene"
-            || args.len() == 4 && args[0] == "shared-animations"
-            || args.len() == 4 && args[0] == "shared-animations-field"
-            || args.len() == 4 && args[0] == "shared-animation-bindings"
-            || args.len() == 4 && args[0] == "ui-location-titles"
-            || args.len() == 4 && args[0] == "skit-script"
-            || args.len() == 4 && args[0] == "skit-portrait"
-            || args.len() == 4 && args[0] == "figurine-media"
-            || args.len() == 4 && args[0] == "battle-event-scripts"
-            || args.len() == 4 && args[0] == "battle-event-media"
-            || args.len() == 4 && args[0] == "battle-scene-parameters"
-            || args.len() == 4 && args[0] == "battle-simple-scene"
-            || args.len() == 4 && args[0] == "battle-skill"
-            || args.len() == 4 && args[0] == "battle-victories"
-            || args.len() == 4 && args[0] == "battle-enemy-media"
-            || args.len() == 4 && args[0] == "battle-enemy-effects"
-            || args.len() == 4 && args[0] == "battle-enemy-rules"
-            || args.len() == 4 && args[0] == "battle-equipment"
-            || args.len() == 4 && args[0] == "field-npc-model"
-            || args.len() == 3 && args[0] == "field-models"
-            || args.len() == 5 && args[0] == "field-model"
-            || args.len() == 4 && args[0] == "world-cinematics"
-            || args.len() == 4 && args[0] == "world-terrain-visual"
-            || args.len() == 4 && args[0] == "world-terrain-tile"
-            || args.len() == 5 && args[0] == "world-terrain-tile" && args[4] == "alternate"
-            || args.len() == 5 && args[0] == "world-terrain-texture"
-            || args.len() == 4 && args[0] == "battle-stage"
-            || args.len() == 5 && args[0] == "battle-effect-texture"
-            || args.len() == 5 && args[0] == "battle-party-model",
+        (3..=5).contains(&args.len()),
         "usage: resonance-importer <owner> <extraction-root> <output> [selection]"
     );
-    let extracted = PathBuf::from(&args[1]);
-    let library = PathBuf::from(&args[2]);
-    if args[0] == "all" {
-        return cooker::cook_all(&extracted, &library);
+    cook(&args, &PathBuf::from(&args[1]), &PathBuf::from(&args[2]))
+        .with_context(|| format!("cook asset owner {:?}", args[0]))
+}
+
+fn cook(args: &[OsString], extracted: &Path, library: &Path) -> Result<()> {
+    let selected = Selections {
+        args,
+        extracted,
+        library,
+    };
+    let owner = (args[0].to_str(), args.len());
+    match owner {
+        (Some("all"), 3) => return all::cook(extracted, library),
+        (Some("world-terrain-collision"), 3) => {
+            return world_terrain_collision::cook(extracted, library);
+        }
+        (Some("world-terrain-texture"), 5) => return selected.pair(world_texture::cook),
+        (Some("world-terrain-visual"), 4) => return selected.one(world_gpl::cook),
+        _ => {}
     }
-    cooker::cook_incremental(&library, || match args[0].to_str() {
-        Some("descriptor") => cooker::cook_descriptor(&library),
-        Some("extra-artwork") => cooker::cook_extra_artwork(&extracted, &library),
-        Some("music-extras") => cooker::cook_extra_music(&extracted, &library),
-        Some("font-styles") => cooker::cook_font_styles(&extracted, &library),
-        Some("original-models") => cooker::cook_original_models(&extracted, &library),
-        Some("original-animations") => cooker::cook_original_animations(&extracted, &library),
-        Some("local-animation-rigs") => cooker::cook_local_animation_rigs(&extracted, &library),
-        Some("unassigned-skits") => cooker::cook_unassigned_skits(&extracted, &library),
-        Some("scripts") => cooker::cook_scripts(&library),
-        Some("battle-victories") => {
-            if let Some(selection) = args.get(3) {
+    let destination = Destination::new(library, &[extracted])?;
+    check_layout(destination.path())?;
+    let job: fn(&Path, &Path) -> Result<()> = match owner {
+        (Some("descriptor"), 3) => return descriptor::cook(library),
+        (Some("extra-artwork"), 3) => shared_texture_banks::cook_extra_artwork,
+        (Some("music-extras"), 3) => audio_music::cook_extra_music,
+        (Some("font-styles"), 3) => dialogue_font::cook_font_styles,
+        (Some("original-models"), 3) => original_models::cook,
+        (Some("original-animations"), 3) => shared_animations::cook_original_animations,
+        (Some("local-animation-rigs"), 3) => field_bank_bindings::cook,
+        (Some("unassigned-skits"), 3) => skit_assets::cook_unassigned_skits,
+        (Some("scripts"), 3) => return scripts::cook(library),
+        (Some("battle-victories"), 3 | 4) => {
+            return if let Some(selection) = args.get(3) {
                 let ids = selection
                     .to_str()
                     .context("victory IDs are not UTF-8")?
                     .split(',')
                     .map(|id| id.parse::<u8>().context("invalid victory character"))
                     .collect::<Result<Vec<_>>>()?;
-                cooker::cook_battle_victory_group(&extracted, &library, &ids)
+                battle_party_victory::cook_battle_victory_group(extracted, library, &ids)
             } else {
-                cooker::cook_battle_victories(&extracted, &library)
-            }
-        }
-        Some("battle-party-rules") => cooker::cook_battle_party_rules(&extracted, &library),
-        Some("game-ui") => cooker::cook_game_ui(&extracted, &library).map(|_| ()),
-        Some("field-overlay-media") => cooker::cook_field_overlay_media(&extracted, &library),
-        Some("battle-equipment-mappings") => {
-            cooker::cook_battle_equipment_mappings(&extracted, &library).map(|_| ())
-        }
-        Some("figurine-media") => {
-            cooker::cook_figurine_media(&extracted, &library, selection(&args)?)
-        }
-        Some("manual") => cooker::cook_manual(&extracted, &library),
-        Some("rename") => cooker::cook_rename(&extracted, &library),
-        Some("options") => cooker::cook_options(&extracted, &library),
-        Some("titles") => cooker::cook_titles(&extracted, &library),
-        Some("ex-skills") => cooker::cook_ex_skills(&extracted, &library),
-        Some("strategy") => cooker::cook_strategy(&extracted, &library),
-        Some("cooking") => cooker::cook_cooking(&extracted, &library),
-        Some("credits") => cooker::cook_credits_screen(&extracted, &library),
-        Some("boot") => cooker::cook_boot(&extracted, &library),
-        Some("ending") => cooker::cook_ending(&extracted, &library),
-        Some("title-screen") => cooker::cook_title_screen(&extracted, &library),
-        Some("input-prompts") => cooker::cook_input_prompts(&library),
-        Some("ui-controls") => cooker::cook_ui_controls(&extracted, &library),
-        Some("ui-emotions") => cooker::cook_ui_emotions(&extracted, &library),
-        Some("ui-location-titles") => cooker::cook_ui_location_titles(
-            &extracted,
-            &library,
-            args.get(3)
-                .map(|value| value.to_str().context("title name is not UTF-8"))
-                .transpose()?,
-        ),
-        Some("dialogue-font") => cooker::cook_dialogue_font(&extracted, &library),
-        Some("dialogue-art") => cooker::cook_dialogue_art(&extracted, &library),
-        Some("battle-font") => cooker::cook_battle_font(&extracted, &library),
-        Some("items") => cooker::cook_items(&extracted, &library),
-        Some("techniques") => cooker::cook_techniques(&extracted, &library),
-        Some("characters") => cooker::cook_characters(&extracted, &library),
-        Some("character-attachments") => cooker::cook_character_attachments(
-            &extracted,
-            &library,
-            args.get(3)
-                .map(|value| value.to_str().context("attachment name is not UTF-8"))
-                .transpose()?,
-        ),
-        Some("character-models") => {
-            cooker::cook_character_models(&extracted, &library, selection(&args)?)
-        }
-        Some("music") => cooker::cook_music(&extracted, &library, selection(&args)?),
-        Some("speech") => cooker::cook_speech(&extracted, &library),
-        Some("skit-script") => cooker::cook_skit_script(&extracted, &library, number(&args, 3)?),
-        Some("skit-catalogue") => cooker::cook_skit_catalogue(&extracted, &library),
-        Some("skits") => cooker::cook_skits(&extracted, &library),
-        Some("skit-portrait") => {
-            cooker::cook_skit_portrait(&extracted, &library, number(&args, 3)?)
-        }
-        Some("skit-portraits") => cooker::cook_skit_portraits(&extracted, &library),
-        Some("audio") => cooker::cook_audio_catalogue(&extracted, &library),
-        Some("effect") => {
-            cooker::cook_effects(&extracted, &library, Some(number(&args, 3)?)).map(|_| ())
-        }
-        Some("menu-audio") => cooker::cook_menu_audio(&extracted, &library),
-        Some("mix-audio") => cooker::cook_mix_audio(&extracted, &library),
-        Some("synthesis-audio") => cooker::cook_synthesis_audio(&extracted, &library),
-        Some("field-core") => cooker::cook_field_core(&extracted, &library, selection(&args)?),
-        Some("field-actors") => cooker::cook_field_actors(&extracted, &library, number(&args, 3)?),
-        Some("field-local-models") => {
-            cooker::cook_field_local_models(&extracted, &library, number(&args, 3)?)
-        }
-        Some("field-definition") => {
-            cooker::cook_field_definition(&extracted, &library, number(&args, 3)?)
-        }
-        Some("field-settings") => cooker::cook_field_settings(&extracted, &library),
-        Some("field-wings") => cooker::cook_field_wings(&extracted, &library),
-        Some("field-npc-model") => {
-            cooker::cook_field_npc_model(&extracted, &library, number(&args, 3)?)
-        }
-        Some("field-models") => cooker::cook_field_models(&extracted, &library),
-        Some("field-model") => {
-            cooker::cook_field_model(&extracted, &library, number(&args, 3)?, number(&args, 4)?)
-        }
-        Some("field-scene") => cooker::cook_field_scene(&extracted, &library, number(&args, 3)?),
-        Some("shared-animations") => {
-            cooker::cook_shared_animations(&extracted, &library, selection(&args)?)
-        }
-        Some("shared-animations-field") => {
-            cooker::cook_shared_animations_for_field(&extracted, &library, number(&args, 3)?)
-        }
-        Some("shared-animation-bindings") => {
-            cooker::cook_shared_animation_bindings(&extracted, &library, selection(&args)?)
-        }
-        Some("battle-formations") => cooker::cook_battle_formations(&extracted, &library),
-        Some("battle-recoil") => cooker::cook_battle_recoil(&extracted, &library),
-        Some("battle-party-mappings") => {
-            cooker::cook_battle_party_mappings(&extracted, &library).map(|_| ())
-        }
-        Some("battle-effect-tints") => cooker::cook_battle_effect_tints(&extracted, &library),
-        Some("battle-effects") => cooker::cook_battle_effects(&extracted, &library),
-        Some("battle-effect-atlases") => {
-            cooker::cook_battle_effect_atlases(&extracted, &library).map(|_| ())
-        }
-        Some("battle-effect-models") => {
-            cooker::cook_battle_effect_models(&extracted, &library).map(|_| ())
-        }
-        Some("battle-common-effects") => cooker::cook_common_effects(&extracted, &library),
-        Some("battle-technique-effects") => cooker::cook_technique_effects(&extracted, &library),
-        Some("battle-scene-mappings") => cooker::cook_battle_scene_mappings(&extracted, &library),
-        Some("battle-skill-mappings") => cooker::cook_battle_skill_mappings(&extracted, &library),
-        Some("battle-event-scripts") => {
-            cooker::cook_battle_event_scripts(&extracted, &library, selection(&args)?)
-        }
-        Some("battle-event-media") => {
-            cooker::cook_battle_event_media(&extracted, &library, selection(&args)?)
-        }
-        Some("battle-scene-parameters") => {
-            cooker::cook_battle_scene_parameters(&extracted, &library, number(&args, 3)?)
-        }
-        Some("battle-simple-scene") => {
-            cooker::cook_battle_simple_scene(&extracted, &library, number(&args, 3)?)
-        }
-        Some("battle-skill") => {
-            cooker::cook_battle_skill_package(&extracted, &library, number(&args, 3)?)
-        }
-        Some("battle-effect-texture") => cooker::cook_battle_effect_texture(
-            &extracted,
-            &library,
-            number(&args, 3)?,
-            number(&args, 4)?,
-        ),
-        Some("battle-party-model") => cooker::cook_battle_party_model(
-            &extracted,
-            &library,
-            number(&args, 3)?,
-            number(&args, 4)?,
-        ),
-        Some("battle-projectiles") => cooker::cook_battle_projectiles(&extracted, &library),
-        Some("battle-defense") => cooker::cook_battle_defense(&extracted, &library),
-        Some("battle-unison") => cooker::cook_battle_unison(&extracted, &library),
-        Some("battle-trails") => cooker::cook_battle_trails(&extracted, &library)
-            .context("publish named battle trail materials"),
-        Some("battle-equipment") => {
-            cooker::cook_battle_equipment(&extracted, &library, number(&args, 3)?)
-        }
-        Some("battle-victory-groups") => cooker::cook_battle_victory_groups(&extracted, &library),
-        Some("battle-audio") => cooker::cook_battle_audio(&extracted, &library),
-        Some("battle-stage-mappings") => cooker::cook_battle_stage_mappings(&extracted, &library),
-        Some("battle-stage") => cooker::cook_battle_stage(&extracted, &library, number(&args, 3)?),
-        Some("battle-ui-portraits") => cooker::cook_battle_ui_portraits(&extracted, &library),
-        Some("battle-ui-hud") => cooker::cook_battle_ui_hud(&extracted, &library),
-        Some("battle-enemy-media") => {
-            let ids = args[3]
-                .to_str()
-                .context("enemy IDs are not UTF-8")?
-                .split(',')
-                .map(|id| id.parse::<u8>().context("invalid enemy ID"))
-                .collect::<Result<Vec<_>>>()?;
-            cooker::cook_battle_enemy_media_group(&extracted, &library, &ids)
-        }
-        Some("battle-enemy-effects") => {
-            let ids = args[3]
-                .to_str()
-                .context("enemy IDs are not UTF-8")?
-                .split(',')
-                .map(|id| id.parse::<u8>().context("invalid enemy ID"))
-                .collect::<Result<Vec<_>>>()?;
-            cooker::cook_battle_enemy_effects_group(&extracted, &library, &ids)
-        }
-        Some("battle-enemy-rules") => {
-            cooker::cook_battle_enemy_rules(&extracted, &library, number(&args, 3)?)
-        }
-        Some("battle-enemy-mappings") => cooker::cook_battle_enemy_mappings(&extracted, &library),
-        Some("menu-catalogues") => cooker::cook_menu_catalogues(&extracted, &library),
-        Some("menu-art") => cooker::cook_menu_art(&extracted, &library),
-        Some("menu-figurines") => cooker::cook_menu_figurines(&extracted, &library),
-        Some("game-over") => cooker::cook_game_over_screen(&extracted, &library),
-        Some("native-models") => cooker::cook_native_models(&extracted, &library),
-        Some("native-cameras") => cooker::cook_native_cameras(&extracted, &library),
-        Some("texture-banks") => cooker::cook_shared_texture_banks(&extracted, &library),
-        Some("mesh-mappings") => {
-            cooker::cook_mesh_mappings(&extracted, &library).context("publish model ID mappings")
-        }
-        Some("menu-world-map") => cooker::cook_menu_world_map(&extracted, &library),
-        Some("menu-presentation") => cooker::cook_menu_presentation(&extracted, &library),
-        Some("menu-synopsis") => cooker::cook_menu_synopsis(&extracted, &library),
-        Some("menu-monster-book") => cooker::cook_menu_monster_book(&extracted, &library),
-        Some("field-directory") => cooker::cook_field_directory(&extracted, &library).map(|_| ()),
-        Some("world-movement") => cooker::cook_world_movement(&extracted, &library),
-        Some("world-encounters") => cooker::cook_world_encounters(&extracted, &library),
-        Some("world-dust") => cooker::cook_world_dust(&extracted, &library),
-        Some("world-actors-common") => cooker::cook_world_actors_common(&extracted, &library),
-        Some("world-actors-party") => cooker::cook_world_actors_party(&extracted, &library),
-        Some("world-cinematics") => {
-            cooker::cook_world_cinematics(&extracted, &library, selection(&args)?)
-        }
-        Some("world-definition") => cooker::cook_world_definition(&extracted, &library),
-        Some("world-landmarks") => cooker::cook_world_landmarks(&extracted, &library),
-        Some("world-markers") => cooker::cook_world_markers(&extracted, &library),
-        Some("world-terrain-directory") => {
-            cooker::cook_world_terrain_directory(&extracted, &library)
-        }
-        Some("world-terrain") => cooker::cook_world_terrain(&extracted, &library),
-        Some("world-script") => cooker::cook_world_script(&extracted, &library),
-        Some("world-skies") => cooker::cook_world_skies(&extracted, &library),
-        Some("world-terrain-collision") => {
-            cooker::cook_world_terrain_collision(&extracted, &library)
-        }
-        Some("world-terrain-texture") => {
-            let number = |at: usize| -> Result<usize> {
-                Ok(args[at]
-                    .to_str()
-                    .context("terrain texture argument is not UTF-8")?
-                    .parse()
-                    .context("invalid terrain texture argument")?)
+                battle_party_victory::cook(extracted, library)
             };
-            cooker::cook_world_terrain_texture(&extracted, &library, number(3)?, number(4)?)
         }
-        Some("world-terrain-visual") => {
-            cooker::cook_world_terrain_visual(&extracted, &library, number(&args, 3)?)
+        (Some("battle-party-rules"), 3) => return battle_party_rules::cook(&destination),
+        (Some("game-ui"), 3) => return game_ui::cook(&destination).map(|_| ()),
+        (Some("field-overlay-media"), 3) => field_overlays::cook,
+        (Some("figurine-media"), 3 | 4) => return selected.optional(figurine_media::cook),
+        (Some("manual"), 3) => manual::cook,
+        (Some("rename"), 3) => rename::cook,
+        (Some("options"), 3) => options::cook,
+        (Some("titles"), 3) => return titles::cook(&destination),
+        (Some("ex-skills"), 3) => return ex_skills::cook(&destination),
+        (Some("strategy"), 3) => strategy::cook,
+        (Some("cooking"), 3) => return cooking::cook(&destination),
+        (Some("credits"), 3) => credits_screen::cook,
+        (Some("boot"), 3) => boot::cook,
+        (Some("ending"), 3) => ending::cook,
+        (Some("title-screen"), 3) => title_screen::cook,
+        (Some("input-prompts"), 3) => return input_prompts::cook(library),
+        (Some("ui-controls"), 3) => ui_controls::cook,
+        (Some("ui-emotions"), 3) => ui_emotions::cook,
+        (Some("ui-location-titles"), 3 | 4) => {
+            return ui_location_titles::cook(
+                extracted,
+                library,
+                args.get(3)
+                    .map(|value| value.to_str().context("title name is not UTF-8"))
+                    .transpose()?,
+            );
         }
-        Some("world-terrain-tile") => cooker::cook_world_terrain_tile(
-            &extracted,
-            &library,
-            args[3].to_str().context("terrain owner is not UTF-8")?,
-            args.len() == 5,
+        (Some("dialogue-font"), 3) => dialogue_font::cook,
+        (Some("dialogue-art"), 3) => dialogue_font::cook_dialogue_art,
+        (Some("battle-font"), 3) => battle_font::cook,
+        (Some("items"), 3) => return items::cook(&destination),
+        (Some("techniques"), 3) => return techniques::cook(&destination),
+        (Some("characters"), 3) => return characters::cook(&destination),
+        (Some("character-attachments"), 3 | 4) => {
+            return character_attachments::cook(
+                extracted,
+                library,
+                args.get(3)
+                    .map(|value| value.to_str().context("attachment name is not UTF-8"))
+                    .transpose()?,
+            );
+        }
+        (Some("character-models"), 3 | 4) => return selected.optional(character_models::cook),
+        (Some("music"), 3 | 4) => return selected.optional(audio_music::cook),
+        (Some("speech"), 3) => audio_speech::cook,
+        (Some("skit-script"), 4) => return selected.one(skit_assets::cook_skit_script),
+        (Some("skit-catalogue"), 3) => return skit_assets::cook_skit_catalogue(&destination),
+        (Some("skits"), 3) => return skit_assets::cook(&destination),
+        (Some("skit-portrait"), 4) => return selected.one(skit_portraits::cook_skit_portrait),
+        (Some("skit-portraits"), 3) => skit_portraits::cook_skit_portraits,
+        (Some("audio"), 3) => audio_catalogue::cook,
+        (Some("effect"), 4) => {
+            return audio_effects::cook_effects(extracted, library, Some(number(args, 3)?))
+                .map(|_| ());
+        }
+        (Some("menu-audio"), 3) => audio_config::cook_menu_audio,
+        (Some("mix-audio"), 3) => audio_config::cook_mix_audio,
+        (Some("synthesis-audio"), 3) => audio_config::cook_synthesis_audio,
+        (Some("field-core"), 3 | 4) => return selected.optional(field_core::cook),
+        (Some("field-actors"), 4) => return selected.one(field_actors::cook),
+        (Some("field-local-models"), 4) => return selected.one(field_local_models::cook),
+        (Some("field-definition"), 4) => return selected.one(field_definition::cook),
+        (Some("field-settings"), 3) => field_settings::cook,
+        (Some("field-wings"), 3) => field_wings::cook,
+        (Some("field-npc-model"), 4) => {
+            return selected.one(field_npc_models::cook_field_npc_model);
+        }
+        (Some("field-models"), 3) => field_npc_models::cook,
+        (Some("field-model"), 5) => return selected.pair(field_npc_models::cook_field_model),
+        (Some("field-scene"), 4) => return selected.one(field_scene::cook_field),
+        (Some("shared-animations"), 3 | 4) => return selected.optional(shared_animations::cook),
+        (Some("shared-animations-field"), 4) => {
+            return selected.one(shared_animations::cook_shared_animations_for_field);
+        }
+        (Some("shared-animation-bindings"), 3 | 4) => {
+            return selected.optional(shared_animations::cook_shared_animation_bindings);
+        }
+        (Some("battle-formations"), 3) => return battle_formations::cook(&destination),
+        (Some("battle-recoil"), 3) => battle_recoil::cook,
+        (Some("battle-party-mappings"), 3) => {
+            return battle_party_mappings::cook(extracted, library).map(|_| ());
+        }
+        (Some("battle-effect-tints"), 3) => battle_effect_tints::cook,
+        (Some("battle-effects"), 3) => battle_effect_recipes::cook,
+        (Some("battle-effect-atlases"), 3) => {
+            return battle_effect_media::cook_battle_effect_atlases(extracted, library).map(|_| ());
+        }
+        (Some("battle-effect-models"), 3) => {
+            return battle_effect_media::cook_battle_effect_models(extracted, library).map(|_| ());
+        }
+        (Some("battle-common-effects"), 3) => battle_effect_recipes::cook_common_effects,
+        (Some("battle-technique-effects"), 3) => battle_effect_recipes::cook_technique_effects,
+        (Some("battle-scene-mappings"), 3) => battle_scene_mappings::cook,
+        (Some("battle-skill-mappings"), 3) => battle_scene_mappings::cook_battle_skill_mappings,
+        (Some("battle-event-scripts"), 3 | 4) => {
+            return selected.optional(battle_event_scripts::cook);
+        }
+        (Some("battle-event-media"), 3 | 4) => return selected.optional(battle_event_media::cook),
+        (Some("battle-scene-parameters"), 4) => {
+            return selected.one(battle_scene_package::cook_battle_scene_parameters);
+        }
+        (Some("battle-simple-scene"), 4) => return selected.one(battle_scene_package::cook),
+        (Some("battle-skill"), 4) => return selected.one(battle_skill_package::cook),
+        (Some("battle-effect-texture"), 5) => {
+            return selected.pair(battle_effect_media::cook_battle_effect_texture);
+        }
+        (Some("battle-party-model"), 5) => return selected.pair(battle_party_model::cook),
+        (Some("battle-projectiles"), 3) => battle_projectiles::cook,
+        (Some("battle-defense"), 3) => battle_defense::cook,
+        (Some("battle-unison"), 3) => return battle_unison::cook(&destination),
+        (Some("battle-trails"), 3) => {
+            return battle_trails::cook(extracted, library)
+                .context("publish named battle trail materials");
+        }
+        (Some("battle-equipment"), 4) => return selected.one(battle_equipment::cook),
+        (Some("battle-victory-groups"), 3) => battle_victory_groups::cook,
+        (Some("battle-audio"), 3) => battle_audio::cook,
+        (Some("battle-stage-mappings"), 3) => battle_stages::cook_battle_stage_mappings,
+        (Some("battle-stage"), 4) => return selected.one(battle_stages::cook),
+        (Some("battle-ui-portraits"), 3) => battle_ui_portraits::cook,
+        (Some("battle-ui-hud"), 3) => battle_ui_hud::cook,
+        (Some(owner @ ("battle-enemy-media" | "battle-enemy-effects")), 4) => {
+            let ids = args[3]
+                .to_str()
+                .context("enemy IDs are not UTF-8")?
+                .split(',')
+                .map(|id| id.parse::<u8>().context("invalid enemy ID"))
+                .collect::<Result<Vec<_>>>()?;
+            let cook = if owner == "battle-enemy-media" {
+                battle_enemy_media::cook
+            } else {
+                battle_enemy_effects::cook
+            };
+            return cook(extracted, library, &ids);
+        }
+        (Some("battle-enemy-rules"), 4) => return selected.one(battle_enemy_rules::cook),
+        (Some("battle-enemy-mappings"), 3) => battle_enemy_mappings::cook,
+        (Some("menu-catalogues"), 3) => return menu_catalogues::cook(&destination),
+        (Some("menu-art"), 3) => menu_art::cook,
+        (Some("menu-figurines"), 3) => return menu_figurines::cook(&destination),
+        (Some("game-over"), 3) => game_over_screen::cook,
+        (Some("native-models"), 3) => field_resource_models::cook_native_models,
+        (Some("native-cameras"), 3) => field_resource_models::cook_native_cameras,
+        (Some("texture-banks"), 3) => shared_texture_banks::cook,
+        (Some("mesh-mappings"), 3) => {
+            return mesh_mappings::cook(extracted, library).context("publish model ID mappings");
+        }
+        (Some("menu-world-map"), 3) => return menu_world_map::cook(&destination),
+        (Some("menu-presentation"), 3) => menu_presentation::cook,
+        (Some("menu-synopsis"), 3) => menu_synopsis::cook,
+        (Some("menu-monster-book"), 3) => return menu_monster_book::cook(&destination),
+        (Some("field-directory"), 3) => {
+            return field_directory::cook(extracted, library).map(|_| ());
+        }
+        (Some("world-movement"), 3) => world_movement::cook,
+        (Some("world-encounters"), 3) => world_encounters::cook,
+        (Some("world-dust"), 3) => world_dust::cook,
+        (Some("world-actors-common"), 3) => world_actors::cook_world_actors_common,
+        (Some("world-actors-party"), 3) => world_actors::cook_world_actors_party,
+        (Some("world-cinematics"), 3 | 4) => return selected.optional(world_cinematics::cook),
+        (Some("world-definition"), 3) => world_definition::cook,
+        (Some("world-landmarks"), 3) => world_landmarks::cook,
+        (Some("world-markers"), 3) => world_markers::cook,
+        (Some("world-terrain-directory"), 3) => world_terrain_directory::cook_directory,
+        (Some("world-terrain"), 3) => world_terrain_directory::cook,
+        (Some("world-script"), 3) => world_script::cook,
+        (Some("world-skies"), 3) => world_skies::cook,
+        (Some("world-terrain-tile"), 4 | 5) if args.len() == 4 || args[4] == "alternate" => {
+            return world_terrain_tile::cook(
+                extracted,
+                library,
+                args[3].to_str().context("terrain owner is not UTF-8")?,
+                args.len() == 5,
+            );
+        }
+        (Some("movies"), 3 | 4) => return selected.optional(movies::cook),
+        _ => anyhow::bail!(
+            "unknown asset owner or invalid argument count: {:?}",
+            args[0]
         ),
-        Some("movies") => cooker::cook_movies(&extracted, &library, selection(&args)?),
-        _ => anyhow::bail!("unknown asset owner: {:?}", args[0]),
-    })
-    .with_context(|| format!("cook asset owner {:?}", args[0]))
+    };
+    job(extracted, library)
 }

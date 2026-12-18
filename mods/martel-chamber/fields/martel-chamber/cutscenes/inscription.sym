@@ -1,0 +1,26 @@
+pub task inscription() {
+    native::disable_mapped_input();
+    native::reset_camera_bounds();
+    native::move_actor(scenario::ActorSelector::Controlled, -510, 5398, 480, 5);
+    native::yield_command(scenario::WaitCondition::ActorMotion, scenario::ActorSelector::Controlled);
+    result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::ImmediateHeading, 180);
+    // Keep the lens north of the west pillar's moving bands.
+    native::set_camera_target_offset(0, 110, 108);
+    native::set_camera_orbit(333, 0, 0, 630);
+    native::yield_command(scenario::WaitCondition::Ticks, 30);
+    native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+        scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(stone), u16(summon));
+    call wait_line;
+    native::set_camera_target_offset(510, -720, 249);
+    native::set_camera_orbit(337, 0, 0, 1950);
+    native::yield_command(scenario::WaitCondition::Ticks, 30);
+    native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+        scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(stone), u16(transfer));
+    call wait_line;
+    native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::None,
+        scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(stone), u16(unite));
+    call wait_line;
+    call exploration_camera;
+    native::enable_mapped_input();
+    end;
+}

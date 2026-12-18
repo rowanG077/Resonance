@@ -121,7 +121,6 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
         lifetime: (lifetime > 0).then_some(lifetime as u32),
         velocity: vector(row, 0x24)?,
         acceleration: vector(row, 0x30)?,
-        spawn_offset: vector(row, 0x60)?,
         clamp_ground: flags & 0x40 != 0,
         active: (active_duration > 0)
             .then_some([active_start as u32, (active_start + active_duration) as u32]),
@@ -158,16 +157,19 @@ pub(crate) fn scene_record(row: &[u8], reset_scale: f32) -> Result<Projectile> {
             survives_contact: flags & 8 != 0,
             clashes: flags & 0x2000 != 0,
         },
-        birth_effect: effect(row, 0x5c),
-        ground_effect: effect(row, 0xe),
-        trail_effect: trail,
-        trail_interval,
         shadow: (flags & 0x400 == 0).then_some(ProjectileShadow {
             color: row[0x88..0x8c].try_into()?,
             additive: flags & 0x800000 != 0,
             radius,
         }),
-        unsupported_reason: None,
+        bindings: resonance_content::battle_projectile::NativeBindings {
+            spawn_offset: vector(row, 0x60)?,
+            birth_effect: effect(row, 0x5c),
+            ground_effect: effect(row, 0xe),
+            trail_effect: trail,
+            trail_interval,
+            unsupported_reason: None,
+        },
     })
 }
 
@@ -231,7 +233,10 @@ pub(crate) fn scene_hit(row: &[u8], recoil: u8) -> Result<ActionHit> {
 }
 
 fn spell(parameters: &[u8], id: u16) -> Result<&[u8]> {
-    let index = usize::from(id - 200);
+    let index = usize::from(
+        id.checked_sub(symphonia_constants::FIRST_SPELL_ACTION)
+            .context("not a spell action")?,
+    );
     ensure!(
         index < dol::u32(parameters, 0)? as usize,
         "missing resident spell {id}"
@@ -256,11 +261,22 @@ fn convert(root: &Path) -> Result<Table> {
     let module = Rel::read(fs::read(disc.join("US_r_Top2Btl.rel"))?)?;
     let reset_scale = float(module.slice(4, 0xce8, 4)?, 0)?;
     let records = rows
-        .chunks_exact(400)
+        .as_chunks::<400>()
+        .0
+        .iter()
         .map(|row| scene_record(row, reset_scale))
         .collect::<Result<_>>()?;
     let mut resident_spells = BTreeMap::new();
-    for (id, recoil) in [(200, 6), (204, 1), (208, 6), (212, 6), (216, 1), (220, 10)] {
+    use symphonia_constants::{ResidentSpellId, SupportSpellId};
+    for action in ResidentSpellId::ALL {
+        let recoil = match action {
+            ResidentSpellId::AquaEdge
+            | ResidentSpellId::WindBlade
+            | ResidentSpellId::StoneBlast => 6,
+            ResidentSpellId::FireBall | ResidentSpellId::Lightning => 1,
+            ResidentSpellId::Icicle => 10,
+        };
+        let id = action.raw();
         let source = spell(parameters, id)?;
         let start = dol::u32(source, 0)? as usize;
         let end = dol::u32(source, 4)? as usize;
@@ -272,14 +288,18 @@ fn convert(root: &Path) -> Result<Table> {
             ResidentSpell {
                 duration: dol::u16(source, 16)?,
                 hit: scene_hit(rules.get(..28).context("spell has no hit")?, recoil)?,
-                followup_hit: (id == 220)
+                followup_hit: (action == ResidentSpellId::Icicle)
                     .then(|| scene_hit(rules.get(28..56).context("spell has no followup hit")?, 7))
                     .transpose()?,
             },
         );
     }
     let mut support_durations = BTreeMap::new();
-    for id in [239, 242, 245, 248, 254, 273, 274, 275] {
+    for action in SupportSpellId::ALL {
+        if action == SupportSpellId::PurgatorySeal {
+            continue;
+        }
+        let id = action.raw();
         let duration = dol::u16(spell(parameters, id)?, 16)?;
         ensure!(duration > 0, "empty support spell duration");
         support_durations.insert(id, duration);
@@ -298,9 +318,9 @@ fn convert(root: &Path) -> Result<Table> {
     })
 }
 
-pub fn cook_battle_projectiles(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let table = convert(root)?;
-    let output = library.join("battle/projectiles.json");
+    let output = library.join("battle/projectiles.jsonc");
     crate::output::json(&output, &table)?;
     Ok(())
 }

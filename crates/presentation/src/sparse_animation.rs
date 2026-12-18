@@ -262,7 +262,7 @@ mod tests {
                     bind: Default::default(),
                     translation: Some(Channel {
                         interpolation: Interpolation::CubicSpline,
-                        times: vec![0.0, 0.06666666666666667],
+                        times: vec![0.0, 0.066_666_67],
                         values: vec![
                             [0.0, 0.0, 0.0],
                             [0.0, 0.0, 0.0],

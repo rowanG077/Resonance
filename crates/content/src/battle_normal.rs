@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 pub mod document;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(
     deny_unknown_fields,
     bound(
@@ -34,20 +34,35 @@ pub struct Attack<E = Event, C = Continuation> {
     pub events: Vec<(u16, E)>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", bound(deserialize = "H: Deserialize<'de>"))]
-pub enum Event<H = ActionHit> {
-    Effect(u16),
-    Pose(ActionPose),
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(
+    rename_all = "snake_case",
+    bound(
+        serialize = "H: Serialize, E: Serialize, S: Serialize, V: Serialize, P: Serialize, F: Serialize, M: crate::battle_motion::Label",
+        deserialize = "H: Deserialize<'de>, E: Deserialize<'de>, S: Deserialize<'de>, V: Deserialize<'de>, P: Deserialize<'de>, F: Deserialize<'de>, M: crate::battle_motion::Label"
+    )
+)]
+#[derive(symphonia_script::TryMap)]
+pub enum Event<
+    H = ActionHit,
+    E = u16,
+    S = u16,
+    V = Sound,
+    P = u8,
+    F = crate::battle_martial::ProjectileFeedback,
+    M = u16,
+> {
+    Effect(E),
+    Pose(ActionPose<M>),
     AnimationRate(f32),
     Contact(MeleeContact<H>),
     /// Release a shared projectile. A missing hit retains the technique's recipe.
     Projectile {
-        member: u8,
+        member: P,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hit: Option<H>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        feedback: Option<crate::battle_martial::ProjectileFeedback>,
+        feedback: Option<F>,
     },
     Throw {
         slot: WeaponSlot,
@@ -64,8 +79,6 @@ pub enum Event<H = ActionHit> {
         duration: u16,
         clearance: f32,
         /// Maximum planar travel, including the clearance beyond the target.
-        /// Older authored actions retain a finite, short-range lunge.
-        #[serde(default = "default_traversal_max_distance")]
         max_distance: f32,
     },
     /// Suppress hit reactions for this many updates; zero clears the protection.
@@ -88,8 +101,21 @@ pub enum Event<H = ActionHit> {
         slot: WeaponSlot,
         duration: u16,
     },
-    Sound(u16),
-    Voice(Option<Sound>),
+    Sound(S),
+    Voice(Option<V>),
+}
+
+impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
+    #[expect(
+        clippy::type_complexity,
+        reason = "Only the motion type changes across the seven event parameters."
+    )]
+    pub fn try_map_motion<N, Error>(
+        self,
+        bind: impl FnMut(M) -> Result<N, Error>,
+    ) -> Result<Event<H, E, S, V, P, F, N>, Error> {
+        self.try_map(Ok, Ok, Ok, Ok, Ok, Ok, bind)
+    }
 }
 
 impl<H> Event<H> {
@@ -124,13 +150,23 @@ impl Event {
 }
 
 /// Directional successors and the selection used for any other input.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 pub struct Continuation {
     pub directions: u8,
     pub fallback: Option<u8>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct WeaponFlight {
     pub outbound_ticks: u16,
     pub speed: f32,
@@ -138,25 +174,16 @@ pub struct WeaponFlight {
     pub direction_y: f32,
 }
 
-fn default_traversal_max_distance() -> f32 {
-    200.
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn legacy_target_traversal_gets_a_bounded_default() -> anyhow::Result<()> {
-        let event: Event =
-            serde_json::from_str(r#"{"traverse_target":{"duration":9,"clearance":70.0}}"#)?;
-        assert!(matches!(
-            event,
-            Event::TraverseTarget {
-                max_distance: 200.,
-                ..
-            }
-        ));
+    fn target_traversal_requires_a_distance() -> anyhow::Result<()> {
+        assert!(
+            serde_json::from_str::<Event>(r#"{"traverse_target":{"duration":9,"clearance":70.0}}"#)
+                .is_err()
+        );
         let explicit: Event = serde_json::from_str(
             r#"{"traverse_target":{"duration":9,"clearance":70.0,"max_distance":120.0}}"#,
         )?;

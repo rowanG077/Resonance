@@ -6,7 +6,7 @@ pub use resonance_content::battle_action::EnemyRequirements;
 
 /// An entry in the enemy catalogue, independent of its live actor slot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EnemyId(pub u8);
+pub struct EnemyId(pub u32);
 
 /// An actor's prepared enemy-choice row, distinct from its executable action.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -37,7 +37,7 @@ pub struct EnemyChoice {
     pub weight: u8,
     pub chain_group: u8,
     pub followup_chance: u8,
-    pub requirements: EnemyRequirements,
+    pub requirements: EnemyRequirements<u32>,
     pub target_policy: Option<TargetPolicy>,
     pub target_allies: bool,
     pub return_to_formation: bool,
@@ -358,9 +358,7 @@ impl Battle {
                                 && self.prepared.actor_setup[other_index]
                                     .enemy_decision
                                     .as_ref()
-                                    .is_some_and(|definition| {
-                                        u16::from(definition.enemy_id.0) == enemy
-                                    })
+                                    .is_some_and(|definition| definition.enemy_id.0 == enemy)
                         })
                     }
                 }
@@ -603,7 +601,7 @@ impl Battle {
         }
         let actor = sequence.actor;
         if self.actors[actor.index()].control != crate::Control::Enemy
-            || sequence.started_at == self.update
+            || sequence.at_admission(self.update)
             || sequence
                 .combo
                 .is_none_or(|window| sequence.age < window.opens_at)
@@ -828,8 +826,8 @@ impl Battle {
         if self.request_approach(
             crate::ActionRequest {
                 actor: owner,
-                target: target,
-                action: action,
+                target,
+                action,
             },
             target,
             parameters,
@@ -933,6 +931,7 @@ mod tests {
                 tp_cost: 0,
                 execution: crate::ActionExecution::Casting(std::sync::Arc::new(
                     crate::CastingDefinition {
+                        release_voice: None,
                         armor: None,
                         incantation_lead: None,
                         chant: vec![],
@@ -1169,12 +1168,13 @@ mod tests {
 
     #[test]
     fn enemy_followup_attempts_once_and_starts_the_next_group_on_the_next_update() -> Result<()> {
-        for (chance, group, disabled, chains) in [
-            (100, 2, false, true),
-            (0, 2, false, false),
-            (100, 1, false, false),
-            (100, 3, false, false),
-            (100, 2, true, false),
+        for (chance, group, disabled, chains, hasted) in [
+            (100, 2, false, true, false),
+            (100, 2, false, true, true),
+            (0, 2, false, false, false),
+            (100, 1, false, false, false),
+            (100, 3, false, false, false),
+            (100, 2, true, false, false),
         ] {
             let mut first = choice(crate::ActionKey(0), 1);
             first.chain_group = 1;
@@ -1192,12 +1192,19 @@ mod tests {
                     .push(EnemyChoiceId(1));
             }
             prepared.actors[1].movement.turning_disabled = true;
+            // Recorded handoff: action time 40 + blend 4 + two held visits.
+            let (checkpoint, handoff) = if hasted {
+                prepared.actors[1].haste = crate::ActionRate::new(100, 1);
+                (1, 1)
+            } else {
+                (44, 47)
+            };
             for (index, definition) in prepared.resources.actions.entries.iter_mut().enumerate() {
                 std::sync::Arc::make_mut(definition).execution =
                     crate::ActionExecution::Attack(crate::PreparedAttack {
                         contact_recovery: None,
                         opening: None,
-                        chain_at: (index == 0).then_some(44),
+                        chain_at: (index == 0).then_some(checkpoint),
                         chain_retry_at: None,
                         combo_input_until: None,
                         recovery_pose: None,
@@ -1218,8 +1225,7 @@ mod tests {
                 },
                 &mut Vec::new(),
             )?;
-            // Recorded handoff: action time 40 + blend 4 + two held visits.
-            for tick in 1..=47 {
+            for tick in 1..=handoff {
                 if tick == 20 {
                     battle.actors[1].hit_stop = 2;
                 }
@@ -1235,7 +1241,7 @@ mod tests {
                 });
                 assert_eq!(
                     started,
-                    chains && tick == 47,
+                    chains && tick == handoff,
                     "chance={chance}, group={group}, tick={tick}"
                 );
             }
@@ -1380,15 +1386,15 @@ mod tests {
             .enemy_decision
             .as_mut()
             .unwrap();
-        owner.enemy_id = EnemyId(10);
+        owner.enemy_id = EnemyId(70_000);
         owner.choices[0].requirements.max_enemies = None;
         owner.choices[0].requirements.predicates =
-            vec![resonance_content::battle_action::EnemyPredicate::AllyAbsent(10)];
+            vec![resonance_content::battle_action::EnemyPredicate::AllyAbsent(70_000)];
         battle.prepared.actor_setup[2]
             .enemy_decision
             .as_mut()
             .unwrap()
-            .enemy_id = EnemyId(10);
+            .enemy_id = EnemyId(70_000);
         battle.actors[2].availability = crate::ActorAvailability::Active;
         assert_eq!(
             battle.choose_enemy_action(ActorId(1))?,

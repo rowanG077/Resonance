@@ -53,7 +53,7 @@ pub(super) fn update(
     let Some(_) = &scene.candidate else {
         return;
     };
-    let input = controls.clone().sample(&scene.settings);
+    let input = controls.clone().sample();
     let last_page = scene.hud.results_on_last_page();
     let voice_busy = playback.as_ref().map_or_default(|p| p.busy_voices());
     let key = Key::Battle {

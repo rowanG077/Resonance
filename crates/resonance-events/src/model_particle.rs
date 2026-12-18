@@ -180,23 +180,37 @@ pub(crate) enum Property {
 impl Property {
     fn decode(property: i32, value: i32) -> Result<Option<Self>, String> {
         let scaled = value as f32 / PERCENT;
-        Ok(Some(match property {
-            420..=422 => Self::Position((property - 420) as usize, value as f32),
-            423..=425 => Self::Velocity((property - 423) as usize, scaled),
-            426..=428 => Self::Rotation((property - 426) as usize, scaled),
-            429..=431 => Self::Spin((property - 429) as usize, scaled),
-            432..=434 => Self::Scale((property - 432) as usize, scaled),
-            435..=437 => Self::Growth((property - 435) as usize, scaled),
-            438..=441 => Self::Color((property - 438) as usize, value.clamp(0, 255) as u8),
-            442 => Self::Speed(scaled),
-            443 => Self::Motion(if value & 1 == 0 {
+        use symphonia_constants::ModelParticleProperty as Key;
+        let index = |first: Key| (property - i32::from(first)) as usize;
+        Ok(Some(match Key::try_from(property) {
+            Ok(Key::PositionX | Key::PositionY | Key::PositionZ) => {
+                Self::Position(index(Key::PositionX), value as f32)
+            }
+            Ok(Key::VelocityXPercent | Key::VelocityYPercent | Key::VelocityZPercent) => {
+                Self::Velocity(index(Key::VelocityXPercent), scaled)
+            }
+            Ok(Key::RotationX | Key::RotationY | Key::RotationZ) => {
+                Self::Rotation(index(Key::RotationX), scaled)
+            }
+            Ok(Key::SpinX | Key::SpinY | Key::SpinZ) => Self::Spin(index(Key::SpinX), scaled),
+            Ok(Key::ScaleX | Key::ScaleY | Key::ScaleZ) => Self::Scale(index(Key::ScaleX), scaled),
+            Ok(Key::GrowthX | Key::GrowthY | Key::GrowthZ) => {
+                Self::Growth(index(Key::GrowthX), scaled)
+            }
+            Ok(Key::Red | Key::Green | Key::Blue | Key::Alpha) => {
+                Self::Color(index(Key::Red), value.clamp(0, 255) as u8)
+            }
+            Ok(Key::Speed) => Self::Speed(scaled),
+            Ok(Key::Motion) => Self::Motion(if value & 1 == 0 {
                 Motion::Velocity
             } else {
                 Motion::Direction
             }),
-            444..=446 => Self::Velocity((property - 444) as usize, value as f32),
-            447 => Self::Blend(value.try_into()?),
-            448 => Self::GravityAndFade(
+            Ok(Key::VelocityX | Key::VelocityY | Key::VelocityZ) => {
+                Self::Velocity(index(Key::VelocityX), value as f32)
+            }
+            Ok(Key::Blend) => Self::Blend(value.try_into()?),
+            Ok(Key::GravityAndFade) => Self::GravityAndFade(
                 (f32::from(value & 4 != 0) - f32::from(value & 1 != 0)) * GRAVITY,
                 if value & 8 != 0 {
                     Fade::Proportional
@@ -207,7 +221,7 @@ impl Property {
                 },
             ),
             // Particle shading uses its explicit tint; this flag does not change it.
-            449 => return Ok(None),
+            Ok(Key::Shading) => return Ok(None),
             _ => return Err(format!("unsupported model-particle property {property}")),
         }))
     }

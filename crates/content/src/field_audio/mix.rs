@@ -1,34 +1,39 @@
 //! Shared mixer settings. Places own selections and optional local acoustics;
 //! the library owns its volume curve and music-driven reverb changes once.
-use super::MusicReverbs;
+use super::reverb::{Buses, Parameters};
 use crate::{library::Snapshot, preparation::JSON_LIMIT};
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
-mod document;
+pub const PATH: &str = "audio/mix.jsonc";
 
-pub const PATH: &str = "audio/mix.json";
-
-#[derive(Debug, Clone, PartialEq, Deserialize)]
-#[serde(try_from = "document::Document")]
-pub struct Mix {
-    pub music_reverbs: MusicReverbs,
-    pub voice_gains: Vec<f32>,
-    pub field_reverbs: [[f32; 5]; 2],
-    pub battle_reverbs: [[f32; 5]; 2],
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    reverbs: BTreeMap<String, Parameters>,
+    field_reverbs: Buses<String>,
+    battle_reverbs: Buses<String>,
+    voice_gains: Vec<f32>,
 }
 
-impl Serialize for Mix {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.validate().map_err(serde::ser::Error::custom)?;
-        document::Document::from(self.clone()).serialize(serializer)
+/// The admitted mix retains every named preset and both sets of bus selections.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(try_from = "Document")]
+pub struct Mix(Document);
+
+impl TryFrom<Document> for Mix {
+    type Error = anyhow::Error;
+    fn try_from(document: Document) -> Result<Self> {
+        let mix = Self(document);
+        mix.validate()?;
+        Ok(mix)
     }
 }
 
 /// Prepared settings for one context; never serialized into each field.
 #[derive(Debug, Clone)]
 pub struct Environment {
-    pub music_reverbs: MusicReverbs,
     pub voice_gains: [f32; 128],
     pub reverbs: [[f32; 5]; 2],
 }
@@ -38,41 +43,81 @@ impl Mix {
         snapshot.json(PATH, JSON_LIMIT)
     }
 
+    pub fn from_native(
+        voice_gains: Vec<f32>,
+        field: [[f32; 5]; 2],
+        battle: [[f32; 5]; 2],
+    ) -> Result<Self> {
+        let mut reverbs = BTreeMap::new();
+        let mut preset = |name: &str, parameters: [f32; 5]| {
+            reverbs.insert(name.to_owned(), parameters.into());
+            name.to_owned()
+        };
+        Document {
+            field_reverbs: Buses {
+                auxiliary_a: preset("field", field[0]),
+                auxiliary_b: preset("field-effects", field[1]),
+            },
+            battle_reverbs: Buses {
+                auxiliary_a: preset("battle", battle[0]),
+                auxiliary_b: preset("battle-effects", battle[1]),
+            },
+            reverbs,
+            voice_gains,
+        }
+        .try_into()
+    }
+
     pub fn validate(&self) -> Result<()> {
-        self.music_reverbs.validate()?;
-        super::validate_voice_gains(&self.voice_gains)?;
-        validate_reverbs(self.field_reverbs)?;
-        validate_reverbs(self.battle_reverbs)
+        super::validate_voice_gains(&self.0.voice_gains)?;
+        for (name, preset) in &self.0.reverbs {
+            ensure!(!name.is_empty(), "empty reverb name");
+            preset
+                .validate()
+                .with_context(|| format!("reverb {name}"))?;
+        }
+        for buses in [&self.0.field_reverbs, &self.0.battle_reverbs] {
+            for name in [&buses.auxiliary_a, &buses.auxiliary_b] {
+                ensure!(self.0.reverbs.contains_key(name), "unknown reverb {name}");
+            }
+        }
+        Ok(())
+    }
+
+    fn resolve(&self, buses: &Buses<String>) -> [[f32; 5]; 2] {
+        [&buses.auxiliary_a, &buses.auxiliary_b].map(|name| self.0.reverbs[name].into())
+    }
+
+    pub fn field_reverbs(&self) -> [[f32; 5]; 2] {
+        self.resolve(&self.0.field_reverbs)
+    }
+
+    pub fn battle_reverbs(&self) -> [[f32; 5]; 2] {
+        self.resolve(&self.0.battle_reverbs)
     }
 
     pub fn environment(self, reverbs: [[f32; 5]; 2]) -> Result<Environment> {
         validate_reverbs(reverbs)?;
         Ok(Environment {
-            music_reverbs: self.music_reverbs,
-            voice_gains: super::validate_voice_gains(&self.voice_gains)?,
+            voice_gains: super::validate_voice_gains(&self.0.voice_gains)?,
             reverbs,
         })
     }
 }
 
-impl Environment {
-    pub fn program_reverbs(&self, music: Option<i16>) -> Result<[[f32; 5]; 2]> {
-        let mut parameters = self.reverbs;
-        if let Some(id) = music
-            && let Some(selected) = self.music_reverbs.for_song(id)?
-        {
-            parameters[0] = selected;
-        }
-        Ok(parameters)
-    }
-}
-
 fn validate_reverbs(reverbs: [[f32; 5]; 2]) -> Result<()> {
     for parameters in reverbs {
-        MusicReverbs::validate_preset(parameters)?;
+        super::reverb::Parameters::from(parameters).validate()?;
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests;
+
+pub fn register(registry: &mut crate::resources::Registry) -> Result<()> {
+    registry
+        .document("audio_mix", PATH, "assets::AudioMix")?
+        .validate(Mix::validate);
+    Ok(())
+}

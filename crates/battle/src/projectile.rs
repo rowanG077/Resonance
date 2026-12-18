@@ -79,8 +79,71 @@ pub struct ProjectileDefinition {
     pub contact: Option<ProjectileContact>,
 }
 
+impl ProjectileContact {
+    /// Projectile contacts follow their flight response, including when an action overrides the hit.
+    pub fn replace_hit(&mut self, mut hit: crate::HitRule, cooldown: u8) {
+        hit.overlimit_pause = false;
+        hit.reaction.direction = self.hit.reaction.direction;
+        self.hit = hit;
+        self.cooldown = cooldown;
+    }
+}
+
 impl ProjectileDefinition {
+    /// Bind a physical projectile once its owner has resolved the selected visual and hit resources.
+    pub fn from_document<B>(
+        source: &resonance_content::battle_projectile::Projectile<B>,
+        offset: [f32; 3],
+        mut hit: crate::HitRule,
+        cooldown: u8,
+        birth: Option<EffectAppearance>,
+        mut effects: ProjectileEffects,
+    ) -> Self {
+        let contact = &source.contact;
+        hit.overlimit_pause = false;
+        hit.guard.enabled &= !contact.bypass_guard;
+        hit.reaction.direction = contact.recoil_direction;
+        effects.spin_on_rebound = source
+            .motion
+            .response
+            .is_some_and(|r| r.ricochet || r.ricochet_on_deflect);
+        effects.shadow = source.shadow;
+        Self {
+            lifetime: source.lifetime,
+            velocity: source.velocity,
+            acceleration: source.acceleration,
+            clamp_ground: source.clamp_ground,
+            active: source.active,
+            offset,
+            birth,
+            motion: source.motion.clone(),
+            effects,
+            contact: Some(ProjectileContact {
+                hit,
+                cooldown,
+                repeat_limit: contact.repeat_limit,
+                radius: contact.radius,
+                height: contact.height,
+                shape: contact.shape,
+                offset: contact.offset,
+                radius_growth: contact.growth[0],
+                height_growth: contact.growth[1],
+                survives_contact: contact.survives_contact,
+                clashes: contact.clashes,
+            }),
+        }
+    }
+
     pub fn validate(&self) -> Result<()> {
+        let mut next = Some(self);
+        while let Some(projectile) = next {
+            projectile.validate_one()?;
+            next = projectile.effects.rebound_projectile.as_deref();
+        }
+        Ok(())
+    }
+
+    fn validate_one(&self) -> Result<()> {
         ensure!(
             self.lifetime.is_none_or(|duration| duration > 0)
                 && self.active.is_none_or(|[start, end]| start <= end),
@@ -202,14 +265,13 @@ impl ProjectileDefinition {
                 "projectile departure animation has no departure"
             );
         }
-        if let Some(projectile) = &self.effects.rebound_projectile {
+        if self.effects.rebound_projectile.is_some() {
             ensure!(
                 self.motion
                     .response
                     .is_some_and(|response| response.ricochet),
                 "follow-up projectile requires a contact ricochet"
             );
-            projectile.validate()?;
         }
         Ok(())
     }

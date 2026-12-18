@@ -1,4 +1,4 @@
-use symphonia_script::semantics::{self, NativeRegistry, OperatorForm};
+use symphonia_script::semantics::{self, NativeProcedure, OperatorForm};
 
 #[test]
 fn recovered_calculator_table_is_complete() {
@@ -23,38 +23,38 @@ fn recovered_calculator_table_is_complete() {
 }
 
 #[test]
-fn native_registry_is_data_driven_and_validated() {
-    let registry = NativeRegistry::from_json(
-        r#"{"schema_version":2,"game":"test","procedures":[{"opcode":10,"name":"play_sound","arguments":["sound_id"]}]}"#,
-    )
-    .unwrap();
-    assert_eq!(registry.get(10).unwrap().name, "play_sound");
-    assert!(
-        NativeRegistry::from_json(
-            r#"{"schema_version":2,"game":"test","procedures":[{"opcode":10,"name":"not valid"}]}"#
-        )
-        .is_err()
-    );
-
-    let retail = NativeRegistry::gqseaf();
-    assert_eq!(retail.iter().count(), 237);
+fn retail_native_catalogue_matches_the_original_dispatch_table() {
+    assert_eq!(NativeProcedure::iter().count(), 237);
     let expected = (1_u8..=0xF4)
         .filter(|opcode| !matches!(*opcode, 0x05..=0x09 | 0x5B | 0xEF))
         .collect::<Vec<_>>();
     assert_eq!(
-        retail.iter().map(|call| call.opcode).collect::<Vec<_>>(),
+        NativeProcedure::iter()
+            .map(|call| call.opcode)
+            .collect::<Vec<_>>(),
         expected
     );
-    assert!(retail.get(0x05).is_none());
-    assert!(retail.get(0xEF).is_none());
-    assert!(retail.get(0x01).unwrap().control_flow);
-    assert_eq!(retail.get(0xC6).unwrap().arguments.len(), 21);
-    let change_field = retail.get(0x40).unwrap();
+    assert!(NativeProcedure::get(0x05).is_none());
+    assert!(NativeProcedure::get(0xEF).is_none());
+    assert!(NativeProcedure::get(0x01).unwrap().control_flow);
+    assert_eq!(NativeProcedure::get(0xC6).unwrap().arguments.len(), 21);
+    let change_field = NativeProcedure::get(0x40).unwrap();
     assert_eq!(change_field.arguments.len(), 5);
-    assert_eq!(retail.get(0xD7).unwrap().name, "motion_command");
-    assert_eq!(retail.get(0xD7).unwrap().arguments[0], "operation");
-    assert_eq!(retail.get_by_name("motion_command").unwrap().opcode, 0xD7);
-    assert_eq!(retail.get(0xE1).unwrap().name, "configure_sound");
+    assert_eq!(
+        NativeProcedure::get(0xD7).unwrap().name,
+        "camera_path_command"
+    );
+    assert_eq!(
+        NativeProcedure::get(0xD7).unwrap().arguments[0],
+        "operation"
+    );
+    assert_eq!(
+        NativeProcedure::get_by_name("camera_path_command")
+            .unwrap()
+            .opcode,
+        0xD7
+    );
+    assert_eq!(NativeProcedure::get(0xE1).unwrap().name, "configure_sound");
 }
 
 #[test]
@@ -76,15 +76,16 @@ fn vm_constant_catalog_is_valid_and_complete_at_the_encoding_layer() {
 fn native_ids_cover_the_catalog_without_interpreter_control_flow() {
     use symphonia_script::NativeCall;
     assert_eq!(std::mem::size_of::<NativeCall>(), 1);
-    let catalog = NativeRegistry::gqseaf();
     for opcode in 0..=u8::MAX {
-        let expected = catalog.get(opcode).filter(|entry| !entry.control_flow);
+        let expected = NativeProcedure::get(opcode).filter(|entry| !entry.control_flow);
         let call = NativeCall::try_from(opcode).ok();
         assert_eq!(call.map(u8::from), expected.map(|entry| entry.opcode));
     }
     assert_eq!(
         NativeCall::ALL.len(),
-        catalog.iter().filter(|entry| !entry.control_flow).count()
+        NativeProcedure::iter()
+            .filter(|entry| !entry.control_flow)
+            .count()
     );
     assert_eq!(u8::from(NativeCall::ChangeField), 0x40);
     assert_eq!(u8::from(NativeCall::PlaySound), 0xe0);
@@ -93,7 +94,6 @@ fn native_ids_cover_the_catalog_without_interpreter_control_flow() {
 #[test]
 fn recovered_native_names_keep_the_original_stack_contracts() {
     use symphonia_script::NativeCall;
-    let registry = NativeRegistry::gqseaf();
     for (call, opcode, name, arity) in [
         (
             NativeCall::ReplacePartyMember,
@@ -133,13 +133,13 @@ fn recovered_native_names_keep_the_original_stack_contracts() {
         (NativeCall::WaitSkitTicks, 0xf3, "wait_skit_ticks", 1),
     ] {
         assert_eq!(u8::from(call), opcode);
-        let definition = registry.get_by_name(name).unwrap();
+        let definition = NativeProcedure::get_by_name(name).unwrap();
         assert_eq!(definition.opcode, opcode);
         assert_eq!(definition.arguments.len(), arity);
     }
-    let cooking = registry.get(0xc9).unwrap();
+    let cooking = NativeProcedure::get(0xc9).unwrap();
     assert_eq!(cooking.arguments, ["character_id", "recipe_id"]);
     assert_eq!(cooking.returns_value, Some(true));
-    assert!(registry.get(0x91).unwrap().yields);
-    assert!(registry.get(0xf3).unwrap().yields);
+    assert!(NativeProcedure::get(0x91).unwrap().yields);
+    assert!(NativeProcedure::get(0xf3).unwrap().yields);
 }

@@ -13,3 +13,7 @@ symphonia-script.workspace = true
 symphonia-script-compiler.workspace = true
 thiserror.workspace = true
 tempfile = "3"
+resonance-script-content.workspace = true
+
+[dev-dependencies]
+symphonia-constants.workspace = true

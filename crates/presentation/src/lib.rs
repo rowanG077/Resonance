@@ -21,16 +21,20 @@ macro_rules! profile_span {
 mod diagnostics;
 pub use diagnostics::{crash_context, write_crash_context_to};
 #[cfg(test)]
+#[path = "../../game/tests/common/menu_party.rs"]
+mod menu_fixture;
+#[cfg(test)]
 mod test_support;
 #[global_allocator]
 static ALLOCATOR: resonance_simulation_memory::Allocator = resonance_simulation_memory::Allocator;
 
 use anyhow::{Context as ContextExt, Result};
+use bevy::render::render_resource::TextureFormat;
 use bevy::{
     camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
-    image::{ImageLoaderSettings, ImageSampler},
+    image::ImageSampler,
     prelude::*,
-    render::render_resource::{TextureFormat, TextureUsages},
+    render::render_resource::TextureUsages,
     window::ExitCondition,
 };
 use resonance_content::{HEIGHT, TitleAssets, WIDTH};
@@ -49,6 +53,7 @@ mod audio;
 mod audio_output;
 mod battle;
 mod battle_view;
+pub use battle_view::preview::preview_effect;
 mod boot;
 pub use audio::{CueEvent, record_title_music};
 pub mod anti_aliasing;
@@ -154,8 +159,6 @@ pub struct RunOptions {
     pub assets: PathBuf,
     /// Enabled mod directories in ascending priority.
     pub mods: Vec<PathBuf>,
-    /// Optional editable source project containing explicit fields.json bindings.
-    pub script_root: Option<PathBuf>,
     pub capture_at: Option<CaptureAt>,
     pub presentation_start: Option<u32>,
     pub replay: Option<PathBuf>,
@@ -183,7 +186,7 @@ pub enum CaptureAt {
     TitleTick(u32),
     MovieFrame(u32),
     BootTick(u32),
-    LoadedField,
+    LoadedScene,
 }
 #[derive(Resource)]
 struct Replay(Option<resonance_game::replay::TitleReplay>);
@@ -273,7 +276,7 @@ pub fn run_with_display(
 ) -> Result<()> {
     let checkpoint = options
         .capture_at
-        .or_else(|| options.saves.load.as_ref().map(|_| CaptureAt::LoadedField))
+        .or_else(|| options.saves.load.as_ref().map(|_| CaptureAt::LoadedScene))
         .zip(options.capture.clone());
     let headless = options.headless();
     info!(
@@ -418,7 +421,7 @@ fn build_app(
             size
         }
     };
-    loading::install(&mut app, &assets, Some(&library));
+    loading::install(&mut app, Some(&library));
     *app.world()
         .resource::<loading::Resident>()
         .files
@@ -456,9 +459,7 @@ fn build_app(
             .disable::<bevy::gilrs::GilrsPlugin>();
     }
     app.insert_resource(Events(events));
-    let render_ready = RenderReady::default();
-    app.insert_resource(render_ready.clone())
-        .insert_resource(display::Display(resolution))
+    app.insert_resource(display::Display(resolution))
         .insert_resource(if no_window {
             display::OutputStage::Framebuffer
         } else {
@@ -599,12 +600,7 @@ fn build_app(
     let render_diagnostics = app.world().resource::<diagnostics::Diagnostics>().clone();
     app.get_sub_app_mut(bevy::render::RenderApp)
         .context("render application unavailable")?
-        .insert_resource(render_ready)
-        .insert_resource(render_diagnostics)
-        .add_systems(
-            bevy::render::Render,
-            check_pipelines.in_set(bevy::render::RenderSystems::Cleanup),
-        );
+        .insert_resource(render_diagnostics);
     field_warm::install(&mut app);
     battle::install(&mut app);
     game_over::install(&mut app)?;
@@ -755,10 +751,7 @@ fn setup(
         .iter()
         .flat_map(|art| std::iter::once(&art.image).chain(art.selected_image.iter()))
         .map(|image| TitleImage {
-            handle: server
-                .load_builder()
-                .with_settings(|s: &mut ImageLoaderSettings| s.is_srgb = false)
-                .load(image.path.clone()),
+            handle: server.load(image.path.clone()),
             size: [image.width, image.height],
         })
         .collect();
@@ -856,8 +849,8 @@ fn field_camera(
         return;
     };
     let track = &scene.assets.camera_tracks[&camera.resource];
-    // The title camera samples two updates behind the title counter.
-    let Ok(key) = camera.sample(events.0.tick().saturating_sub(2), track) else {
+    // Present the preceding real camera visit, including native seeks and rate changes.
+    let Ok(key) = camera.sample_previous(track) else {
         return;
     };
     let mut pose = Transform::from_translation(Vec3::from_array(key.position))
@@ -870,7 +863,7 @@ fn field_camera(
             .camera
             .as_ref()
             .filter(|c| c.resource == camera.resource && c.start_tick == camera.start_tick)
-        && let Ok(key) = next_camera.sample(next.tick().saturating_sub(2), track)
+        && let Ok(key) = next_camera.sample_previous(track)
     {
         let future = Transform::from_translation(Vec3::from_array(key.position))
             .with_rotation(Quat::from_array(key.orientation));

@@ -1,6 +1,7 @@
 use super::*;
 use resonance_content::grade::Benefit;
 use std::collections::BTreeSet;
+use symphonia_constants::ServiceCue;
 
 pub const VISIBLE: usize = 8;
 #[derive(Clone, Default)]
@@ -21,7 +22,7 @@ impl Menu {
             .unwrap()
     }
 
-    pub(super) fn step_grade_shop(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_grade_shop(&mut self, input: Input) -> Option<ServiceCue> {
         let left = input == Some(MenuAction::Left);
         let right = input == Some(MenuAction::Right);
         let up = input == Some(MenuAction::Up);
@@ -32,7 +33,7 @@ impl Menu {
         if let Some(yes) = &mut self.grade_shop.confirmation {
             if input == Some(MenuAction::Cancel) {
                 self.grade_shop.confirmation = None;
-                return Some(3);
+                return Some(ServiceCue::Cancel);
             }
             if input == Some(MenuAction::Confirm) {
                 if *yes {
@@ -41,17 +42,17 @@ impl Menu {
                         .buy_new_game_plus(shop, self.grade_shop.selected.clone())
                         .is_err()
                     {
-                        return Some(4);
+                        return Some(ServiceCue::Error);
                     }
                     self.party_changed = true;
                     self.closed = true;
                 }
                 self.grade_shop.confirmation = None;
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             }
             if left || right || up || down {
                 *yes = !*yes;
-                return Some(1);
+                return Some(ServiceCue::Navigate);
             }
             return None;
         }
@@ -68,14 +69,14 @@ impl Menu {
                     selected.retain(|benefit| !purchase.excludes.contains(benefit));
                 }
                 let Ok(cost) = shop.cost(&selected) else {
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 };
                 if cost > self.party().grade_hundredths {
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 }
                 self.grade_shop.selected = selected;
             }
-            return Some(2);
+            return Some(ServiceCue::Confirm);
         } else if up || down || page_up || page_down {
             let delta = if page_up {
                 -(VISIBLE as isize)
@@ -93,11 +94,11 @@ impl Menu {
                 VISIBLE,
                 delta,
             );
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         } else {
             return None;
         }
         self.grade_shop.first = self.grade_shop.row.saturating_sub(VISIBLE - 1);
-        Some(1)
+        Some(ServiceCue::Navigate)
     }
 }

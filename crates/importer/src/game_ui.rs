@@ -1,42 +1,45 @@
 //! The game tables and interface artwork, in their final library locations.
+use crate::*;
 use anyhow::{Context, Result};
-use std::path::Path;
 
-pub fn cook_game_ui(source: &Path, library: &Path) -> Result<Vec<u32>> {
+pub fn cook(destination: &Destination) -> Result<Vec<u32>> {
+    let source = destination.extraction()?;
+    let library = destination.path();
     // The world-map menu names field destinations from this mapping.
-    let fields = crate::cook_field_directory(source, library).context("field names")?;
+    let fields = field_directory::cook(source, library).context("field names")?;
 
-    crate::cook_manual(source, library).context("training manual")?;
-    crate::cook_rename(source, library).context("name editor")?;
-    crate::cook_options(source, library).context("customize")?;
-    crate::cook_titles(source, library).context("character titles")?;
-    crate::cook_ex_skills(source, library).context("EX skills")?;
-    crate::cook_strategy(source, library).context("strategy")?;
-    crate::cook_cooking(source, library).context("cooking")?;
-    crate::cook_items(source, library).context("items")?;
-    crate::cook_techniques(source, library).context("techniques")?;
-    crate::cook_characters(source, library).context("characters")?;
-    crate::cook_menu_catalogues(source, library).context("Grade Shop and crafting")?;
-    crate::cook_menu_figurines(source, library).context("figurine catalogue")?;
-    crate::cook_menu_synopsis(source, library).context("synopsis")?;
-    crate::cook_menu_presentation(source, library).context("menu presentation")?;
-    crate::cook_menu_world_map(source, library).context("world-map menu")?;
-    crate::cook_menu_monster_book(source, library).context("monster book")?;
+    manual::cook(source, library).context("training manual")?;
+    rename::cook(source, library).context("name editor")?;
+    options::cook(source, library).context("customize")?;
+    titles::cook(destination).context("character titles")?;
+    ex_skills::cook(destination).context("EX skills")?;
+    strategy::cook(source, library).context("strategy")?;
+    let menu = menu_sprites::read(source).context("menu atlas")?;
+    cooking::cook_with_menu(destination, &menu).context("cooking")?;
+    items::cook_with_menu(destination, &menu).context("items")?;
+    techniques::cook(destination).context("techniques")?;
+    characters::cook(destination).context("characters")?;
+    menu_catalogues::cook(destination).context("Grade Shop and crafting")?;
+    menu_figurines::cook(destination).context("figurine catalogue")?;
+    menu_synopsis::cook(source, library).context("synopsis")?;
+    menu_presentation::cook(source, library).context("menu presentation")?;
+    menu_world_map::cook(destination).context("world-map menu")?;
+    menu_monster_book::cook(destination).context("monster book")?;
 
-    crate::cook_dialogue_font(source, library).context("dialogue font")?;
-    crate::cook_dialogue_art(source, library).context("dialogue artwork")?;
-    crate::cook_battle_font(source, library).context("battle font")?;
-    crate::cook_menu_art(source, library).context("menu artwork")?;
-    crate::cook_battle_ui_portraits(source, library).context("battle portraits")?;
-    crate::cook_battle_ui_hud(source, library).context("battle interface")?;
-    crate::cook_boot(source, library).context("boot artwork")?;
-    crate::cook_ending(source, library).context("ending artwork")?;
-    crate::cook_title_screen(source, library).context("title screen")?;
-    crate::cook_ui_controls(source, library).context("controller help")?;
-    crate::cook_input_prompts(library).context("input button atlas")?;
-    crate::cook_ui_emotions(source, library).context("emotions")?;
-    crate::cook_ui_location_titles(source, library, None).context("location titles")?;
-    crate::cook_credits_screen(source, library).context("credits")?;
-    crate::cook_game_over_screen(source, library).context("game over")?;
+    dialogue_font::cook(source, library).context("dialogue font")?;
+    dialogue_font::cook_dialogue_art(source, library).context("dialogue artwork")?;
+    battle_font::cook(source, library).context("battle font")?;
+    menu_art::cook_with_menu(source, library, menu).context("menu artwork")?;
+    battle_ui_portraits::cook(source, library).context("battle portraits")?;
+    battle_ui_hud::cook(source, library).context("battle interface")?;
+    boot::cook(source, library).context("boot artwork")?;
+    ending::cook(source, library).context("ending artwork")?;
+    title_screen::cook(source, library).context("title screen")?;
+    ui_controls::cook(source, library).context("controller help")?;
+    input_prompts::cook(library).context("input button atlas")?;
+    ui_emotions::cook(source, library).context("emotions")?;
+    ui_location_titles::cook(source, library, None).context("location titles")?;
+    credits_screen::cook(source, library).context("credits")?;
+    game_over_screen::cook(source, library).context("game over")?;
     Ok(fields)
 }

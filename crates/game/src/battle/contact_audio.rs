@@ -1,7 +1,8 @@
 //! Prepare contact sound tables and actor voice choices from the encounter files.
 use super::{model::ModelSource, party::Character, voice::Resolver};
-use anyhow::{Context, Result, ensure};
+use anyhow::Result;
 use resonance_battle::Sound;
+use symphonia_constants::BattleCue;
 
 #[derive(Debug, Clone, Default)]
 pub struct ContactVoices {
@@ -37,59 +38,60 @@ pub fn prepare(
 ) -> Result<ContactAudio> {
     let source = resolver.party_table();
     let mut prepared = Vec::with_capacity(actors.len());
-    for &actor in actors {
-        let (neutral, colette) = match actor {
-            ModelSource::Party(character) => {
-                let index = character.index();
-                let neutral = *source
-                    .contact_sounds
-                    .party
-                    .get(index)
-                    .context("missing neutral contact cue")?;
-                (neutral, character == Character::Colette)
-            }
-            ModelSource::Enemy(_) => (54, false),
+    for actor in actors {
+        let neutral = match actor {
+            ModelSource::Party(owner) => resolver.sound(
+                &source.member(owner)?.contact_sound,
+                resonance_content::sound::Role::Effect,
+            )?,
+            ModelSource::Enemy(_) => Sound::from(BattleCue::EnemyContact),
             _ => anyhow::bail!("contact audio requires actor profiles"),
         };
-        ensure!(neutral != 0, "missing neutral contact cue");
-        let mut select = |field: fn(&resonance_content::battle_voice::Voices) -> Option<Sound>| {
-            resolver.select(actor, field, &mut resolve)
+        let colette = resolver.original_role(actor)? == Some(Character::Colette);
+        let mut select = |field: fn(
+            &resonance_content::battle_voice::Voices<resonance_content::sound::Key>,
+        ) -> Option<resonance_content::sound::Key>| {
+            resolver.select(actor.clone(), field, &mut resolve)
         };
         let voices = ContactVoices {
-            hurt: [select(|v| v.hurt[0])?, select(|v| v.hurt[1])?],
-            defeat: select(|v| v.defeat)?,
-            alternate_defeat: select(|v| v.alternate_defeat)?,
-            enemy_defeated: select(|v| v.enemy_defeated)?,
-            critical: select(|v| v.critical)?,
-            guard: select(|v| v.guard)?,
-            interrupted_cast: select(|v| v.interrupted_cast)?,
+            hurt: [
+                select(|v| v.hurt[0].clone())?,
+                select(|v| v.hurt[1].clone())?,
+            ],
+            defeat: select(|v| v.defeat.clone())?,
+            alternate_defeat: select(|v| v.alternate_defeat.clone())?,
+            enemy_defeated: select(|v| v.enemy_defeated.clone())?,
+            critical: select(|v| v.critical.clone())?,
+            guard: select(|v| v.guard.clone())?,
+            interrupted_cast: select(|v| v.interrupted_cast.clone())?,
             stunned: if colette {
-                resolver.absolute(actor, Some(Sound::Cue(725)), &mut resolve)?
+                resolver.absolute(
+                    actor.clone(),
+                    Some(Sound::from(BattleCue::ColetteStunned)),
+                    &mut resolve,
+                )?
             } else {
                 None
             },
         };
         prepared.push(ContactActorAudio {
-            neutral: resolve(Sound::Cue(neutral))?,
+            neutral: resolve(neutral)?,
             voices,
         });
     }
-    let elements = source
-        .contact_sounds
-        .elements
+    let elements: [resonance_content::sound::Key; 8] =
+        source.elemental_contact_sounds.clone().into();
+    let elements = elements
         .iter()
-        .map(|&cue| {
-            ensure!(cue != 0, "missing elemental contact cue");
-            resolve(Sound::Cue(u16::from(cue)))
-        })
+        .map(|key| resolve(resolver.sound(key, resonance_content::sound::Role::Effect)?))
         .collect::<Result<Vec<_>>>()?
         .try_into()
         .unwrap();
     Ok(ContactAudio {
         actors: prepared,
         elements,
-        guard: resolve(Sound::Cue(65))?,
-        guard_break: resolve(Sound::Cue(46))?,
-        overlimit: resolve(Sound::Cue(66))?,
+        guard: resolve(Sound::from(BattleCue::Guard))?,
+        guard_break: resolve(Sound::from(BattleCue::GuardBreak))?,
+        overlimit: resolve(Sound::from(BattleCue::OverLimit))?,
     })
 }

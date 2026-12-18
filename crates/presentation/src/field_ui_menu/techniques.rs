@@ -6,8 +6,7 @@ pub(super) fn target_cursor(menu: &Menu, slot: usize) -> [f32; 2] {
 }
 
 fn target_cursor_page(page: Page<'_>, slot: usize) -> [f32; 2] {
-    let count = page.party.formation.len();
-    let panel_x = target_panel_x(count);
+    let panel_x = target_panel_x(page.party_count());
     [
         panel_x + 16. + (slot / 4) as f32 * 188.,
         110. + (slot % 4) as f32 * 65.,
@@ -29,8 +28,8 @@ fn slot_y(slot: usize, unison: bool) -> f32 {
 impl Drawing<'_> {
     fn arte_bindings_page(&mut self, page: Page<'_>) -> Result<[f32; 2]> {
         let state = page.state;
-        let member = page.member();
         let owner = page.member_index();
+        let member = &page.party.members[owner];
         self.opacity = 255;
         self.offset = [0.; 2];
         self.heading("Artes")?;
@@ -44,13 +43,7 @@ impl Drawing<'_> {
             cursor = [448., 76.];
         }
         self.text(page.character_name(owner), [40., 64.], 24., GOLD)?;
-        let mode = page
-            .party
-            .settings
-            .battle_controls
-            .get(state.character)
-            .copied()
-            .unwrap_or(2);
+        let mode = page.control_mode();
         self.text(
             ["Manual", "Semi-Auto", "Auto"][usize::from(mode)],
             [460., 68.],
@@ -62,8 +55,8 @@ impl Drawing<'_> {
             },
         )?;
 
-        let list = page.technique_list();
-        for (offset, &id) in list.iter().skip(state.first).take(8).enumerate() {
+        let (list, selected) = page.displayed_techniques(owner);
+        for (offset, &key) in list.iter().skip(state.first).take(8).enumerate() {
             let y = 100. + offset as f32 * 25.;
             if state.first + offset == state.row
                 && matches!(
@@ -79,15 +72,15 @@ impl Drawing<'_> {
                 self.highlight([28., y, 580., 24.], 255);
                 cursor = [32., y + 8.];
             }
-            let learned = member.techniques.contains(&id);
+            let learned = member.techniques.contains(key);
             self.fitted_text(
-                &page.data.technique_text(id)?.name,
+                &page.data.technique_text(key)?.name,
                 [40., y + 1.],
                 [18., 22.],
                 252.,
                 if !learned { 1 } else { WHITE },
             )?;
-            if let Some(binding) = member.arte_bindings.iter().find(|b| b.technique == id) {
+            if let Some(binding) = member.arte_bindings.iter().find(|b| &b.technique == key) {
                 self.chord_icons(&binding.chord, [310., y], 24., 530.)?;
                 if binding
                     .chord
@@ -99,7 +92,7 @@ impl Drawing<'_> {
             } else {
                 self.text_size("-", [310., y + 2.], [14., 20.], GOLD)?;
             }
-            if member.disabled_techniques.contains(&id) {
+            if member.disabled_techniques.contains(key) {
                 self.text("AI off", [550., y], 12., DISABLED)?;
             }
         }
@@ -162,8 +155,8 @@ impl Drawing<'_> {
                 {
                     self.text_size(text, [28., 358. + line as f32 * 22.], [16., 20.], WHITE)?;
                 }
-            } else if let Some(selected) = page.selected_technique() {
-                let text = page.data.technique_text(selected.technique)?;
+            } else if let Some(selected) = &selected {
+                let text = page.data.technique_text(&selected.technique)?;
                 for (line, text) in self
                     .wrap_notice(&text.description, 16., 576.)?
                     .iter()
@@ -175,7 +168,7 @@ impl Drawing<'_> {
                 self.text_size(
                     &format!(
                         "TP: {}",
-                        page.technique_cost(owner, selected.technique).unwrap_or(0)
+                        page.arte_cost(owner, &selected.technique).unwrap_or(0)
                     ),
                     [520., 402.],
                     [16., 20.],
@@ -200,8 +193,12 @@ impl Drawing<'_> {
                 .pending_binding
                 .as_ref()
                 .context("Missing combo replacement")?;
-            let name = page.character_name(pending.previous.character);
-            let arte = &page.data.technique_text(pending.previous.technique)?.name;
+            let name = page.character_name(
+                page.party
+                    .member_index(&pending.previous.character)
+                    .map_err(anyhow::Error::msg)?,
+            );
+            let arte = &page.data.technique_text(&pending.previous.technique)?.name;
             let message =
                 format!("This combo is attached to {name}'s {arte}. Do you want to replace it?");
             let message = self.wrap_notice(&message, 24., 540.)?.join("\n");
@@ -210,7 +207,8 @@ impl Drawing<'_> {
                 .context("Missing replacement choices");
         }
         if state.focus == Focus::Target {
-            return self.tech_target_page(page);
+            let all = selected.is_some_and(|s| page.targets_all(&s.technique));
+            return self.tech_target_page(page, all);
         }
         Ok(cursor)
     }
@@ -259,7 +257,7 @@ impl Drawing<'_> {
         self.framed([16., 320., 604., 108.], true)?;
         let header = matches!(focus, Focus::Character | Focus::AssistCharacter);
         self.highlight([24., 60., 144., 24.], if header { 255 } else { 127 });
-        self.portrait(owner, member, [176., 20.])?;
+        self.portrait(member, [176., 20.])?;
         self.text(page.character_name(owner), [32., 60.], 24., WHITE)?;
         let [hp, tp] = member.maximum_vitals();
         self.gauge(false, [24., 85.], [16., 18.], member.hp, hp, Compact)?;
@@ -268,10 +266,11 @@ impl Drawing<'_> {
         let formation = party
             .formation
             .iter()
-            .position(|&id| usize::from(id - 1) == owner)
+            .position(|id| id == &member.character)
             .unwrap();
         if formation < 4 {
             self.frame([328., 18., 292., 32.])?;
+            let mode = usize::from(page.control_mode());
             let mut x = 340.;
             for (index, key) in ["tech_manual", "tech_semi_auto", "tech_auto_mode"]
                 .into_iter()
@@ -279,7 +278,7 @@ impl Drawing<'_> {
             {
                 let label = data.label(key)?;
                 let width = self.text_width(label, 18.)?;
-                let selected = index == usize::from(party.settings.battle_controls[formation]);
+                let selected = index == mode;
                 if focus == Focus::Control && selected {
                     self.highlight([x, 22., width, 20.], 255);
                     anchor = [x, 30.];
@@ -308,21 +307,23 @@ impl Drawing<'_> {
                     }
                 }
                 let id = if slot < 4 {
-                    member.shortcuts[slot]
+                    member.shortcuts[slot].as_ref()
+                } else if let Some(shortcut) = &member.assist_shortcuts[slot - 4] {
+                    self.text_size(
+                        page.character_name(
+                            party
+                                .member_index(&shortcut.character)
+                                .map_err(anyhow::Error::msg)?,
+                        ),
+                        [64., if slot == 4 { 192. } else { 232. }],
+                        [20.; 2],
+                        WHITE,
+                    )?;
+                    Some(&shortcut.technique)
                 } else {
-                    if let Some(shortcut) = member.assist_shortcuts[slot - 4] {
-                        self.text_size(
-                            page.character_name(shortcut.character),
-                            [64., if slot == 4 { 192. } else { 232. }],
-                            [20.; 2],
-                            WHITE,
-                        )?;
-                        shortcut.technique
-                    } else {
-                        0
-                    }
+                    None
                 };
-                if id != 0 {
+                if let Some(id) = id {
                     self.text_size(&data.technique_text(id)?.name, [64., y], [18., 20.], WHITE)?;
                 }
                 let button_y = y - if slot >= 4 { 10. } else { 0. };
@@ -341,7 +342,7 @@ impl Drawing<'_> {
                 }
             }
         }
-        let list = page.technique_list();
+        let (list, selected) = page.displayed_techniques(owner);
         let list_selected = matches!(underlying, Focus::List | Focus::AssistList);
         self.text_size(
             &format!(
@@ -381,16 +382,14 @@ impl Drawing<'_> {
             anchor = [x, y + 8.];
         }
         let starts = self.vertex_counts();
-        for (offset, &id) in list.iter().skip(state.first).take(visible).enumerate() {
+        for (offset, &key) in list.iter().skip(state.first).take(visible).enumerate() {
             let [x, y] = position(offset);
-            let tech = &data.techniques[usize::from(id)];
-            let tech_text = data.technique_text(id)?;
-            let color = if !member.techniques.contains(&id) {
+            let tech = &data.techniques[key];
+            let tech_text = data.technique_text(key)?;
+            let color = if !member.techniques.contains(key) {
                 1
-            } else if auto && member.disabled_techniques.contains(&id) {
+            } else if auto && member.disabled_techniques.contains(key) {
                 DISABLED
-            } else if !state.unison && !page.ready(owner, id) {
-                2
             } else {
                 WHITE
             };
@@ -413,7 +412,7 @@ impl Drawing<'_> {
             self.scroll_arrow(SCROLL_DOWN, if auto { [306., 266.] } else { [457., 280.] })?;
         }
         match focus {
-            Focus::Shortcuts if page.selected_technique().is_some() => {
+            Focus::Shortcuts if selected.is_some() => {
                 self.tech_hint(data, "tech_remove", 10, 612., 80.)?;
             }
             Focus::List if auto => {
@@ -435,21 +434,26 @@ impl Drawing<'_> {
             }
             _ => (),
         }
-        if let Some(selected) = page.tech_description() {
+        if focus != Focus::Target
+            && let Some(s) = &selected
+        {
             self.plane = 3;
             self.opacity = 255;
-            self.technique_description_cost(
-                party,
-                data,
-                selected,
-                page.at_save_point(),
-                page.technique_cost(selected.character, selected.technique),
-            )?;
+            let caster = if s.character == member.character {
+                owner
+            } else {
+                party
+                    .member_index(&s.character)
+                    .map_err(anyhow::Error::msg)?
+            };
+            let cost = page.arte_cost(caster, &s.technique);
+            self.technique_description_cost(&party.members[caster], data, &s.technique, cost)?;
         }
         self.plane = 5;
         if focus == Focus::Target {
             self.opacity = 255;
-            return self.tech_target_page(page);
+            let all = selected.is_some_and(|s| page.targets_all(&s.technique));
+            return self.tech_target_page(page, all);
         }
         self.opacity = 255;
         if state.unison {
@@ -518,21 +522,16 @@ impl Drawing<'_> {
 
     fn technique_description_cost(
         &mut self,
-        party: &resonance_events::party::Party,
+        caster: &resonance_events::party::Member,
         data: &resonance_content::menu_data::MenuData,
-        selected: resonance_events::party::TechniqueShortcut,
-        _at_save_point: bool,
+        key: &resonance_content::arte::document::Key,
         cost: Option<u32>,
     ) -> Result<()> {
         let tech = data
             .techniques
-            .get(usize::from(selected.technique))
+            .get(key)
             .context("technique definition was not prepared")?;
-        let tech_text = data.technique_text(selected.technique)?;
-        let caster = party
-            .members
-            .get(selected.character)
-            .context("technique description member is absent")?;
+        let tech_text = data.technique_text(key)?;
         self.shadowed_text(&tech_text.name, [40., 322.], 28., 2.)?;
         self.text(&tech_text.description, [48., 358.], 20., WHITE)?;
         self.text("TP : ", [488., 336.], 16., GOLD)?;
@@ -550,11 +549,7 @@ impl Drawing<'_> {
                 [456., 336.],
             );
         }
-        if let Some(&uses) = caster
-            .technique_uses
-            .get(&selected.technique)
-            .filter(|n| **n != 0)
-        {
+        if let Some(&uses) = caster.technique_uses.get(key).filter(|n| **n != 0) {
             // Draw each complete description below the next description during a crossfade,
             // before the usage frame and glyphs.
             let text_plane = self.plane;
@@ -576,21 +571,26 @@ impl Drawing<'_> {
         Ok(())
     }
 
-    pub(crate) fn tech_target_page(&mut self, page: Page<'_>) -> Result<[f32; 2]> {
+    fn tech_target_page(&mut self, page: Page<'_>, all: bool) -> Result<[f32; 2]> {
         let data = page.data;
-        let party = page.party;
         let state = page.state;
-        let all = page.tech_targets_all();
-        let target = usize::from(party.formation[state.target] - 1);
-        let member = &party.members[target];
-        let stats = page.target_stats(self.stats)?;
-        self.portrait(target, member, [32., 346.])?;
-        self.text_size(page.character_name(target), [96., 332.], [20.; 2], WHITE)?;
+        let (member, stats) = page.target_with_stats(self.stats)?;
+        let thrust = self
+            .library
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&member.character)?
+            .native_role
+            == Some(resonance_content::overworld::PartyCharacter::Lloyd);
+        self.portrait(member, [32., 346.])?;
+        let name = member
+            .display_name(data)
+            .context("missing Tech target name")?;
+        self.text_size(name, [96., 332.], [20.; 2], WHITE)?;
         self.gauge(false, [224., 332.], [16., 20.], member.hp, stats.hp, Full)?;
         self.gauge(true, [408., 332.], [16., 20.], member.tp, stats.tp, Full)?;
         for (i, (key, value)) in [
             ("strength", stats.strength),
-            (if target == 0 { "slash" } else { "attack" }, stats.slash),
+            (if thrust { "slash" } else { "attack" }, stats.slash),
             ("thrust", stats.thrust),
             ("defense", stats.defense),
             ("luck", stats.luck),
@@ -601,7 +601,7 @@ impl Drawing<'_> {
         .into_iter()
         .enumerate()
         {
-            if i == 2 && target != 0 {
+            if i == 2 && !thrust {
                 continue;
             }
             let [x, y] = [104. + (i % 4) as f32 * 128., 356. + (i / 4) as f32 * 24.];
@@ -616,12 +616,9 @@ impl Drawing<'_> {
             "tech_target"
         })?;
         let width = self.text_width(label, 20.)?;
-        let panel_width = if party.formation.len() > 4 {
-            384.
-        } else {
-            192.
-        };
-        let panel_x = target_panel_x(party.formation.len());
+        let count = page.party_count();
+        let panel_width = if count > 4 { 384. } else { 192. };
+        let panel_x = target_panel_x(count);
         let label_y = 20.;
         self.shade([
             316. - width / 2.,
@@ -637,8 +634,12 @@ impl Drawing<'_> {
             self.button(6, [320. - width / 2., label_y])?;
         }
         self.frame([panel_x, 60., panel_width, 264.])?;
-        for (slot, &id) in party.formation.iter().enumerate() {
-            let character = &party.members[usize::from(id - 1)];
+        for slot in 0..count {
+            let character = if slot == state.target {
+                member
+            } else {
+                page.member_at(slot)?
+            };
             let [hp, tp] = character.maximum_vitals();
             let x = panel_x + (slot / 4) as f32 * 188.;
             let y = 62. + (slot % 4) as f32 * 65.;
@@ -646,7 +647,7 @@ impl Drawing<'_> {
                 self.highlight([x + 16., y, 160., 64.], 255);
             }
             self.text(&(slot + 1).to_string(), [x, y + 20.], 16., WHITE)?;
-            self.portrait(usize::from(id - 1), character, [x + 16., y])?;
+            self.portrait(character, [x + 16., y])?;
             self.gauge(
                 false,
                 [x + 80., y + 7.],
@@ -704,10 +705,10 @@ impl Drawing<'_> {
         self.shade([52., 99., 592., 353.]);
         self.plane = 7;
         self.colored_frame([52., 99., 536., 250.], false, self.popup_color())?;
-        let list = page.technique_list();
-        let selected = list.get(state.row).context("missing technique to forget")?;
-        let tech = &data.techniques[usize::from(*selected)];
-        let tech_text = data.technique_text(*selected)?;
+        let (list, _) = page.displayed_techniques(page.tech_member_index());
+        let selected = *list.get(state.row).context("missing technique to forget")?;
+        let tech = &data.techniques[selected];
+        let tech_text = data.technique_text(selected)?;
         self.text(
             &tech_text.name,
             [
@@ -729,11 +730,11 @@ impl Drawing<'_> {
         for (i, id) in tech
             .alternatives
             .iter()
-            .filter(|id| **id != 0 && list.contains(id))
+            .filter(|id| list.contains(id))
             .enumerate()
         {
             self.text(
-                &data.technique_text(*id)?.name,
+                &data.technique_text(id)?.name,
                 [56. + (i % 2) as f32 * 264., y + (i / 2) as f32 * 24.],
                 20.,
                 WHITE,

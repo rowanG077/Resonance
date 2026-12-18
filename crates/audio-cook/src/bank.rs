@@ -157,7 +157,7 @@ impl<'a> Bank<'a> {
                 let extra = read::u32(descriptor, 28)? as usize;
                 let count = usize::from(read::u16(sections[0], extra)?);
                 let records = read::slice(sections[0], extra + 4, count * 10)?;
-                for record in records.chunks_exact(10) {
+                for record in records.as_chunks::<10>().0 {
                     let id = read::u16(record, 0)?;
                     let sound = Sound {
                         object: read::u16(record, 2)?,
@@ -401,7 +401,7 @@ impl<'a> Bank<'a> {
             at += 84;
         };
         let mut channels = [Channel::default(); 16];
-        for (channel, bytes) in channels.iter_mut().zip(record[4..].chunks_exact(5)) {
+        for (channel, bytes) in channels.iter_mut().zip(record[4..].as_chunks::<5>().0) {
             ensure!(
                 bytes.iter().all(|v| *v <= 127),
                 "invalid music setup control"
@@ -835,7 +835,7 @@ mod tests {
         project[40..52].copy_from_slice(&[0, 7, 10, 8, 31, 0, 255, 255, 0, 0, 255, 0]);
         project[52..64].copy_from_slice(&[0, 8, 20, 4, 0, 0, 255, 255, 0, 0, 255, 0]);
         project[64..66].copy_from_slice(&1u16.to_be_bytes());
-        for channel in project[68..148].chunks_exact_mut(5) {
+        for channel in project[68..148].as_chunks_mut::<5>().0 {
             channel.copy_from_slice(&[31, 127, 64, 25, 0]);
         }
         project[148..150].copy_from_slice(&u16::MAX.to_be_bytes());

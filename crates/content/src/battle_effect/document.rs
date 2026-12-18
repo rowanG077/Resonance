@@ -10,8 +10,8 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::Arc};
 
-pub const COMMON: &str = "battle/effects/common/effects.json";
-pub const TECHNIQUES: &str = "battle/effects/techniques/effects.json";
+pub const COMMON: &str = "battle/effects/common/effects.jsonc";
+pub const TECHNIQUES: &str = "battle/effects/techniques/effects.jsonc";
 
 mod programs;
 mod templates;
@@ -19,7 +19,7 @@ mod templates;
 mod tests;
 pub use templates::STUN_BIRD;
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, symphonia_script::AssetSchema)]
 #[serde(try_from = "Authored")]
 pub struct Definition {
     pub programs: Vec<Vec<super::ScheduledEvent>>,
@@ -28,7 +28,7 @@ pub struct Definition {
     pub artwork: Option<Artwork>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 struct Authored {
     #[serde(default, skip_serializing_if = "programs::Programs::is_empty")]
@@ -72,16 +72,14 @@ impl TryFrom<Authored> for Definition {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Artwork {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[serde(with = "super::labels::atlas::bindings")]
     pub textures: BTreeMap<u8, Vec<EffectTexture>>,
-    // Decode each optional visual independently, so one malformed edit does not
-    // prevent healthy model slots from loading in normal diagnostic mode.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub models: BTreeMap<u8, serde_json::Value>,
+    pub models: BTreeMap<u8, crate::battle_model::document::Model>,
 }
 
 impl Artwork {
@@ -89,16 +87,11 @@ impl Artwork {
         textures: BTreeMap<u8, Vec<EffectTexture>>,
         models: BTreeMap<u8, crate::battle_model::document::Model>,
     ) -> Result<Self> {
-        Ok(Self {
-            textures,
-            // Preserve the short decimal spelling of f32 material settings.
-            models: serde_json::from_slice(&serde_json::to_vec(&models)?)?,
-        })
+        Ok(Self { textures, models })
     }
 }
 
-/// Assemble from already captured bytes. This also serves the runtime reader;
-/// it never needs a synthetic legacy descriptor inserted into the file store.
+/// Assemble a source bank from the captured documents.
 pub fn read(
     path: &str,
     diagnostics: &Diagnostics,
@@ -109,11 +102,8 @@ pub fn read(
         .artwork
         .map(|artwork| -> Result<_> {
             let mut models = BTreeMap::new();
-            for (slot, value) in artwork.models {
-                let candidate =
-                    serde_json::from_value::<crate::battle_model::document::Model>(value)
-                        .map_err(anyhow::Error::from)
-                        .and_then(|model| model.prepare(&mut read));
+            for (slot, model) in artwork.models {
+                let candidate = model.prepare(&mut read);
                 if let Some(model) =
                     diagnostics.attempt(&format!("{path} model {slot}"), candidate)?
                 {
@@ -180,5 +170,5 @@ fn json<T: serde::de::DeserializeOwned>(
         bytes.len() <= JSON_LIMIT,
         "battle document exceeds size limit: {path}"
     );
-    serde_json::from_slice(&bytes).with_context(|| format!("decode battle document {path}"))
+    crate::library::decode(&bytes).with_context(|| format!("decode battle document {path}"))
 }

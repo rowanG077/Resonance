@@ -33,15 +33,17 @@ pub struct Store {
 }
 impl Store {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self::in_directory(root.into().join("saves"))
     }
-    pub fn path(&self, kind: Kind, slot: &SlotId) -> PathBuf {
-        self.root
-            .join(kind.directory())
-            .join(format!("slot-{}.json", slot.0))
+    /// Open a directory of slot files directly, without appending `saves/`.
+    pub fn in_directory(root: PathBuf) -> Self {
+        Self { root }
     }
-    pub fn list(&self, kind: Kind) -> Result<Vec<SlotId>> {
-        let entries = match fs::read_dir(self.root.join(kind.directory())) {
+    pub fn path(&self, slot: &SlotId) -> PathBuf {
+        self.root.join(format!("slot-{}.json", slot.0))
+    }
+    pub fn list(&self) -> Result<Vec<SlotId>> {
+        let entries = match fs::read_dir(&self.root) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error.into()),
@@ -64,33 +66,46 @@ impl Store {
         slots.sort();
         Ok(slots)
     }
-    pub fn read(&self, kind: Kind, slot: &SlotId) -> Result<Vec<u8>> {
-        let path = self.path(kind, slot);
+    pub fn read(&self, slot: &SlotId) -> Result<Vec<u8>> {
+        let path = self.path(slot);
         read_bounded(&path).with_context(|| format!("reading save {}", path.display()))
     }
-    pub fn write(&self, kind: Kind, slot: &SlotId, bytes: &[u8]) -> Result<()> {
+    pub fn write(&self, slot: &SlotId, bytes: &[u8]) -> Result<()> {
+        self.persist(slot, bytes, true)
+    }
+    /// Atomically claim a vacant slot without replacing an existing file.
+    pub fn write_new(&self, slot: &SlotId, bytes: &[u8]) -> Result<()> {
+        self.persist(slot, bytes, false)
+    }
+    fn persist(&self, slot: &SlotId, bytes: &[u8], replace: bool) -> Result<()> {
         decode::<serde::de::IgnoredAny>(bytes)?;
-        let path = self.path(kind, slot);
+        let path = self.path(slot);
         let parent = path.parent().unwrap();
         fs::create_dir_all(parent).context("create save directory")?;
         let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
         temporary.write_all(bytes)?;
         temporary.as_file().sync_all()?;
-        temporary.persist(&path).context("replace save slot")?;
+        if replace {
+            temporary.persist(&path).context("replace save slot")?;
+        } else {
+            temporary
+                .persist_noclobber(&path)
+                .context("create save slot")?;
+        }
         #[cfg(unix)]
         fs::File::open(parent)?.sync_all()?;
         Ok(())
     }
     /// The owner keeps this task until completion before writing the same slot again.
-    pub fn write_async(&self, kind: Kind, slot: SlotId, bytes: Vec<u8>) -> Result<WriteTask> {
+    pub fn write_async(&self, slot: SlotId, bytes: Vec<u8>) -> Result<WriteTask> {
         let store = self.clone();
         let (sender, receiver) = mpsc::sync_channel(1);
         thread::Builder::new()
             .name("save-writer".into())
             .spawn(move || {
                 let result = store
-                    .write(kind, &slot, &bytes)
-                    .with_context(|| format!("writing save {}", store.path(kind, &slot).display()));
+                    .write(&slot, &bytes)
+                    .with_context(|| format!("writing save {}", store.path(&slot).display()));
                 let _ = sender.send(result);
             })?;
         Ok(WriteTask(receiver))

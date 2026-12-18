@@ -11,10 +11,10 @@
     {"do":"hold", "keys":["interact"], "updates":1},
     {"do":"wait", "until":{"kind":"movie", "resource":1}, "max_updates":2400},
     {"do":"capture", "name":"story-movie"},
-    {"do":"wait", "until":{"kind":"field", "map_id":340}, "keys":["interact"], "tap_every":12, "max_updates":2400},
+    {"do":"wait", "until":{"kind":"field", "field":"fields/iselia-0340"}, "keys":["interact"], "tap_every":12, "max_updates":2400},
     {"do":"wait", "until":{"kind":"dialogue", "contains":"Never mind."}, "keys":["interact"], "tap_every":12, "max_updates":2400},
     {"do":"capture", "name":"classroom-dialogue"},
-    {"do":"wait", "until":{"kind":"field", "map_id":340, "free_control":true}, "keys":["interact"], "tap_every":12, "max_updates":9000},
+    {"do":"wait", "until":{"kind":"field", "field":"fields/iselia-0340", "free_control":true}, "keys":["interact"], "tap_every":12, "max_updates":9000},
     {"do":"capture", "name":"player-control"}
   ]
 }

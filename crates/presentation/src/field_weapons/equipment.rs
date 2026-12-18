@@ -6,8 +6,7 @@ use crate::{
 use anyhow::{Context as ContextExt, Result, ensure};
 use bevy::prelude::*;
 use resonance_content::{
-    battle_model::{Attachment, AttachmentTextureAnimation},
-    model_preview::PreviewPart,
+    battle_model::AttachmentTextureAnimation, items::Key as ItemKey, model_preview::PreviewPart,
     prepared::Files,
 };
 use std::{
@@ -15,72 +14,33 @@ use std::{
     sync::{Arc, atomic::Ordering},
     time::Instant,
 };
+use symphonia_constants::EquipmentClass;
+use symphonia_constants::EquipmentSlot;
+use symphonia_constants::ItemCategory;
 
 #[derive(Resource, Default)]
 pub(crate) struct EquipmentCache {
-    pub(super) equipment: BTreeMap<u16, Equipment>,
-    pub(super) failed: BTreeSet<u16>,
-    pending: Option<(u16, Task<Captured>)>,
-    loads: crate::loading::LoadTasks,
-    files: BTreeMap<String, Arc<[u8]>>,
-    published: Option<std::sync::Weak<Files>>,
+    pub(super) equipment: BTreeMap<ItemKey, Equipment>,
+    pending: Option<(ItemKey, Task<Captured>)>,
 }
 
 impl EquipmentCache {
     pub(super) fn assets_ready(&self, world: &resonance_events::GameWorld) -> bool {
-        equipped(world).all(|item| {
-            self.failed.contains(&item)
-                || self.equipment.get(&item).is_some_and(|model| model.ready)
-        })
-    }
-
-    fn publish_files(
-        &mut self,
-        resident: &Resident,
-        live: &mut Option<ResMut<crate::new_game::Session>>,
-    ) -> Result<()> {
-        let current = resident
-            .files
-            .read()
-            .unwrap()
-            .clone()
-            .context("field weapons have no resident files")?;
-        if self
-            .published
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-            .is_some_and(|files| Arc::ptr_eq(&files, &current))
-        {
-            return Ok(());
-        }
-        let mut files = current;
-        if self.files.keys().any(|path| !files.contains_key(path)) {
-            let files = Arc::make_mut(&mut files);
-            for (path, bytes) in &self.files {
-                if !files.contains_key(path) {
-                    files.disk_bytes += bytes.len() as u64;
-                    files.insert(path.clone(), bytes.clone());
-                }
-            }
-        }
-        *resident.files.write().unwrap() = Some(files.clone());
-        if let Some(session) = live.as_mut().filter(|s| s.is_field()) {
-            let assets = session.field_assets().clone();
-            session.install_field_assets(assets, files.clone());
-        }
-        self.published = Some(Arc::downgrade(&files));
-        Ok(())
+        equipped(world).all(|item| self.equipment.get(&item).is_some_and(|model| model.ready))
     }
 }
 
-pub(super) fn equipped(world: &resonance_events::GameWorld) -> impl Iterator<Item = u16> + '_ {
+pub(super) fn equipped(world: &resonance_events::GameWorld) -> impl Iterator<Item = ItemKey> + '_ {
     world.party.iter().flat_map(|party| {
         party
             .members
             .iter()
-            .enumerate()
-            .flat_map(|(index, member)| member_equipment(index, member))
-            .filter(|item| *item != 0)
+            .flat_map(|member| {
+                member.equipment[EquipmentSlot::Weapon.index()]
+                    .iter()
+                    .chain(member.equipment[EquipmentSlot::Arm.index()].iter())
+            })
+            .cloned()
     })
 }
 
@@ -89,6 +49,7 @@ pub(super) struct Equipment {
     pub(super) layers: Vec<Layer>,
     pub(super) ready: bool,
     pub(super) started: Instant,
+    pub(super) _loads: crate::loading::LoadTasks,
 }
 
 pub(super) struct Layer {
@@ -126,27 +87,35 @@ impl CapturedLayer {
 
 pub(super) fn capture(
     library: &resonance_content::library::Library,
-    item: u16,
+    item: &ItemKey,
     diagnostics: &resonance_content::diagnostics::Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Captured> {
+    ensure!(!cancelled(), "field equipment preparation cancelled");
     let mut snapshot = library.snapshot();
-    let attachment = resonance_content::battle_model::document::capture_equipment(
-        &mut snapshot,
-        item,
-        diagnostics,
-        cancelled,
-    )?;
-    let shield = matches!(attachment, Attachment::Shield(_));
+    let definition = snapshot.capture_resource(item)?;
+    let shield = definition.category.equipment_kind() == Some(EquipmentClass::Arm);
+    let kendama = definition.category == ItemCategory::Kendama;
     let mut layers = Vec::new();
-    if let Attachment::Weapon(weapon) | Attachment::Shield(weapon) = attachment {
+    if let Some(model) = definition.model {
+        let weapon = resonance_content::battle_model::document::capture_equipment(
+            &mut snapshot,
+            &model,
+            diagnostics,
+            cancelled,
+        )?;
+        ensure!(
+            !weapon.parts.is_empty(),
+            "field equipment {item} has no model parts"
+        );
         for (slot, model) in weapon.parts {
             let controls = weapon.uv_animation.get(&slot);
             let primary = layers.len();
             for mut preview in model.layers {
                 // Kendamas carry combat-linked motion banks rather than an
                 // autoplay selection. Field scenes use their authored idle.
-                if preview.animation.is_none()
+                if kendama
+                    && preview.animation.is_none()
                     && preview
                         .scene
                         .clips
@@ -225,22 +194,10 @@ fn validate_texture_animation(
     Ok(())
 }
 
-fn member_equipment(index: usize, member: &resonance_events::party::Member) -> [u16; 2] {
-    // The other characters use this equipment slot for non-carried armour.
-    [
-        member.equipment[0],
-        if matches!(index, 5 | 8) {
-            member.equipment[5]
-        } else {
-            0
-        },
-    ]
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn prepare(
     mut cache: ResMut<EquipmentCache>,
-    mut live: Option<ResMut<crate::new_game::Session>>,
+    live: Option<Res<crate::new_game::Session>>,
     checkpoint: Option<Res<crate::field_view::Session>>,
     resident: Res<Resident>,
     mut assets: crate::model_asset::ModelAssets,
@@ -250,66 +207,43 @@ pub(crate) fn prepare(
         return;
     }
     let result = (|| -> Result<()> {
-        cache.publish_files(&resident, &mut live)?;
         if let Some((item, task)) = &cache.pending
             && let Some(result) = task.poll()?
         {
-            let item = *item;
+            let item = item.clone();
             cache.pending = None;
-            match result {
-                Ok(captured) => {
-                    for (path, bytes) in captured.files.iter() {
-                        cache.files.insert(path.clone(), bytes.clone());
-                    }
-                    cache.published = None;
-                    cache.publish_files(&resident, &mut live)?;
-                    let layers = captured
-                        .layers
-                        .into_iter()
-                        .map(|layer| layer.load(&assets.server, &cache.loads))
-                        .collect();
-                    cache.equipment.insert(
-                        item,
-                        Equipment {
-                            shield: captured.shield,
-                            layers,
-                            ready: false,
-                            started: Instant::now(),
-                        },
-                    );
-                }
-                Err(error) => {
-                    cache.failed.insert(item);
-                    failures.skip(
-                        "field equipment capture",
-                        error.context(format!("item {item}")),
-                    );
-                }
-            }
+            let captured = result.with_context(|| format!("field equipment {item}"))?;
+            let loads = resident.scope(Arc::new(captured.files));
+            let layers = captured
+                .layers
+                .into_iter()
+                .map(|layer| layer.load(&assets.server, &loads))
+                .collect();
+            cache.equipment.insert(
+                item,
+                Equipment {
+                    shield: captured.shield,
+                    layers,
+                    ready: false,
+                    started: Instant::now(),
+                    _loads: loads,
+                },
+            );
         }
-        let mut failed = Vec::new();
-        for (&item, equipment) in &mut cache.equipment {
+        for (item, equipment) in &mut cache.equipment {
             if equipment.ready {
                 continue;
             }
             let resolved = equipment.layers.iter_mut().try_fold(true, |ready, layer| {
-                if let Some(error) = layer.art.load_error(&assets.server) {
-                    anyhow::bail!("{error}");
-                }
                 Ok::<_, anyhow::Error>(layer.art.resolve(&mut assets)? && ready)
             });
             match resolved {
                 Ok(ready) if ready || equipment.started.elapsed().as_secs() < 30 => {
                     equipment.ready = ready
                 }
-                Ok(_) => failed.push((item, anyhow::anyhow!("equipment {item} load timed out"))),
-                Err(error) => failed.push((item, error)),
+                Ok(_) => anyhow::bail!("equipment {item} load timed out"),
+                Err(error) => return Err(error.context(format!("field equipment {item}"))),
             }
-        }
-        for (item, error) in failed {
-            cache.equipment.remove(&item);
-            cache.failed.insert(item);
-            failures.skip("field equipment preparation", error);
         }
         let field = if let Some(checkpoint) = &checkpoint {
             &checkpoint.0
@@ -330,8 +264,8 @@ pub(crate) fn prepare(
         }
         let Some(item) = wanted
             .iter()
-            .copied()
-            .find(|item| !cache.equipment.contains_key(item) && !cache.failed.contains(item))
+            .find(|item| !cache.equipment.contains_key(*item))
+            .cloned()
         else {
             return Ok(());
         };
@@ -341,9 +275,9 @@ pub(crate) fn prepare(
         };
         let diagnostics = resident.diagnostics.clone();
         cache.pending = Some((
-            item,
+            item.clone(),
             Task::spawn(format!("weapon item {item:?}"), move |stop| {
-                capture(&library, item, &diagnostics, &|| {
+                capture(&library, &item, &diagnostics, &|| {
                     stop.load(Ordering::Acquire)
                 })
             })?,
@@ -358,25 +292,63 @@ pub(crate) fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::asset::io::{AssetReader, Reader};
+    use std::path::Path;
+
     #[test]
-    fn cached_bytes_are_republished_after_field_residency_changes() -> Result<()> {
+    fn cached_equipment_bytes_remain_scoped_after_field_residency_changes() -> Result<()> {
         let resident = Resident::default();
-        *resident.files.write().unwrap() = Some(Arc::new(Files::default()));
+        let first = Arc::new(Files::default());
+        *resident.files.write().unwrap() = Some(first.clone());
         let bytes: Arc<[u8]> = Arc::from([1, 2, 3]);
-        let mut cache = EquipmentCache::default();
-        cache.files.insert("weapon.glb".into(), bytes.clone());
-        cache.publish_files(&resident, &mut None)?;
-        let first = resident.files.read().unwrap().clone().unwrap();
-        *resident.files.write().unwrap() = Some(Arc::new(Files::default()));
-        cache.publish_files(&resident, &mut None)?;
-        let second = resident.files.read().unwrap().clone().unwrap();
+        let payload = Arc::downgrade(&bytes);
+        let mut files = Files::default();
+        files.insert("weapon.glb".into(), bytes);
+        let files = Arc::new(files);
+        let captured = Arc::downgrade(&files);
+        let equipment = Equipment {
+            shield: false,
+            layers: Vec::new(),
+            ready: true,
+            started: Instant::now(),
+            _loads: resident.scope(files),
+        };
+        let read = || -> Result<Vec<u8>> {
+            let mut reader =
+                bevy::tasks::block_on(AssetReader::read(&resident, Path::new("weapon.glb")))?;
+            let mut bytes = Vec::new();
+            bevy::tasks::block_on(reader.read_to_end(&mut bytes))?;
+            Ok(bytes)
+        };
+        assert_eq!(read()?, [1, 2, 3]);
+        assert!(Arc::ptr_eq(
+            &first,
+            resident.files.read().unwrap().as_ref().unwrap()
+        ));
+        let second = Arc::new(Files::default());
+        *resident.files.write().unwrap() = Some(second.clone());
         assert!(!Arc::ptr_eq(&first, &second));
-        assert!(Arc::ptr_eq(&bytes, &second.read("weapon.glb")?));
-        cache.publish_files(&resident, &mut None)?;
+        assert_eq!(read()?, [1, 2, 3]);
+        assert!(Arc::ptr_eq(
+            &payload.upgrade().context("equipment payload retired")?,
+            &captured
+                .upgrade()
+                .context("equipment inputs retired")?
+                .read("weapon.glb")?
+        ));
+        assert!(!second.contains_key("weapon.glb"));
         assert!(Arc::ptr_eq(
             &second,
             resident.files.read().unwrap().as_ref().unwrap()
         ));
+        // Loader tickets retain their captured generation even after the item retires.
+        let ticket = equipment._loads.ticket();
+        drop(equipment);
+        assert!(captured.upgrade().is_some());
+        assert_eq!(read()?, [1, 2, 3]);
+        drop(ticket);
+        assert!(captured.upgrade().is_none());
+        assert!(payload.upgrade().is_none());
         Ok(())
     }
 }

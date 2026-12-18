@@ -1,5 +1,6 @@
 //! Shared block controls; room scripts retain ownership of puzzle responses.
 use super::{FieldInput, navigation::WalkMesh};
+use anyhow::{Context, Result};
 use resonance_content::field::ServiceMotion;
 use resonance_events::input::Button;
 use resonance_events::{Animation, EventRuntime, GameWorld};
@@ -10,8 +11,11 @@ const STEP: f32 = CELL / MOVE_UPDATES as f32;
 const MOVE_UPDATES: u8 = 50;
 const STICK_THRESHOLD: f32 = 0.75;
 const BLEND_UPDATES: u32 = 2;
+#[cfg(test)]
 const HOLD_CLIP: u16 = ServiceMotion::HoldBlock as u16;
+#[cfg(test)]
 const PUSH_CLIP: u16 = ServiceMotion::PushBlock as u16;
+#[cfg(test)]
 const PULL_CLIP: u16 = ServiceMotion::PullBlock as u16;
 
 #[derive(Clone, Copy)]
@@ -67,6 +71,8 @@ struct Grip {
     instance: u64,
     player: i32,
     player_instance: u64,
+    model: u32,
+    motions: [Animation; 3],
     facing: Direction,
     phase: Phase,
 }
@@ -98,19 +104,48 @@ impl Blocks {
             })
         })
     }
-    pub fn step(&mut self, events: &mut EventRuntime, mesh: &WalkMesh, input: FieldInput) {
-        let Some(grip) = self.grip.as_mut() else {
-            if !input.pressed(Button::Accept) || !events.player_has_control() {
-                return;
+    pub fn step(
+        &mut self,
+        events: &mut EventRuntime,
+        mesh: &WalkMesh,
+        input: FieldInput,
+    ) -> Result<()> {
+        if !self.active() && (!events.player_has_control() || !input.pressed(Button::Accept)) {
+            return Ok(());
+        }
+        let mesh = &mesh.with_actors(events.world.actors.values());
+        if self.grip.is_none() {
+            let world = &events.world;
+            if !world.input_enabled || world.mapped_input_disabled || !input.pressed(Button::Accept)
+            {
+                return Ok(());
             }
-            let world = &mut events.world;
             let Some(id) = Self::target(world) else {
-                return;
+                return Ok(());
             };
-            let mesh = mesh.with_actors(world.actors.values());
             if !mesh.block_supported(&world.actors[&id]) {
-                return;
+                return Ok(());
             }
+            let player = &world.actors[&world.controlled_actor];
+            let model_id = player
+                .model_resource()
+                .context("block control requires a player model")?;
+            let model = events
+                .resources()
+                .actor_model(player)
+                .context("block player model is not prepared")?;
+            let motions = [
+                model
+                    .service_animation(ServiceMotion::HoldBlock, 0)
+                    .map_err(anyhow::Error::msg)?,
+                model
+                    .service_animation(ServiceMotion::PushBlock, 0)
+                    .map_err(anyhow::Error::msg)?,
+                model
+                    .service_animation(ServiceMotion::PullBlock, 0)
+                    .map_err(anyhow::Error::msg)?,
+            ];
+            let world = &mut events.world;
             let block = &world.actors[&id];
             let (position, instance) = (block.position, block.instance);
             let player = world.actors.get_mut(&world.controlled_actor).unwrap();
@@ -129,38 +164,25 @@ impl Blocks {
                 instance,
                 player: world.controlled_actor,
                 player_instance: player.instance,
+                model: model_id,
+                motions,
                 facing,
                 phase: Phase::Holding,
             });
             world.grabbed_block = Some(id);
             world.input_enabled = false;
-            return;
-        };
-        let service_clips = [HOLD_CLIP, PUSH_CLIP, PULL_CLIP].map(|slot| {
-            let duration = events
-                .world
-                .actors
-                .get(&events.world.controlled_actor)
-                .and_then(|a| {
-                    events.resources().animations.get(
-                        &(resonance_content::field::FIELD_SERVICE_MOTION_RESOURCE_BASE
-                            + a.resource),
-                    )
-                })
-                .and_then(|clips| clips.get(&slot))
-                .map(|clip| clip.duration_ticks);
-            (slot, duration)
-        });
+            return Ok(());
+        }
         let world = &mut events.world;
+        let grip = self.grip.as_mut().unwrap();
         let valid = world.controlled_actor == grip.player
             && world
                 .actors
                 .get(&grip.block)
                 .is_some_and(|a| a.instance == grip.instance && a.pushable)
-            && world
-                .actors
-                .get(&grip.player)
-                .is_some_and(|a| a.instance == grip.player_instance);
+            && world.actors.get(&grip.player).is_some_and(|a| {
+                a.instance == grip.player_instance && a.model_resource() == Some(grip.model)
+            });
         let holding = matches!(grip.phase, Phase::Holding);
         let release = !valid
             || world.mapped_input_disabled
@@ -179,10 +201,11 @@ impl Blocks {
                 // A room event may already own the player's hit animation and
                 // retreat motion. Release only the animation supplied by grip.
                 if player.animation.as_ref().is_some_and(|animation| {
-                    animation.resource
-                        == resonance_content::field::FIELD_SERVICE_MOTION_RESOURCE_BASE
-                            + player.resource
-                        && [HOLD_CLIP, PUSH_CLIP, PULL_CLIP].contains(&animation.slot)
+                    grip.motions.iter().any(|binding| {
+                        animation.resource == binding.resource
+                            && animation.source == binding.source
+                            && animation.slot == binding.slot
+                    })
                 }) {
                     player.scripted_animation = false;
                 }
@@ -190,10 +213,10 @@ impl Blocks {
             self.grip = None;
             world.grabbed_block = None;
             world.input_enabled = !world.mapped_input_disabled;
-            return;
+            return Ok(());
         }
         world.input_enabled = false;
-        let mut clip = HOLD_CLIP;
+        let mut motion = 0;
         if let Some(mesh) = holding_mesh {
             let forward = world.field_camera.as_ref().map_or([0., 1.], |c| {
                 [c.target[0] - c.position[0], c.target[1] - c.position[1]]
@@ -240,9 +263,9 @@ impl Blocks {
             movement,
         } = &mut grip.phase
         {
-            clip = match movement {
-                Movement::Push => PUSH_CLIP,
-                Movement::Pull => PULL_CLIP,
+            motion = match movement {
+                Movement::Push => 1,
+                Movement::Pull => 2,
             };
             for id in [grip.block, grip.player] {
                 let actor = world.actors.get_mut(&id).unwrap();
@@ -257,23 +280,23 @@ impl Blocks {
         }
         let player = world.actors.get_mut(&grip.player).unwrap();
         player.motion = None;
-        let resource =
-            resonance_content::field::FIELD_SERVICE_MOTION_RESOURCE_BASE + player.resource;
-        if player
-            .animation
-            .as_ref()
-            .is_none_or(|a| a.resource != resource || a.slot != clip)
-            && let Some(duration) = service_clips
-                .into_iter()
-                .find_map(|(slot, duration)| (slot == clip).then_some(duration).flatten())
-        {
-            let mut animation = Animation::new(resource, clip, duration, world.tick + 1);
-            animation.source = resonance_events::animation::AnimationSource::Resource;
+        let binding = &grip.motions[motion];
+        if player.animation.as_ref().is_none_or(|animation| {
+            animation.resource != binding.resource
+                || animation.source != binding.source
+                || animation.slot != binding.slot
+        }) {
+            let mut animation = binding.clone();
+            animation.start_tick = world.tick + 1;
+            animation.phase_tick = animation.start_tick;
             animation.blend_ticks = BLEND_UPDATES;
-            animation.repeat = clip != HOLD_CLIP;
             player.animation = Some(animation);
             player.scripted_animation = true;
         }
+        if let Some(animation) = &mut player.animation {
+            animation.repeat = motion != 0;
+        }
+        Ok(())
     }
 }
 
@@ -283,10 +306,13 @@ mod tests {
     use resonance_content::field::{
         CollisionGroup, FIELD_SERVICE_MOTION_RESOURCE_BASE, ModelCollision,
     };
-    use resonance_events::{Actor, ActorRole, AnimationClip, ResourceLibrary};
+    use resonance_events::{Actor, ActorRole, AnimationClip, ModelResource, ResourceLibrary};
     use std::sync::Arc;
 
     fn room() -> (EventRuntime, WalkMesh, Blocks) {
+        room_with_model_source(false)
+    }
+    fn room_with_model_source(own: bool) -> (EventRuntime, WalkMesh, Blocks) {
         let mut resources = ResourceLibrary::default();
         resources.animations.insert(
             FIELD_SERVICE_MOTION_RESOURCE_BASE + 1,
@@ -303,12 +329,59 @@ mod tests {
                 })
                 .collect(),
         );
+        resources.models.insert(
+            0,
+            ModelResource {
+                key: Some(
+                    resonance_content::field::document::ModelKey::new("models/field/room-player")
+                        .unwrap(),
+                ),
+                service_motions: [
+                    ServiceMotion::HoldBlock,
+                    ServiceMotion::PushBlock,
+                    ServiceMotion::PullBlock,
+                ]
+                .into_iter()
+                .map(|role| {
+                    let mut binding = Animation::new(
+                        if own {
+                            0
+                        } else {
+                            FIELD_SERVICE_MOTION_RESOURCE_BASE + 1
+                        },
+                        role as u16 + if own { 100 } else { 0 },
+                        60,
+                        0,
+                    );
+                    binding.source = if own {
+                        resonance_events::animation::AnimationSource::Model
+                    } else {
+                        resonance_events::animation::AnimationSource::Resource
+                    };
+                    (role, binding)
+                })
+                .collect(),
+                clips: [HOLD_CLIP, PUSH_CLIP, PULL_CLIP]
+                    .into_iter()
+                    .map(|slot| {
+                        (
+                            slot + 100,
+                            AnimationClip {
+                                duration_ticks: 60,
+                                attachments: None,
+                            },
+                        )
+                    })
+                    .collect(),
+                ..Default::default()
+            },
+        );
         let program =
             symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap();
         let mut events = EventRuntime::new(Arc::new(program), Arc::new(resources)).unwrap();
         events.world.controlled_actor = 1;
         events.world.input_enabled = true;
-        events.world.insert_actor(1, Actor::new(1, [0., 120., 0.]));
+        events.world.insert_actor(1, Actor::new(0, [0., 120., 0.]));
         let mut block = Actor::new(2, [0.; 3]);
         block.pushable = true;
         block.radius = 50.;
@@ -338,7 +411,7 @@ mod tests {
             .world
             .input
             .sample(input.held_buttons, input.pressed_buttons);
-        blocks.step(events, mesh, input);
+        blocks.step(events, mesh, input).unwrap();
         events.step().unwrap();
     }
     fn held(direction: [f32; 2]) -> FieldInput {
@@ -405,15 +478,35 @@ mod tests {
     }
 
     #[test]
-    fn pushing_and_pulling_select_the_native_motion_banks() {
-        for (direction, slot, displacement) in [([0., -1.], 36, -150.), ([0., 1.], 40, 150.)] {
-            let (mut events, mesh, mut blocks) = room();
+    fn pushing_and_pulling_select_the_declared_motion_bindings() {
+        for (own, direction, slot, displacement) in [
+            (false, [0., -1.], 36, -150.),
+            (false, [0., 1.], 40, 150.),
+            (true, [0., -1.], 136, -150.),
+            (true, [0., 1.], 140, 150.),
+        ] {
+            let (mut events, mesh, mut blocks) = room_with_model_source(own);
             grab(&mut events, &mesh, &mut blocks);
             hold_cell(&mut events, &mesh, &mut blocks, direction);
             assert_eq!(events.world.actors[&2].position, [0., displacement, 0.]);
             let animation = events.world.actors[&1].animation.as_ref().unwrap();
-            assert_eq!(animation.resource, FIELD_SERVICE_MOTION_RESOURCE_BASE + 1);
+            assert_eq!(
+                animation.resource,
+                if own {
+                    0
+                } else {
+                    FIELD_SERVICE_MOTION_RESOURCE_BASE + 1
+                }
+            );
             assert_eq!(animation.slot, slot);
+            assert_eq!(
+                animation.source,
+                if own {
+                    resonance_events::animation::AnimationSource::Model
+                } else {
+                    resonance_events::animation::AnimationSource::Resource
+                }
+            );
         }
     }
     #[test]
@@ -759,16 +852,22 @@ mod tests {
         let root = std::env::var_os("RESONANCE_TEST_ASSETS")
             .ok_or_else(|| anyhow::anyhow!("set RESONANCE_TEST_ASSETS"))?;
         let library = resonance_content::library::Library::open(std::path::Path::new(&root), &[])?;
+        let field_key =
+            library.native_key::<resonance_content::field::document::Definition>(308)?;
         let (_, field) = resonance_content::field::document::capture_scene(
             &mut library.snapshot(),
-            308,
+            &field_key,
             || false,
         )?;
+        let block_model = *field
+            .model_bindings
+            .get(&267)
+            .context("native block model is not bound")?;
         let collision = Arc::new(
             field
                 .actors
                 .iter()
-                .find(|a| a.resource == 267)
+                .find(|a| a.resource == block_model)
                 .unwrap()
                 .collision
                 .clone(),
@@ -785,7 +884,7 @@ mod tests {
         player.position = [-1065., -1375., z];
         player.face(270.);
         // The west pit is filled at this progression checkpoint.
-        let mut filled = Actor::new(267, [-1340., -1375., -949.]);
+        let mut filled = Actor::new(block_model, [-1340., -1375., -949.]);
         filled.model_collision = Some(collision);
         events.world.insert_actor(5001, filled);
         grab(&mut events, &mesh, &mut blocks);

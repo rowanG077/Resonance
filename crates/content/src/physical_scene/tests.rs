@@ -25,6 +25,18 @@ fn one_material_edit_updates_its_meshes_and_named_joints_follow_glb_edits() -> R
         ]
     });
     let mut initial: Scene = serde_json::from_value(value.clone())?;
+    let mut graph = symphonia_script::schema::Graph::default();
+    let scene_type = graph.register::<Scene>();
+    let normalized: Scene = serde_json::from_value(
+        graph
+            .normalize(scene_type, value.clone())
+            .map_err(anyhow::Error::msg)?,
+    )?;
+    assert_eq!(
+        serde_json::to_value(normalized)?,
+        serde_json::to_value(&initial)?
+    );
+    initial.validate_metadata()?;
     initial.prepare_bones(&mesh(&["root", "coat"])?)?;
     initial.validate()?;
     assert_eq!(
@@ -94,6 +106,20 @@ fn grouped_materials_reject_ambiguous_assignments_and_keep_inheritance_explicit(
     assert_eq!(inherited, MaterialRecipe::Inherit);
     assert_eq!(serde_json::to_value(inherited)?, json!("inherit"));
     assert_eq!(serde_json::to_value(MaterialRecipe::default())?, json!([]));
+    let mut graph = symphonia_script::schema::Graph::default();
+    let material_type = graph.register::<MaterialRecipe>();
+    for wire in [json!("inherit"), json!([]), serde_json::to_value(recipe)?] {
+        let normalized = graph
+            .normalize(material_type, wire.clone())
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(normalized, wire);
+        let roundtrip: MaterialRecipe = serde_json::from_value(normalized)?;
+        assert_eq!(serde_json::to_value(roundtrip)?, wire);
+    }
+    for wire in [json!({"operations":[]}), json!({"replace_texture":0})] {
+        assert!(serde_json::from_value::<MaterialRecipe>(wire.clone()).is_err());
+        assert!(graph.normalize(material_type, wire).is_err());
+    }
     Ok(())
 }
 
@@ -138,5 +164,26 @@ fn image_banks_share_sampling_and_keep_real_variants_and_empty_slots() -> Result
     let image = resonance_asset_writer::ktx2::encode_rgba8(2, 1, &[255; 8])?;
     let direct = TextureCatalogue::load("title.ktx2", |_| Ok(&image))?;
     assert_eq!(direct.textures[0].as_ref().unwrap().images, ["title.ktx2"]);
+    let mut graph = symphonia_script::schema::Graph::default();
+    let source_type = graph.register::<TextureSource>();
+    for wire in [
+        json!("caller"),
+        json!([]),
+        json!(["a.ktx2", null]),
+        json!({"sampler":{"wrap":["repeat","repeat"]},"entries":["a.ktx2",null]}),
+    ] {
+        let source: TextureSource = serde_json::from_value(wire.clone())?;
+        let normalized = graph
+            .normalize(source_type, wire)
+            .map_err(anyhow::Error::msg)?;
+        let roundtrip: TextureSource = serde_json::from_value(normalized)?;
+        assert_eq!(
+            serde_json::to_value(roundtrip)?,
+            serde_json::to_value(source)?
+        );
+    }
+    let tagged_fallback = json!({"local":["a.ktx2"]});
+    assert!(serde_json::from_value::<TextureSource>(tagged_fallback.clone()).is_err());
+    assert!(graph.normalize(source_type, tagged_fallback).is_err());
     Ok(())
 }

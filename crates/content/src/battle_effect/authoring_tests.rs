@@ -26,25 +26,29 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
     let root = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
     fs::write(
-        root.path().join("content.json"),
+        root.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(
             &json!({"version":crate::library::VERSION,"game":crate::library::GAME}),
         )?,
     )?;
-    let bank = json!({"templates":{"stun-bird":declaration},"artwork":{"textures":{"scene":[{"images":[{"image":"atlas.ktx2","size":[2,1]}],"palette_sets":[[0,null],0]}]}}});
-    fs::write(root.path().join("effects.json"), serde_json::to_vec(&bank)?)?;
+    let bank_path = "battle/enemies/example/effects.jsonc";
+    let image_path = "battle/enemies/example/atlas.ktx2";
+    fs::create_dir_all(root.path().join("battle/enemies/example"))?;
+    fs::create_dir_all(modification.path().join("battle/enemies/example"))?;
+    let bank = json!({"templates":{"stun-bird":declaration},"artwork":{"textures":{"scene":[{"images":[{"image":image_path,"size":[2,1]}],"palette_sets":[[0,null],0]}]}}});
+    fs::write(root.path().join(bank_path), serde_json::to_vec(&bank)?)?;
     fs::write(
-        root.path().join("atlas.ktx2"),
+        root.path().join(image_path),
         resonance_asset_writer::ktx2::encode_rgba8(2, 1, &[255; 8])?,
     )?;
     fs::write(
-        modification.path().join("atlas.ktx2"),
+        modification.path().join(image_path),
         resonance_asset_writer::ktx2::encode_rgba8(4, 2, &[255; 32])?,
     )?;
     let library = Library::open(root.path(), &[])?;
     let mut retained = library.snapshot();
     let diagnostics = Diagnostics::new(true);
-    let before = document::capture(&mut retained, "effects.json", &diagnostics, &|| false)?;
+    let before = document::capture(&mut retained, bank_path, &diagnostics, &|| false)?;
     let changed = Library::open(
         root.path(),
         &[Mod {
@@ -52,19 +56,14 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
             root: modification.path().into(),
         }],
     )?;
-    let after = document::capture(
-        &mut changed.snapshot(),
-        "effects.json",
-        &diagnostics,
-        &|| false,
-    )?;
+    let after = document::capture(&mut changed.snapshot(), bank_path, &diagnostics, &|| false)?;
     let texture = |bank: &SourceBank| bank.art.as_ref().unwrap().textures[&6][0].clone();
     let a = texture(&before);
     let b = texture(&after);
     assert_eq!((a.images[0].width, a.images[0].height), (2, 1));
     assert_eq!((b.images[0].width, b.images[0].height), (2, 1));
     assert_eq!(
-        resonance_asset_writer::texture::dimensions(&changed.snapshot().read("atlas.ktx2", 4096)?)?,
+        resonance_asset_writer::texture::dimensions(&changed.snapshot().read(image_path, 4096)?)?,
         [4, 2]
     );
     assert!(b.palette_image(0, 1).is_err());
@@ -73,7 +72,7 @@ fn visual_authoring_named_blends_atlases_and_image_mods_preserve_prepared_choice
     assert_eq!(
         texture(&document::capture(
             &mut retained,
-            "effects.json",
+            bank_path,
             &diagnostics,
             &|| false
         )?)
@@ -101,17 +100,17 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
     let banks = library
         .resolved_documents()
         .map(|(path, _)| path.to_owned())
-        .filter(|path| path.starts_with("battle/") && path.ends_with("/effects.json"))
+        .filter(|path| path.starts_with("battle/") && path.ends_with("/effects.jsonc"))
         .collect::<Vec<_>>();
     let owned = |path: &str| {
         banks
             .iter()
-            .any(|bank| path.starts_with(&format!("{}/", bank.trim_end_matches(".json"))))
+            .any(|bank| path.starts_with(&format!("{}/", bank.trim_end_matches(".jsonc"))))
     };
     let mut paths = snapshot
         .files_under("battle")?
         .iter()
-        .filter(|path| path.ends_with("/scene.json") && !owned(path))
+        .filter(|path| path.ends_with("/scene.jsonc") && !owned(path))
         .cloned()
         .collect::<Vec<_>>();
     paths.extend(banks.iter().cloned());
@@ -126,7 +125,7 @@ fn installed_banks_and_scenes_roundtrip_current_metadata() -> Result<()> {
     let mut templates = 0;
     let mut events = 0;
     for path in paths {
-        if path.ends_with("/effects.json") {
+        if path.ends_with("/effects.jsonc") {
             let definition: document::Definition =
                 snapshot.json(&path, crate::preparation::JSON_LIMIT)?;
             let stored: Value = serde_json::from_slice(&serde_json::to_vec(&definition)?)?;

@@ -10,6 +10,10 @@ pub(crate) fn u16(bytes: &[u8], at: usize) -> Result<u16> {
     ))
 }
 
+pub(crate) fn signed(bytes: &[u8], at: usize) -> Result<i16> {
+    Ok(u16(bytes, at)? as i16)
+}
+
 pub(crate) fn u32(bytes: &[u8], at: usize) -> Result<u32> {
     Ok(u32::from_be_bytes(
         bytes

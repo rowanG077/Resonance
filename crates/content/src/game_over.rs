@@ -4,7 +4,7 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 
 pub mod document;
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Art {
     pub background: UiTexture,
@@ -15,8 +15,8 @@ pub struct Art {
 }
 impl Art {
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        let art: Self = files.json(document::PATH)?;
-        art.prepare(|path| files.read(path), files.diagnostics())
+        let art = files.document_arc::<Self>(document::PATH)?;
+        std::sync::Arc::unwrap_or_clone(art).prepare(|path| files.read(path), files.diagnostics())
     }
 
     pub fn validate(&self) -> Result<()> {

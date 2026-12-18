@@ -2,6 +2,7 @@
 mod names;
 mod tuning;
 use anyhow::{Context, Result, ensure};
+pub(crate) use names::chain_name;
 use resonance_content::secondary_motion::{Chain, Definition, Joint};
 use serde_json::Value;
 
@@ -11,11 +12,11 @@ pub(crate) fn chain_roots(raw_names: &[String]) -> Vec<(String, String)> {
     raw_names
         .iter()
         .filter(|name| name.starts_with("AB_ROOT"))
-        .map(|name| (name.clone(), names::name(name, &mut used)))
+        .map(|name| (name.clone(), chain_name(name, &mut used)))
         .collect()
 }
 
-fn parameter(name: &str, tag: &str) -> Result<Option<f32>> {
+pub(crate) fn tag_value(name: &str, tag: &str) -> Result<Option<f32>> {
     let Some((_, value)) = name.split_once(tag) else {
         return Ok(None);
     };
@@ -26,7 +27,49 @@ fn parameter(name: &str, tag: &str) -> Result<Option<f32>> {
         .collect();
     let value: f32 = value.parse().context("invalid embedded chain parameter")?;
     ensure!(value.is_finite(), "nonfinite embedded chain parameter");
-    Ok((value != 0.).then_some(value))
+    Ok(Some(value))
+}
+
+/// Decode the joint tags and follow the child selected by the model's hierarchy.
+pub(crate) fn read_chain<'a>(
+    mut node: usize,
+    root_name: &str,
+    mut joint: impl FnMut(usize) -> Result<(&'a str, Option<usize>)>,
+) -> Result<Chain> {
+    let mut chain = Chain {
+        joints: Vec::new(),
+        attraction: 0.,
+        preserve_rotation: false,
+        rotation_locks: [false; 2],
+        collision_plane: None,
+    };
+    // Zero tags inherit the root or preceding value in an articulated chain.
+    let parameter = |name: &str, tag: &str| {
+        Ok::<_, anyhow::Error>(tag_value(name, tag)?.filter(|value| *value != 0.))
+    };
+    let gravity = parameter(root_name, "_Dt")?.unwrap_or(1.2);
+    let damping = parameter(root_name, "_Bb")?.unwrap_or(0.1);
+    let mut attraction = 0.019;
+    let mut follows_pose = false;
+    loop {
+        ensure!(
+            chain.joints.len() < 128 && !chain.joints.iter().any(|j| usize::from(j.node) == node),
+            "cyclic or oversized bone chain"
+        );
+        let (name, child) = joint(node)?;
+        chain.joints.push(Joint {
+            node: node.try_into()?,
+            gravity: parameter(name, "_Dt")?.unwrap_or(gravity),
+            damping: parameter(name, "_Bb")?.unwrap_or(damping),
+        });
+        attraction = parameter(name, "_Pow")?.unwrap_or(attraction);
+        follows_pose |= name.contains("_FP_");
+        chain.preserve_rotation |= name.contains("_NR_");
+        let Some(next) = child else { break };
+        node = next;
+    }
+    chain.attraction = if follows_pose { attraction } else { 0. };
+    Ok(chain)
 }
 
 pub(crate) fn bind(
@@ -41,57 +84,24 @@ pub(crate) fn bind(
     );
     let nodes = gltf["nodes"].as_array().context("chain skeleton")?;
     ensure!(nodes.len() >= names.len(), "incomplete chain skeleton");
+    let mut used = std::collections::BTreeSet::new();
     let mut chains = Vec::new();
     for (index, name) in names
         .iter()
         .enumerate()
         .filter(|(_, name)| name.starts_with("AB_ROOT"))
     {
-        let mut chain = Chain {
-            joints: Vec::new(),
-            attraction: 0.,
-            preserve_rotation: false,
-            rotation_locks: [false; 2],
-            collision_plane: None,
-        };
-        let mut node = index;
-        let gravity = parameter(name, "_Dt")?.unwrap_or(1.2);
-        let damping = parameter(name, "_Bb")?.unwrap_or(0.1);
-        let mut attraction = 0.019;
-        let mut follows_pose = false;
-        loop {
-            ensure!(
-                chain.joints.len() < 128
-                    && !chain.joints.iter().any(|j| usize::from(j.node) == node),
-                "cyclic or oversized bone chain"
-            );
+        let mut chain = read_chain(index, name, |node| {
             let name = names.get(node).context("chain joint outside skeleton")?;
-            chain.joints.push(Joint {
-                node: node.try_into()?,
-                gravity: parameter(name, "_Dt")?.unwrap_or(gravity),
-                damping: parameter(name, "_Bb")?.unwrap_or(damping),
-            });
-            attraction = parameter(name, "_Pow")?.unwrap_or(attraction);
-            follows_pose |= name.contains("_FP_");
-            chain.preserve_rotation |= name.contains("_NR_");
-            let Some(child) = nodes[node]["children"].as_array().and_then(|c| c.first()) else {
-                break;
+            let child = nodes[node]["children"].as_array().and_then(|c| c.first());
+            let child = match child {
+                Some(child) => Some(child.as_u64().context("invalid chain child")?.try_into()?),
+                None => None,
             };
-            node = child.as_u64().context("invalid chain child")?.try_into()?;
-        }
-        chain.attraction = if follows_pose { attraction } else { 0. };
+            Ok((name, child))
+        })?;
         tuning::apply(model, &mut chain, names)?;
-        chains.push(chain);
+        chains.push((chain_name(name, &mut used), chain));
     }
-    let mut used = std::collections::BTreeSet::new();
-    Definition::from_chains(
-        chains
-            .into_iter()
-            .map(|chain| {
-                let label = names::name(&names[usize::from(chain.joints[0].node)], &mut used);
-                (label, chain)
-            })
-            .collect(),
-        friendly,
-    )
+    Definition::from_chains(chains, friendly)
 }

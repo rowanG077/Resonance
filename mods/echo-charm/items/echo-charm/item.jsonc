@@ -1,0 +1,16 @@
+{
+  "category": "charm",
+  "price": 4000,
+  "text": {
+    "name": "Echo Charm",
+    "description": "After paying for an arte, a 20%\n",
+    "details": "chance makes the next arte free."
+  },
+  "characters": "all",
+  "properties": {
+    "free_arte_chance": 20,
+    "descriptions": [
+      "equipment-descriptions/echo-free-arte"
+    ]
+  }
+}

@@ -4,10 +4,7 @@ use anyhow::Result;
 use resonance_content::{font::UiTexture, game_over::Art};
 use std::{fs, path::Path};
 
-pub fn cook_game_over_screen(extracted: &Path, library: &Path) -> Result<()> {
-    let image_path = library.join("ui/game-over/background.ktx2");
-    let document_path = library.join("ui/game-over/game-over.json");
-
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let filename = text::string(&exe, 0x8017_d870)?;
     let tpl = native_archive::read_named(&extracted.join("disc1/files"), &filename)?;
@@ -22,7 +19,7 @@ pub fn cook_game_over_screen(extracted: &Path, library: &Path) -> Result<()> {
             width,
             height,
         },
-        font: "fonts/dialogue.json".into(),
+        font: "fonts/dialogue/font.jsonc".into(),
         caption: text::string(&exe, 0x8017_d87c)?,
         choices: [
             text::string(&exe, 0x801f_9c48)?,
@@ -31,11 +28,17 @@ pub fn cook_game_over_screen(extracted: &Path, library: &Path) -> Result<()> {
     };
     art.validate()?;
 
-    for (path, bytes) in [
-        (image_path, image),
-        (document_path, resonance_asset_writer::json::encode(&art)?),
-    ] {
-        crate::output::write(&path, &bytes)?;
-    }
-    Ok(())
+    let files = [
+        ("ui/game-over/background.ktx2", image),
+        (
+            "ui/game-over/game-over.jsonc",
+            resonance_asset_writer::json::encode(&art)?,
+        ),
+    ];
+    crate::output::clear_scopes(
+        library,
+        &[extracted],
+        &[crate::output::Scope::Tree("ui/game-over")],
+    )?;
+    crate::output::write_files(library, files)
 }

@@ -1,9 +1,9 @@
 //! Expression channels keep their artwork, poses and blink settings together.
-use super::Profile;
+use super::ProfileBody;
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Expression {
     pub texture: ExpressionTexture,
@@ -34,14 +34,18 @@ fn ordinary_blink_exclude(value: &[u8]) -> bool {
 
 /// Named costume roles or an explicit palette slot, shared across the body's parts.
 /// Distinct slots may deliberately reference the same image.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(untagged)]
 pub enum ExpressionTexture {
     Role(FacialTexture),
     Slot(usize),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum FacialTexture {
     Eyes,
@@ -124,7 +128,7 @@ pub struct Blink {
     pub excluded_expressions: Vec<u8>,
 }
 
-impl Profile {
+impl ProfileBody {
     pub fn expression_frames(&self, select: impl Fn(&Expression) -> u8) -> [u8; 4] {
         std::array::from_fn(|index| self.expressions.get(index).map_or(0, &select))
     }

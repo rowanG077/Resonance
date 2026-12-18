@@ -4,12 +4,9 @@ use anyhow::{Context, Result, ensure};
 use resonance_battle::{
     ActionRequest, Activity, ActorId, BattleInput, ButtonInput, ContactSource, ControlInput, Cue,
 };
-use resonance_content::{battle_effect, diagnostics::Diagnostics, session::SessionData};
+use resonance_content::{battle_effect, diagnostics::Diagnostics};
 use resonance_events::{battle::DefeatPolicy, libc_random, party::Party};
-use resonance_game::battle::{
-    encounter::{PrepareOptions, Prepared},
-    party::Character,
-};
+use resonance_game::battle::encounter::{PrepareOptions, Prepared};
 use std::collections::BTreeSet;
 
 const SEED: u64 = 0x2345;
@@ -19,100 +16,64 @@ const SPELL_COMPLETION_BUDGET: u32 = 1000;
 struct Fixture {
     prepared: Prepared,
     party: Vec<ActorId>,
+    library: resonance_content::library::Library,
     phantom_cast: Option<(ActorId, resonance_battle::ActionKey)>,
 }
 
 fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
-    let root = crate::common::asset_root();
-    let retained = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let data = SessionData::load(&retained)?;
-    let menus = data.rules.as_ref().context("missing session rules")?;
+    let (retained, data, menus) = super::installed_session()?;
     let mut party = Party::new(&data, Default::default())?;
     if solo_regal {
-        let growth = menus.titles[7][usize::from(party.members[7].title - 1)].growth;
+        let regal = super::native_key::<resonance_content::characters::Entry>(&retained, 8)?;
+        let index = party.member_index(&regal).map_err(anyhow::Error::msg)?;
+        let growth = menus.titles[&party.members[index].title].growth;
         let mut random = 4357;
         party
-            .raise_level(&data, 7, 30, Some(growth), || libc_random(&mut random))
+            .raise_level(&data, index, 30, Some(growth), || libc_random(&mut random))
             .map_err(anyhow::Error::msg)?;
-        party.formation = vec![8];
+        party.formation = vec![regal];
     } else {
-        party.formation = vec![1, 2, 3, 4];
+        party.formation = super::native_members(&retained, &[1, 2, 3, 4])?;
     }
-    party.field_leader = party.formation[0];
+    party.field_leader = Some(party.formation[0].clone());
     party.settings.battle_controls = [0; 4];
     party.validate(&data)?;
-    let (assets, prepared) = {
-        let mut snapshot = (&retained)
-            .library()
-            .context("named library is required")?
-            .snapshot();
-        let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut snapshot,
-            &(|| false),
-        )?;
-        let inputs = resonance_game::battle::encounter::Assets::capture(
-            &mut snapshot,
-            menus,
-            &data,
-            &party,
-            opening_setup(formation, DefeatPolicy::ResumeEvent),
-            (&retained).diagnostics().clone(),
-            &(|| false),
-        )?;
-        let (assets, prepared, _) = inputs.prepare_named(
-            menus,
-            PrepareOptions {
-                story: 0,
-                ..opening_options(SEED)
-            },
-            &catalogue,
-        )?;
-        Ok::<_, anyhow::Error>((assets, prepared))
-    }?;
+    let (assets, prepared) = super::prepare_encounter(
+        &retained,
+        &menus,
+        &data,
+        &party,
+        opening_setup(&retained, formation, DefeatPolicy::ResumeEvent)?,
+        PrepareOptions {
+            story: 0,
+            ..opening_options(&retained, SEED)?
+        },
+    )?;
 
-    assert_eq!(
-        prepared.characters,
-        if solo_regal {
-            vec![Character::Regal]
-        } else {
-            vec![
-                Character::Lloyd,
-                Character::Colette,
-                Character::Genis,
-                Character::Raine,
-            ]
-        }
-    );
+    assert_eq!(prepared.characters, party.formation);
+    let phantom = super::native_key::<resonance_content::monster::Monster>(&retained, 50)?;
     let phantom_cast = prepared
         .results
         .enemies
         .iter()
-        .find(|enemy| enemy.reward.monster == 50)
+        .find(|enemy| enemy.reward.monster == phantom)
         .map(|enemy| -> Result<_> {
-            use resonance_content::{battle_enemy::document, library::Mappings};
-            let mappings: Mappings = assets.files.json(document::MAPPINGS)?;
-            let path = mappings.resolve(
-                document::MAPPINGS,
-                u32::from(enemy.reward.monster),
-                Some("enemy.json"),
-            )?;
-            let entry: document::Entry = assets.files.json(&path)?;
-            let source = entry.rules;
-            let cast = source
+            use resonance_content::battle_enemy::document;
+            let key = super::native_key::<document::Entry>(&assets.files, 50)?;
+            let entry = assets.files.catalogue::<document::Entry>()?.get(&key)?;
+            let fire_ball =
+                super::native_key::<resonance_content::arte::document::Entry>(&assets.files, 66)?;
+            let fire_ball = &assets
+                .files
+                .catalogue::<resonance_content::arte::document::Entry>()?
+                .get(&fire_ball)?
+                .action;
+            let cast = entry
+                .rules
                 .actions
                 .rows
                 .iter()
-                .position(|row| {
-                    matches!(
-                        row.execution,
-                        Some(resonance_content::battle_action::EnemyExecution::Spell(204))
-                    )
-                })
+                .position(|row| row.execution.as_ref() == Some(fire_ball))
                 .context("missing native Fire Ball")?;
             Ok((
                 enemy.actor,
@@ -146,6 +107,10 @@ fn prepare(formation: u16, solo_regal: bool) -> Result<Fixture> {
         super::assert_stored_spell_art(common, tints.palettes[fire])?;
     }
     Ok(Fixture {
+        library: retained
+            .library()
+            .context("missing fixture namespace")?
+            .clone(),
         party: prepared
             .results
             .actors
@@ -179,6 +144,9 @@ fn guard_input(actors: &[ActorId], update: u32) -> BattleInput {
 fn ghost_attack_intervals_can_outlast_their_motion_curves() -> Result<()> {
     for (formation, monster) in [(204, 45), (351, 46)] {
         let fixture = prepare(formation, false)?;
+        let monster = fixture
+            .library
+            .native_key::<resonance_content::monster::Monster>(monster)?;
         let owner = fixture
             .prepared
             .results

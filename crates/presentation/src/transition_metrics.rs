@@ -15,11 +15,11 @@ use std::{
     time::Instant,
 };
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub(crate) enum Place {
     #[cfg(test)]
     Title,
-    Field(u32),
+    Field(resonance_content::field::document::Key),
     World,
     Battle,
 }
@@ -27,12 +27,12 @@ impl Place {
     pub(crate) fn current(world: &World) -> Option<Self> {
         let session = world.get_resource::<crate::new_game::Session>()?;
         Some(if session.is_field() {
-            Self::Field(session.map_id())
+            Self::Field(session.field_key()?.clone())
         } else {
             Self::World
         })
     }
-    fn label(self) -> String {
+    fn label(&self) -> String {
         match self {
             #[cfg(test)]
             Self::Title => "title".into(),
@@ -41,13 +41,13 @@ impl Place {
             Self::Battle => "battle".into(),
         }
     }
-    fn ready(self, world: &mut World) -> bool {
-        if self == Self::Battle {
+    fn ready(&self, world: &mut World) -> bool {
+        if *self == Self::Battle {
             return world
                 .get_resource::<crate::battle::Owner>()
                 .is_some_and(crate::battle::Owner::view_ready);
         }
-        Self::current(world) == Some(self)
+        Self::current(world).as_ref() == Some(self)
             && !world.contains_resource::<crate::battle::Owner>()
             && world
                 .resource::<crate::loading::Resident>()
@@ -214,18 +214,28 @@ mod tests {
     use super::*;
     #[test]
     fn repeated_observation_keeps_the_request_start_and_uses_the_gpu_timestamp() {
+        let field =
+            |name| Place::Field(resonance_content::field::document::Key::new(name).unwrap());
         let mut world = World::new();
         world.init_resource::<Trace>();
         world.init_resource::<Frame>();
-        begin(&mut world, Place::Field(332), Place::Field(340));
+        begin(
+            &mut world,
+            field("fields/test/332"),
+            field("fields/test/340"),
+        );
         let started = world.resource::<Trace>().pending.as_ref().unwrap().started;
         assert!(
             world
                 .resource::<Trace>()
-                .completed_since(0, Place::Field(340))
+                .completed_since(0, field("fields/test/340"))
                 .is_none()
         );
-        begin(&mut world, Place::Field(332), Place::Field(340));
+        begin(
+            &mut world,
+            field("fields/test/332"),
+            field("fields/test/340"),
+        );
         assert_eq!(
             world.resource::<Trace>().pending.as_ref().unwrap().started,
             started
@@ -246,13 +256,13 @@ mod tests {
         assert!(
             world
                 .resource::<Trace>()
-                .completed_since(0, Place::Field(340))
+                .completed_since(0, field("fields/test/340"))
                 .is_some()
         );
         assert!(
             world
                 .resource::<Trace>()
-                .completed_since(1, Place::Field(340))
+                .completed_since(1, field("fields/test/340"))
                 .is_none()
         );
         assert!(
@@ -267,11 +277,11 @@ mod tests {
         );
         assert_eq!(
             (&*record.source, &*record.destination),
-            ("field:332", "field:340")
+            ("field:fields/test/332", "field:fields/test/340")
         );
         observe(&mut world);
         assert_eq!(world.resource::<Trace>().sequence, 1);
-        begin(&mut world, Place::Field(340), Place::Battle);
+        begin(&mut world, field("fields/test/340"), Place::Battle);
         failed(&mut world);
         let trace = world.resource::<Trace>();
         assert_eq!(trace.last.as_ref().unwrap().outcome, "failed");

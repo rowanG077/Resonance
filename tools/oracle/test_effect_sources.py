@@ -2,7 +2,11 @@ import struct
 import unittest
 import effect_pitch
 from unittest.mock import patch
-import effect_defaults
+import json
+from pathlib import Path
+import subprocess
+import tempfile
+from named_content import CONTENT_VERSION, Snapshot
 import effect_sources
 
 
@@ -34,7 +38,19 @@ class EffectSources(unittest.TestCase):
                 velocity=[dict(min=0,max=1,draw=-2),None,None],
                 model_parent=dict(previous_spawn=1,joint=3))),
             dict(at=3,kind='set_motion',previous_spawn=2,velocity=[None,2,None])])]]
-        expanded=effect_defaults.programs(programs,['ember','spark'])[0]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "content.jsonc").write_text(json.dumps(dict(version=CONTENT_VERSION,game="tales-of-symphonia")))
+            entry = "battle/effects/common/effects.jsonc"
+            path = root / entry
+            path.parent.mkdir(parents=True)
+            value = dict(programs=programs, templates={name:dict(kind="unsupported",reason=name) for name in ("ember","spark")})
+            path.write_text(json.dumps(value))
+            expanded = Snapshot(root).effects(entry)["programs"][0]
+            value["programs"] = [[dict(kind="spawn",particle="missing")]]
+            path.write_text(json.dumps(value))
+            with self.assertRaises(subprocess.CalledProcessError):
+                Snapshot(root).effects(entry)
         self.assertEqual(len(expanded),9)
         for index in range(3):
             first,second,motion=expanded[index*3:index*3+3]
@@ -43,10 +59,8 @@ class EffectSources(unittest.TestCase):
             self.assertEqual(second['operation']['particle'],0)
             self.assertEqual(first['operation']['birth']['size'][0]['draw'],index*2+1)
             self.assertEqual(second['operation']['birth']['velocity'][0]['draw'],index*2)
-            self.assertEqual(second['operation']['birth']['model_parent']['spawn'],index*2)
-            self.assertEqual(motion['operation']['spawn'],index*2)
-        with self.assertRaises(ValueError):
-            effect_defaults.programs([[dict(kind='spawn',particle='missing')]],['spark'])
+            self.assertEqual(second['operation']['birth']['model_parent']['previous_spawn'],index*2)
+            self.assertEqual(motion['operation']['previous_spawn'],index*2)
 
 
 if __name__ == '__main__':

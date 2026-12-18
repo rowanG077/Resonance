@@ -7,34 +7,205 @@ include!(concat!(env!("OUT_DIR"), "/sources.rs"));
 pub const PREVIEW_BINDINGS: &str = include_str!("../../../scripts/preview/bindings.json");
 
 fn enumeration<T: KnownId>(source: &mut String) {
+    documentation(source, "", T::DOCUMENTATION);
     writeln!(source, "pub enum {} {{", T::TYPE_NAME).unwrap();
     for &id in T::ALL {
-        writeln!(source, "    {} = {},", id.name(), id.value()).unwrap();
+        documentation(source, "    ", id.documentation());
+        writeln!(source, "    {} = {},", id.name(), id.script_value()).unwrap();
     }
     source.push_str("}\n");
+}
+
+struct SceneDefinitions<'a>(&'a mut String);
+
+impl SceneFlagVisitor for SceneDefinitions<'_> {
+    fn visit<T: KnownId>(&mut self) {
+        enumeration::<T>(self.0);
+    }
+}
+
+fn documentation(source: &mut String, indent: &str, notes: &str) {
+    for line in notes.lines() {
+        let line = line.strip_prefix(' ').unwrap_or(line);
+        if line.is_empty() {
+            writeln!(source, "{indent}//").unwrap();
+        } else {
+            writeln!(source, "{indent}// {line}").unwrap();
+        }
+    }
 }
 
 /// Definitions are generated from the same declarations used by Rust consumers.
 pub fn definitions() -> BTreeMap<String, String> {
     let mut files = BTreeMap::new();
     macro_rules! module {
-        ($path:literal, $($id:ty),+ $(,)?) => {{
+        (@emit $source:ident, [$group:ident]) => { $group(&mut SceneDefinitions(&mut $source)) };
+        (@emit $source:ident, $id:ident) => { enumeration::<$id>(&mut $source) };
+        ($path:literal, $($id:tt),+ $(,)?) => {{
             let mut source = String::from("script library;\n");
-            $(enumeration::<$id>(&mut source);)+
+            $(module!(@emit source, $id);)+
             files.insert(concat!("std/", $path, ".sym").into(), source);
         }};
     }
-    module!("characters", CharacterId, PartyCharacterId);
-    module!("items", ItemId);
+    module!(
+        "characters",
+        CharacterId,
+        PartyCharacterId,
+        TitleId,
+        ExSkillId
+    );
+    module!("techniques", TechniqueId);
+    module!("recipes", RecipeId);
+    module!(
+        "resources",
+        BuiltinFieldModelId,
+        FieldModelId,
+        Field0519ModelId,
+        Field0520ModelId,
+        Field0521ModelId,
+        FieldAnimationId,
+        FieldOverlayId,
+        VoiceArchiveReference
+    );
+    module!("skits", SkitId, PortraitId, PortraitTalkMode);
+    module!(
+        "scenario",
+        WaitCondition,
+        ActorProperty,
+        CameraProperty,
+        CameraSelector,
+        CameraTrackStart,
+        CameraTrackRepeat,
+        CameraTrackCommand,
+        WorldTransferId,
+        CameraPathCommand,
+        TransitionMode,
+        HeadingOperation,
+        MovementFacing,
+        AnimationProperty,
+        AnimationSlot,
+        AnimationFlag,
+        AnimationControl,
+        AnimationSource,
+        TitleSelection,
+        TitleLookup,
+        PartySelection,
+        PartySnapshotOperation,
+        FormationSlotSelector,
+        SorcerersRingMode,
+        RingLightningColor,
+        RingCallColor,
+        RingBubblePhase,
+        ExGemUpdate,
+        MusicControl,
+        SoundControl,
+        AmbientSoundControl,
+        SoundVolume,
+        SoundBinding,
+        SpatialSoundVolume,
+        SoundSlotOperation,
+        DialogueFlag,
+        DialogueAnchor,
+        DialogueSlot,
+        MessageControl,
+        DialogueGrid,
+        DialogueFlagOperation,
+        DialogueStatus,
+        ActorBehavior,
+        SceneryLayer,
+        SceneryAnimationChannel,
+        PartyVitalsMode,
+        MenuCommand,
+        SessionCommand,
+        BattleRule,
+        RenderingCommand,
+        RenderingToggle,
+        ScreenCopyCommand,
+        SessionToggle,
+        VoiceBankSlot,
+        VoiceControl,
+        EmoteId,
+        GeometryQuery,
+        ResultRegister,
+        EventKind,
+        TriggerKind,
+        EventControl,
+        ActorSelector,
+        OverlayActorId,
+        BoneControllerSlot,
+        BodyPartId,
+        EmitterRecipe,
+        ParticleRecipe,
+        EffectProperty,
+        ModelParticleProperty
+    );
+    module!("items", ItemId, EquipmentSlot);
     module!("monsters", MonsterId);
-    module!("figurines", FigurineId);
+    module!("figurines", FigurineId, FigurineOperation);
     module!("fields", FieldId, FieldSystemCommand);
     module!("music", MusicId);
-    module!("battle", BattleEventId);
+    module!(
+        "battle",
+        BattleEventId,
+        FormationId,
+        BattleOutcome,
+        BattleDefeatPolicy,
+        BattleMusicSelection,
+        ArenaId,
+        BattleSequenceId,
+        BattleSkillId,
+        BattleCameraCommand,
+        BattleControlSlot,
+        BattleControlMode
+    );
     module!("locations", WorldLocationId);
     module!("effects", EffectId);
-    module!("treasure", TreasureKind);
-    module!("story", StoryFlag, GlobalId, StoryStage, QuestStep);
+    module!(
+        "treasure",
+        TreasureKind,
+        TreasureFlag,
+        TreasureRewardEncoding
+    );
+    module!(
+        "story",
+        StoryFlag,
+        ManaLeafHerbStage,
+        ShadowPactStage,
+        CelsiusPactStage,
+        GnomePactStage,
+        KateRescueStage,
+        SideEventState,
+        StoryFlagBase,
+        [visit_scene_flag_bases],
+        DebugActorSlotFlag,
+        DebugLightningFlag,
+        [visit_scene_flags],
+        GlobalId,
+        PalmacostaGlobalId,
+        ByteOffset,
+        HalfwordOffset,
+        StoryStage,
+        Field0006StoryStage,
+        Field0221StoryStage,
+        Field0351StoryStage,
+        Field0370StoryStage,
+        Field0371StoryStage,
+        ColetteAngelStage,
+        FireSealStage,
+        WaterSealStage,
+        WindSealStage,
+        LightSealStage,
+        BoltzmanTowerKeyStage,
+        PietroInfiltrationStage,
+        AsgardRanchEarlyRouteStage,
+        AsgardRanchLaterRouteStage,
+        BookOfRegenerationStage,
+        LinkiteTreeStage,
+        LuinRebuildingStage,
+        PalmacostaRanchAssaultStage,
+        PalmacostaRanchDorrStage,
+        AsgardRanchStage
+    );
     module!(
         "world",
         WorldId,
@@ -119,6 +290,39 @@ pub fn node_definitions(names: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn generated_story_notes_keep_provenance_and_unidentified_bits_visible() {
+        let files = definitions();
+        let story = &files["std/story.sym"];
+        let mut module_notes = String::new();
+        documentation(&mut module_notes, "", Field0482Flag::DOCUMENTATION);
+        assert!(story.contains(&module_notes));
+        let notes = Field0482Flag::RetainedCleanupSuppressed.documentation();
+        let mut member = notes
+            .lines()
+            .map(|note| format!("    // {}\n", note.trim()))
+            .collect::<String>();
+        member.push_str("    RetainedCleanupSuppressed = 196,");
+        assert!(story.contains(&member));
+        // Explanations do not turn unknown bits into supported identities.
+        assert!(Field0482Flag::try_from(191).is_err());
+        assert!(Field0254Flag::try_from(152).is_err());
+    }
+
+    #[test]
+    fn documentation_lines_remain_comments_even_when_they_contain_source_syntax() {
+        let mut source = String::new();
+        documentation(
+            &mut source,
+            "    ",
+            " heading\n\npub enum Fake { Value = 1 }\n",
+        );
+        assert_eq!(
+            source,
+            "    // heading\n    //\n    // pub enum Fake { Value = 1 }\n"
+        );
+    }
 
     #[test]
     fn generated_definitions_are_compilable_and_keep_unknown_ids_usable() {

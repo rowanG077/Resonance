@@ -1,0 +1,52 @@
+{
+  "templates": {
+    "light": {
+      "kind": "model_particle",
+      "binding": {"slot": 0},
+      "template": {
+        "lifetime": 18, "fade_from": 12, "fade": [0, 0, 0, 43],
+        "state": {
+          "offset": [0, 130, 0],
+          "colors": [[61, 84, 101, 237], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [0.42, 0.42, 0.4]}},
+          "angles": [-90, 0, 0],
+          "angular_velocity": [0, 7, 0]
+        }
+      },
+      "visual": {"blend": "alpha", "cull_back": true}
+    },
+    "spark": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 21, "fade_from": 14, "fade": [0, 0, 0, 37],
+        "state": {
+          "offset": [0, 137, 0],
+          "colors": [[52, 209, 255, 206], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [35, 35, 0], "velocity": [8, 8, 0]}},
+          "uv": [193, 321, 190, 190]
+        }
+      },
+      "visual": {"blend": "additive", "texture": {"kind": "atlas", "slot": "bank-0"}}
+    }
+  },
+  "programs": [[
+    {"kind": "spawn", "particle": "spark"},
+    {"kind": "spawn", "particle": "light", "birth": {"offset": [195, 130, 0], "velocity": [-13, 0, 0], "angles": [-90, 53, 0]}},
+    {"kind": "spawn", "particle": "light", "birth": {"offset": [98, 130, 169], "velocity": [-6.5333, 0, -11.2667], "angles": [-90, 106, 0]}},
+    {"kind": "spawn", "particle": "light", "birth": {"offset": [-98, 130, 169], "velocity": [6.5333, 0, -11.2667], "angles": [-90, 159, 0]}},
+    {"kind": "spawn", "particle": "light", "birth": {"offset": [-195, 130, 0], "velocity": [13, 0, 0], "angles": [-90, 212, 0]}},
+    {"kind": "spawn", "particle": "light", "birth": {"offset": [-98, 130, -169], "velocity": [6.5333, 0, 11.2667], "angles": [-90, 265, 0]}},
+    {"kind": "spawn", "particle": "light", "birth": {"offset": [98, 130, -169], "velocity": [-6.5333, 0, 11.2667], "angles": [-90, 318, 0]}}
+  ]],
+  "artwork": {
+    "models": {
+      "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}
+    },
+    "textures": {
+      "bank-0": [{
+        "images": [{ "image": "battle/effects/martel-chamber/shatter-chime/shards.ktx2", "size": [512, 512] }],
+        "sampler": { "wrap": ["clamp", "clamp"] }
+      }]
+    }
+  }
+}

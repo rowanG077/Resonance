@@ -1,0 +1,524 @@
+// Ghost Wolf launch; the sole root program uses the named templates below.
+{
+  "templates": {
+    "launch-wake": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 10,
+        "fade": [
+          0,
+          0,
+          0,
+          28
+        ],
+        "fade_from": 2,
+        "state": {
+          "offset": [
+            0,
+            55,
+            -45
+          ],
+          "colors": [
+            [
+              8,
+              55,
+              255,
+              205
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                23,
+                154,
+                0
+              ],
+              "velocity": [
+                -1.0,
+                5,
+                0
+              ]
+            }
+          },
+          "uv": [
+            1,
+            101,
+            125,
+            39
+          ],
+          "velocity": [
+            0,
+            0,
+            -1.6
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    },
+    "launch-thread": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 7,
+        "fade": [
+          0,
+          0,
+          0,
+          43
+        ],
+        "fade_from": 1,
+        "state": {
+          "offset": [
+            0,
+            75,
+            -31
+          ],
+          "colors": [
+            [
+              190,
+              235,
+              255,
+              235
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                5,
+                138,
+                0
+              ],
+              "velocity": [
+                -0.45,
+                6,
+                0
+              ]
+            }
+          },
+          "uv": [
+            1,
+            101,
+            125,
+            39
+          ],
+          "velocity": [
+            0,
+            0.2,
+            -2.2
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    },
+    "speed-shard": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 10,
+        "fade": [
+          0,
+          0,
+          0,
+          28
+        ],
+        "fade_from": 1,
+        "state": {
+          "colors": [
+            [
+              100,
+              200,
+              255,
+              215
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                4,
+                31,
+                0
+              ],
+              "velocity": [
+                -0.2,
+                1.1,
+                0
+              ]
+            }
+          },
+          "uv": [
+            292,
+            118,
+            120,
+            39
+          ],
+          "velocity": [
+            0,
+            0.3,
+            -3
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    },
+    "passing-crest": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 7,
+        "fade": [
+          0,
+          0,
+          0,
+          33
+        ],
+        "fade_from": 1,
+        "state": {
+          "offset": [
+            0,
+            67,
+            -12
+          ],
+          "colors": [
+            [
+              8,
+              65,
+              255,
+              185
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                29,
+                154,
+                0
+              ],
+              "velocity": [
+                -1.8,
+                4.0,
+                0
+              ]
+            }
+          },
+          "uv": [
+            281,
+            97,
+            61,
+            15
+          ],
+          "angles": [
+            0,
+            0,
+            -12
+          ],
+          "velocity": [
+            0,
+            -0.35,
+            -1.2
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    },
+    "passing-core": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 5,
+        "fade": [
+          0,
+          0,
+          0,
+          57
+        ],
+        "state": {
+          "offset": [
+            0,
+            65,
+            -9
+          ],
+          "colors": [
+            [
+              210,
+              245,
+              255,
+              225
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                4,
+                143,
+                0
+              ],
+              "velocity": [
+                -0.55,
+                5.0,
+                0
+              ]
+            }
+          },
+          "uv": [
+            1,
+            101,
+            125,
+            39
+          ],
+          "velocity": [
+            0,
+            -0.35,
+            -1.2
+          ],
+          "angles": [
+            0,
+            0,
+            -12
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    }
+  },
+  "programs": [
+    [
+      {
+        "kind": "spawn",
+        "particle": "launch-wake"
+      },
+      {
+        "kind": "spawn",
+        "particle": "launch-thread"
+      },
+      {
+        "kind": "spawn",
+        "particle": "speed-shard",
+        "birth": {
+          "offset": [
+            -11,
+            48,
+            -25
+          ],
+          "velocity": [
+            -0.5,
+            0.3,
+            -4
+          ],
+          "angles": [
+            null,
+            null,
+            -7
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "speed-shard",
+        "at": 1,
+        "birth": {
+          "offset": [
+            9,
+            85,
+            -34
+          ],
+          "velocity": [
+            0.5,
+            0.5,
+            -3.5
+          ],
+          "angles": [
+            null,
+            null,
+            8
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "passing-crest",
+        "at": 2,
+        "birth": {
+          "offset": [
+            0,
+            67,
+            -12
+          ],
+          "angles": [
+            null,
+            null,
+            -12
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "passing-core",
+        "at": 2,
+        "birth": {
+          "offset": [
+            0,
+            65,
+            -9
+          ],
+          "angles": [
+            null,
+            null,
+            -12
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "speed-shard",
+        "at": 3,
+        "birth": {
+          "offset": [
+            -7,
+            63,
+            -55
+          ],
+          "velocity": [
+            -0.4,
+            -0.2,
+            -4.5
+          ],
+          "angles": [
+            null,
+            null,
+            -3
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "passing-crest",
+        "at": 4,
+        "birth": {
+          "offset": [
+            0,
+            63,
+            -12
+          ],
+          "angles": [
+            null,
+            null,
+            -18
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "passing-core",
+        "at": 4,
+        "birth": {
+          "offset": [
+            0,
+            61,
+            -9
+          ],
+          "angles": [
+            null,
+            null,
+            -18
+          ]
+        }
+      },
+      {
+        "kind": "spawn",
+        "particle": "passing-core",
+        "at": 6,
+        "birth": {
+          "offset": [
+            0,
+            59,
+            -9
+          ],
+          "angles": [
+            null,
+            null,
+            -10
+          ]
+        }
+      }
+    ]
+  ],
+  "artwork": {
+    "textures": {
+      "bank-0": [
+        {
+          "images": [
+            {
+              "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2",
+              "size": [
+                512,
+                512
+              ]
+            }
+          ],
+          "sampler": {
+            "wrap": [
+              "clamp",
+              "clamp"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

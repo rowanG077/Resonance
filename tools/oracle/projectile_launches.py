@@ -92,12 +92,11 @@ def derive(reference, assets, usual, packages=None):
     original = usual.read_bytes()
     archive = list(capture.sections(original))
     templates = archive[7]
-    metadata_path = assets / "battle/projectiles.json"
+    metadata_path = assets / "battle/projectiles.jsonc"
     content = ContentSnapshot(assets, evidence_directory)
-    metadata = content.document("battle/projectiles.json",
-        ("records", "resident_spells", "support_durations", "fire_ball"))
+    metadata = content.json("battle/projectiles.jsonc")
     template_inputs = {metadata_path: dict(kind="projectiles",
-        content=content.evidence("battle/projectiles.json", original))}
+        content=content.evidence("battle/projectiles.jsonc", original))}
 
     def effect_input(raw, path):
         bank = capture.effect_bank(raw, path, assets, evidence_directory)
@@ -114,7 +113,7 @@ def derive(reference, assets, usual, packages=None):
     banks, effect_metadata = {}, {}
     for bank, section, name in ((0, 2, "common"), (1, 3, "techniques")):
         raw = archive[section]
-        path = assets / f"battle/effects/{name}/effects.json"
+        path = assets / f"battle/effects/{name}/effects.jsonc"
         signature = hashlib.sha256(raw).hexdigest()
         require(memory is None or memory.find(raw) >= 0,
                 f"{name} effect table is not loaded from the authored bytes")
@@ -141,10 +140,10 @@ def derive(reference, assets, usual, packages=None):
                 "enemy package differs from independently captured evidence")
         evidence = content.evidence(entry, package)
         template_inputs[path] = dict(kind={"enemy": enemy}, content=evidence)
-        action = definition["actions"]["rows"][int(trace["case"].split(":")[2])]
         action_template = dict(enemy=enemy, content=evidence, index=int(trace["case"].split(":")[2]))
+        execution = content.enemy_execution(enemy, action_template["index"], package_path) or {}
         action_projectiles = [(clock, event["projectile"])
-                             for clock, event in (action.get("execution") or {}).get("attack", {}).get("events", [])
+                             for clock, event in execution.get("attack", {}).get("events", [])
                              if "projectile" in event]
         pointers = struct.unpack_from(">116I", package, 0x18)
         member = lambda start: package[start:min([p for p in pointers if p > start] + [len(package)])]
@@ -153,15 +152,17 @@ def derive(reference, assets, usual, packages=None):
             raw = member(start)
             require(memory is None or memory[(base & 0x1ffffff) + start:(base & 0x1ffffff) + start + len(raw)] == raw,
                     "enemy projectile table differs from loaded bytes")
-            require(len(raw) // 400 == len(definition["projectiles"]), "enemy projectile table length differs")
-            effect_path = assets / content.document(entry, ("rules", "artwork", "effects"))["effects"]
+            # Native observation rows use the cooker's decoder and pinned artwork.
+            enemy_projectiles = content.enemy_projectiles(enemy, package_path)
+            require(len(raw) // 400 == len(enemy_projectiles), "enemy projectile table length differs")
+            effect_path = assets / (content.enemy_entry(enemy)[1]["effects"] + "/effects.jsonc")
             effect_bytes = member(struct.unpack_from(">I", package, 0x1cc)[0])
             signature = hashlib.sha256(effect_bytes).hexdigest()
             require(memory is None or memory.find(effect_bytes) >= 0,
                     "enemy effect table differs from loaded bytes")
             effects = effect_input(effect_bytes, effect_path)
             effect_metadata[signature] = (effect_path, effects["metadata"])
-            tables.append((raw, path, [record["definition"] for record in definition["projectiles"]],
+            tables.append((raw, path, enemy_projectiles,
                            None if base is None else base + start, {**banks, 2: signature}))
             sources.append(capture.pin(package_path))
 

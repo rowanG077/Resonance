@@ -1,29 +1,20 @@
 //! Figurine previews directly from the native catalogue and NPC model archive.
 use crate::{
-    character_models, compression, dol, field_core, native_archive, text, world_gpl, world_motion,
+    character_models, compression, dol, field_core, native_archive, output, text, world_gpl,
+    world_motion,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    CullFace, SceneClip,
+    SceneClip,
     model_preview::{ModelPreview, PreviewPart},
 };
-use serde::Deserialize;
-use std::{
-    collections::{BTreeMap, BTreeSet},
-    fs,
-    path::Path,
-};
-use symphonia_constants::{FigurineId, PartyCharacterId};
+use std::{collections::BTreeSet, fs, path::Path};
+use symphonia_constants::{FieldModelId, FigurineId};
 
 const RECORDS: u32 = 0x8022_80c0;
 const ARCHIVE: u32 = 0x801a_aa18;
 const COUNT: usize = 288;
 const STRIDE: usize = 80;
-
-#[derive(Deserialize)]
-struct Costume {
-    name: String,
-}
 
 fn party_variant(id: u16) -> Option<(u8, u8)> {
     match id {
@@ -36,30 +27,27 @@ fn party_variant(id: u16) -> Option<(u8, u8)> {
     }
 }
 
-fn party_idle(library: &Path, character: u8, variant: u8) -> Result<Option<String>> {
-    let name = PartyCharacterId::try_from(character)?
-        .resource_name()
-        .context("party figurine has no character name")?;
-    let costumes: BTreeMap<u8, BTreeMap<u8, Costume>> =
-        serde_json::from_str(include_str!("costume-names.json"))?;
-    let model = if variant == 0 {
-        format!("meshes/characters/{name}/model.json")
-    } else {
-        let costume = &costumes[&character][&variant].name;
-        format!("meshes/characters/{name}/{costume}/model.json")
-    };
-    let file = library.join(model);
-    if !file.is_file() {
-        return Ok(None);
+/// The catalogue selects its body by NPC archive member. A few members use
+/// the named field version of the character as their shared media owner.
+fn shared_body(selector: u32) -> Option<&'static str> {
+    if selector >> 16 != 2 {
+        return None;
     }
-    let model: resonance_content::field::document::Model =
-        serde_json::from_slice(&fs::read(file)?)?;
-    Ok(model.parts.first().and_then(|part| {
-        part.clips
-            .iter()
-            .find(|clip| clip.resource_slot == 12)
-            .map(|clip| clip.motion.clone())
-    }))
+    match selector {
+        131114 => FieldModelId::MayorOfAsgard,
+        131115 => FieldModelId::Harley,
+        131116 => FieldModelId::Linar,
+        131117 => FieldModelId::Aisha,
+        131135 => FieldModelId::Koton,
+        131185 => FieldModelId::MaidSylvarant,
+        131208 => FieldModelId::Nova,
+        131209 => FieldModelId::Alduin,
+        131210 => FieldModelId::May,
+        131282 => FieldModelId::Sarah,
+        131353 => FieldModelId::Noishe,
+        id => FieldModelId::try_from(id).ok()?,
+    }
+    .resource_name()
 }
 
 fn native_archive(extracted: &Path, exe: &[u8]) -> Result<Vec<u8>> {
@@ -72,26 +60,14 @@ fn native_archive(extracted: &Path, exe: &[u8]) -> Result<Vec<u8>> {
     native_archive::read_named(&extracted.join("disc1/files"), name)
 }
 
-fn native_model<'a>(bank: &'a [u8], selector: u32) -> Result<&'a [u8]> {
+fn native_model(bank: &[u8], selector: u32) -> Result<&[u8]> {
     let index = (selector & 0xffff) as usize;
     ensure!(
         selector < 0x40000,
         "invalid figurine model selector {selector}"
     );
-    let count = dol::u32(bank, 0)? as usize;
-    ensure!(
-        index < count && 4 + count * 8 <= bank.len(),
-        "missing figurine model {index}"
-    );
-    let at = 4 + index * 8;
-    let start = dol::u32(bank, at)? as usize;
-    let size = dol::u32(bank, at + 4)? as usize;
-    ensure!(
-        start >= 4 + count * 8 && size > 0,
-        "empty figurine model {index}"
-    );
-    bank.get(start..start + size)
-        .context("figurine model exceeds bank")
+    native_archive::group_member(bank, index)?
+        .with_context(|| format!("empty figurine model {index}"))
 }
 
 fn payload(mut bytes: Vec<u8>) -> Result<Vec<u8>> {
@@ -137,33 +113,29 @@ fn first_motion(package: &[u8]) -> Result<Option<Vec<u8>>> {
     Ok(None)
 }
 
-fn publish_motion(
-    library: &Path,
-    base: &str,
-    glb: Vec<u8>,
-    motions: &mut BTreeMap<Vec<u8>, String>,
-    preferred: Option<&str>,
-    filename: &str,
-) -> Result<String> {
-    if let Some(path) = preferred {
-        if path.starts_with(&format!("{base}/animations/")) {
-            crate::output::write(&library.join(path), &glb)?;
-        } else {
-            ensure!(
-                library.join(path).is_file(),
-                "figurine idle {path} is missing"
-            );
-        }
-        motions.entry(glb).or_insert_with(|| path.to_owned());
-        return Ok(path.to_owned());
-    }
-    if let Some(path) = motions.get(&glb) {
-        return Ok(path.clone());
-    }
-    let path = format!("{base}/animations/{filename}.glb");
-    crate::output::write(&library.join(&path), &glb)?;
-    motions.insert(glb, path.clone());
-    Ok(path)
+fn party_idle(library: &Path, character: u8, variant: u8) -> Result<Option<String>> {
+    let key = character_models::source_key(character, variant)?;
+    let model: resonance_content::field::document::Model =
+        match crate::authoring::read_json(library, &key.entry_path()) {
+            Ok(model) => model,
+            Err(error)
+                if error
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        };
+    let Some(idle) = model
+        .parts
+        .first()
+        .and_then(|body| body.clips.iter().find(|clip| clip.resource_slot == 12))
+    else {
+        return Ok(None);
+    };
+    crate::authoring::read_document(library, &idle.motion)?;
+    Ok(Some(idle.motion.clone()))
 }
 
 fn preview(
@@ -174,27 +146,18 @@ fn preview(
     base: &str,
     shared: Option<&str>,
     library: &Path,
-    motions: &mut BTreeMap<Vec<u8>, String>,
 ) -> Result<ModelPreview> {
     let body = field_core::optional_section(package, 0)?.context("figurine has no body")?;
     let outline = field_core::optional_section(package, 1)?;
     let motion = first_motion(package)?;
     let media = shared
-        .map(|name| format!("meshes/{name}"))
+        .map(|name| format!("models/field/{name}"))
         .unwrap_or_else(|| base.to_owned());
-    let own_media = shared.is_none();
-    let party_index = party_variant(id).map(|(character, _)| u16::from(character - 1));
-    let party = party_index
-        .map(|index| {
-            PartyCharacterId::try_from((index + 1) as u8)?
-                .resource_name()
-                .context("party figurine has no character name")
-        })
+    let shared_model: Option<resonance_content::field::document::Model> = shared
+        .map(|_| crate::authoring::read_json(library, &format!("{media}/model.jsonc")))
         .transpose()?;
-    let party_idle = party_variant(id)
-        .map(|(character, variant)| party_idle(library, character, variant))
-        .transpose()?
-        .flatten();
+    let own_media = shared.is_none();
+    let party = party_variant(id);
     let mut parts: Vec<PreviewPart> = Vec::new();
     let mut animation_path: Option<String> = None;
     let mut body_motion: Option<Vec<u8>> = None;
@@ -210,9 +173,8 @@ fn preview(
         };
         let layer = if index == 0 { "body" } else { "outline" };
         let palette_source = if own_palette { source } else { body };
-        let mut emit =
-            |path: String, bytes: Vec<u8>| crate::output::write(&library.join(path), &bytes);
-        let (paths, alpha, sizes) = character_models::texture_paths(
+        let mut emit = |path: String, bytes: Vec<u8>| output::write(&library.join(path), &bytes);
+        let (mut paths, alpha, sizes) = character_models::texture_paths(
             crate::world_texture::model_palette(palette_source)?,
             &media,
             if own_palette { layer } else { "body" },
@@ -222,25 +184,23 @@ fn preview(
                 None
             },
         )?;
-        let paths = if shared.is_some() {
-            paths
-                .into_iter()
-                .map(|path| {
-                    if library.join(&path).is_file() {
-                        path
-                    } else {
-                        let body = path.replace("/outline-texture-", "/body-texture-");
-                        if library.join(&body).is_file() {
-                            body
-                        } else {
-                            path
-                        }
-                    }
-                })
-                .collect()
-        } else {
-            paths
-        };
+        if let Some(model) = &shared_model {
+            let palette = if own_palette { index } else { 0 };
+            let part = model
+                .parts
+                .iter()
+                .find(|part| usize::from(part.resource) == palette)
+                .with_context(|| format!("shared figurine {media} has no {layer} palette part"))?;
+            ensure!(
+                part.textures.len() == paths.len(),
+                "shared figurine {media} {layer} palette count differs from native source"
+            );
+            for path in &part.textures {
+                crate::authoring::read_document(library, path)
+                    .with_context(|| format!("shared figurine {media} {layer} texture {path}"))?;
+            }
+            paths = part.textures.clone();
+        }
         let chosen = source
             .get(0x0e)
             .copied()
@@ -266,50 +226,28 @@ fn preview(
         scene.mesh = format!("{media}/meshes/{layer}.glb");
         scene.resource = index as u16;
         if own_media {
-            crate::output::write(&library.join(&scene.mesh), &mesh)?;
+            output::write(&library.join(&scene.mesh), &mesh)?;
         }
         scene.prepare_bones(&mesh)?;
         if index == 0 {
-            let translucent_accents = matches!(party_variant(id), Some((1, 2) | (7, 4)));
-            for material in &mut scene.materials {
-                if !translucent_accents && material.color.is_none() && material.multiply.is_none() {
-                    material.blend = false;
-                }
+            if let Some((character, variant)) = party {
+                character_models::body_materials(&mut scene, character, variant);
+            } else {
+                world_gpl::opaque_untextured(&mut scene);
             }
-            if let Some(name) = shared {
-                let model: resonance_content::field::document::Model = serde_json::from_slice(
-                    &fs::read(library.join(format!("meshes/{name}/model.json")))?,
-                )?;
+            if let Some(model) = &shared_model {
                 scene.secondary_motion = model
                     .parts
                     .first()
                     .context("shared figurine body has no part")?
                     .secondary_motion
                     .clone();
-            } else if let Some(label) = party {
-                let json_len =
-                    u32::from_le_bytes(mesh.get(12..16).context("short figurine GLB")?.try_into()?)
-                        as usize;
-                let gltf: serde_json::Value = serde_json::from_slice(
-                    mesh.get(20..20 + json_len)
-                        .context("short figurine GLB JSON")?,
-                )?;
-                let names = world_gpl::animation_bindings(body)?
-                    .into_iter()
-                    .map(|(_, name)| name)
-                    .collect::<Vec<_>>();
-                let tag = if let Some(index) = party_index {
-                    [
-                        "llo00", "col00", "gen00", "ref00", "shi00", "zel00", "pre00", "reg00",
-                        "kra00",
-                    ][index as usize]
-                } else {
-                    label
-                };
-                scene.secondary_motion = character_models::character_dynamics::bind(
-                    tag,
-                    &gltf,
-                    &names,
+            } else if let Some((character, _)) = party {
+                let bindings = world_gpl::animation_bindings(body)?;
+                scene.secondary_motion = character_models::party_dynamics(
+                    character,
+                    &mesh,
+                    &bindings,
                     &scene.bone_names,
                 )?;
             }
@@ -317,12 +255,7 @@ fn preview(
             scene.secondary_motion = parts[0].scene.secondary_motion.clone();
         }
         if index == 1 {
-            scene.outline_color = Some([0, 0, 0, 127]);
-            for material in &mut scene.materials {
-                material.cull = CullFace::Front;
-                material.blend = true;
-                material.draw_order += 65536;
-            }
+            world_gpl::outline(&mut scene, 65536);
         }
         if let Some(motion) = &motion {
             let bindings = world_gpl::animation_bindings(&normalized)?;
@@ -343,25 +276,27 @@ fn preview(
                     .context("figurine body has no motion path")?
                     .clone()
             } else {
-                let preferred = if index == 0 {
-                    party_idle.as_deref()
-                } else {
-                    None
+                let shared_idle = match (index, party) {
+                    (0, Some((character, variant))) => party_idle(library, character, variant)?,
+                    _ => None,
                 };
-                let filename = if index == 0 { "idle" } else { "outline-idle" };
-                publish_motion(library, base, glb.clone(), motions, preferred, filename)?
+                match shared_idle {
+                    Some(path) => path,
+                    None => {
+                        let name = if index == 0 { "idle" } else { "outline-idle" };
+                        let path = format!("{base}/animations/{name}.glb");
+                        output::write(&library.join(&path), &glb)?;
+                        path
+                    }
+                }
             };
             if index == 0 {
                 body_motion = Some(glb);
                 animation_path = Some(path.clone());
             }
             scene.clips.push(SceneClip {
-                motion: path,
-                joints: Default::default(),
-                resource_slot: 0,
-                duration_seconds: 0.,
-                animation_resource: None,
                 pose_chains,
+                ..output::clip(path, 0, None)
             });
             scene.autoplay = true;
         }
@@ -384,11 +319,11 @@ fn preview(
                     .iter()
                     .map(|material| {
                         let y = |binding: &Option<resonance_content::TextureBinding>| {
-                            binding
-                                .as_ref()
-                                .is_some_and(|b| b.texture == chosen)
-                                .then_some(shift)
-                                .unwrap_or(0.)
+                            if binding.as_ref().is_some_and(|b| b.texture == chosen) {
+                                shift
+                            } else {
+                                0.
+                            }
                         };
                         [0., y(&material.color), 0., y(&material.multiply)]
                     })
@@ -404,7 +339,7 @@ fn preview(
         .filter(|name| name.starts_with(prefix))
         .cloned()
         .collect();
-    for pointer in row[16..].chunks_exact(4) {
+    for pointer in row[16..].as_chunks::<4>().0 {
         let pointer = dol::u32(pointer, 0)?;
         if pointer == 0 {
             continue;
@@ -430,7 +365,6 @@ fn preview(
         function: "apply".into(),
     });
     let result = ModelPreview {
-        document: None,
         scale: 1.,
         elevation,
         parts,
@@ -442,28 +376,12 @@ fn preview(
 }
 
 /// Convert one native figurine or the complete 288-entry preview catalogue.
-pub fn cook_figurine_media(extracted: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, selected: Option<u16>) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let records = dol::slice(&exe, RECORDS, COUNT * STRIDE)?;
     let bank = native_archive(extracted, &exe)?;
-    let shared: BTreeMap<u16, String> = serde_json::from_str(include_str!("figurine-bodies.json"))?;
-    let mut owners = BTreeMap::<u32, String>::new();
-    let mut motions = BTreeMap::<Vec<u8>, String>::new();
     if let Some(id) = selected {
         ensure!((id as usize) < COUNT, "figurine ID exceeds catalogue");
-        for earlier in 0..id {
-            let name = FigurineId::try_from(earlier)?
-                .resource_name()
-                .context("unnamed figurine")?;
-            for filename in ["idle", "outline-idle"] {
-                let path = format!("meshes/figurines/{name}/animations/{filename}.glb");
-                if library.join(&path).is_file() {
-                    motions
-                        .entry(fs::read(library.join(&path))?)
-                        .or_insert(path);
-                }
-            }
-        }
     }
     let ids = selected.map_or(0..COUNT, |id| usize::from(id)..usize::from(id) + 1);
     let count = ids.len();
@@ -471,33 +389,19 @@ pub fn cook_figurine_media(extracted: &Path, library: &Path, selected: Option<u1
         let row = &records[id * STRIDE..][..STRIDE];
         let selector = dol::u32(row, 8)?;
         let native = native_model(&bank, selector)?;
-        let key = selector & 0xffff;
         let name = FigurineId::try_from(id as u16)?
             .resource_name()
             .context("unnamed figurine")?;
         eprintln!("  [{}/{} jobs] Figurine media: {name}", index + 1, count);
         let base = format!("meshes/figurines/{name}");
-        let owner = shared
-            .get(&(id as u16))
-            .map(String::as_str)
-            .or_else(|| owners.get(&key).map(String::as_str));
-        let physical = owner
-            .map(str::to_owned)
-            .unwrap_or_else(|| format!("figurines/{name}"));
+        let owner = shared_body(selector);
         let package = payload(native.to_vec())?;
-        let model = preview(
-            id as u16,
-            &exe,
-            row,
-            &package,
-            &base,
-            owner,
-            library,
-            &mut motions,
-        )
-        .with_context(|| format!("figurine {id} {name}"))?;
-        crate::output::json(&library.join(format!("{base}/model.json")), &model)?;
-        owners.entry(key).or_insert(physical);
+        let model = preview(id as u16, &exe, row, &package, &base, owner, library)
+            .with_context(|| format!("figurine {id} {name}"))?;
+        output::json(
+            &library.join(format!("models/previews/figurines/{name}/model.jsonc")),
+            &model,
+        )?;
     }
     Ok(())
 }

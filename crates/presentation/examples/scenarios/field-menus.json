@@ -1,7 +1,7 @@
 {
   "version": 2,
   "steps": [
-    {"do":"wait", "until":{"kind":"field", "map_id":332, "free_control":true}, "max_updates":120},
+    {"do":"wait", "until":{"kind":"field", "field":"fields/iselia-0332", "free_control":true}, "max_updates":120},
     {"do":"capture", "name":"field"},
     {"do":"hold", "keys":["menu"], "updates":1},
     {"do":"hold", "keys":[], "updates":1},
@@ -43,7 +43,7 @@
     {"do":"wait", "until":{"kind":"menu_settled", "page":"main"}, "max_updates":120},
     {"do":"hold", "keys":["cancel"], "updates":1},
     {"do":"hold", "keys":[], "updates":1},
-    {"do":"wait", "until":{"kind":"field", "map_id":332, "free_control":true}, "max_updates":120},
+    {"do":"wait", "until":{"kind":"field", "field":"fields/iselia-0332", "free_control":true}, "max_updates":120},
     {"do":"capture", "name":"closed"}
   ]
 }

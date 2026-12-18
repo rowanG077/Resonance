@@ -8,21 +8,22 @@ use resonance_battle::{
 };
 use resonance_content::{battle_scene::Scene, prepared::Files};
 use std::sync::Arc;
+use symphonia_constants::{BattleSequenceId, TechniqueId};
 
-pub const HOLY_SONG: u16 = 57;
-pub const JUDGMENT: u16 = 58;
-pub const SACRIFICE: u16 = 59;
-pub const HOLY_JUDGMENT: u16 = 251;
-pub const SCENES: [(u16, u16); 4] = [
-    (HOLY_SONG, 268),
-    (JUDGMENT, 269),
-    (SACRIFICE, 270),
-    (HOLY_JUDGMENT, 296),
+pub(super) const SCENES: [(TechniqueId, BattleSequenceId); 4] = [
+    (TechniqueId::HolySong, BattleSequenceId::HolySong),
+    (
+        TechniqueId::JudgmentColetteAndZelos,
+        BattleSequenceId::Judgment,
+    ),
+    (TechniqueId::Sacrifice, BattleSequenceId::Sacrifice),
+    (TechniqueId::HolyJudgment, BattleSequenceId::HolyJudgment),
 ];
 
 pub(super) fn prepare(
     files: &Files,
-    catalogue: u16,
+    recoil: &recoil::Parameters,
+    catalogue: TechniqueId,
     scene: &Scene,
     bank: &EffectResource,
     resources: &mut ActionResources,
@@ -30,10 +31,10 @@ pub(super) fn prepare(
     const SACRIFICE_BURST_AGE: u16 = 135;
     const SACRIFICE_LAST_CONTACT_AGE: u16 = 195;
     let active_ticks = match catalogue {
-        HOLY_SONG => 160,
-        JUDGMENT => 200,
-        SACRIFICE => 330,
-        HOLY_JUDGMENT => 380,
+        TechniqueId::HolySong => 160,
+        TechniqueId::JudgmentColetteAndZelos => 200,
+        TechniqueId::Sacrifice => 330,
+        TechniqueId::HolyJudgment => 380,
         _ => bail!("unknown angel spell {catalogue}"),
     };
     let appearance = |member| EffectAppearance {
@@ -42,15 +43,15 @@ pub(super) fn prepare(
     };
     let mut artwork = bank.clone();
     artwork.members = match catalogue {
-        SACRIFICE => vec![1, 2, 3, 4, 5],
-        HOLY_JUDGMENT => vec![1, 2, 3, 4],
+        TechniqueId::Sacrifice => vec![1, 2, 3, 4, 5],
+        TechniqueId::HolyJudgment => vec![1, 2, 3, 4],
         _ => vec![1, 2],
     };
     resources.effect(artwork)?;
     let mut spell = PreparedSpell {
         startup: Some((
             stored_spells::TRANSITION_TICKS + 1,
-            if catalogue == HOLY_SONG {
+            if catalogue == TechniqueId::HolySong {
                 SpellStartup::DeferredEffect(appearance(1))
             } else {
                 SpellStartup::Effect(appearance(1))
@@ -58,20 +59,24 @@ pub(super) fn prepare(
         )),
         ..stored_spells::scene_spell(scene, SpellOrigin::CasterRoot, active_ticks)?
     };
-    if matches!(catalogue, HOLY_SONG | SACRIFICE) {
+    if matches!(catalogue, TechniqueId::HolySong | TechniqueId::Sacrifice) {
         const PRAYER_AGE: u16 = 15;
         spell.policy = SpellPolicy::CasterPose {
             at: at(PRAYER_AGE),
             pose: None,
-            lift: (catalogue == SACRIFICE).then_some(resonance_battle::SpellLift {
+            lift: (catalogue == TechniqueId::Sacrifice).then_some(resonance_battle::SpellLift {
                 height: 120.,
                 rise_until: at(SACRIFICE_BURST_AGE),
                 fall_at: at(SACRIFICE_LAST_CONTACT_AGE),
             }),
         };
     }
-    if matches!(catalogue, HOLY_SONG | HOLY_JUDGMENT) {
-        let benefit_age = if catalogue == HOLY_JUDGMENT { 210 } else { 90 };
+    if matches!(catalogue, TechniqueId::HolySong | TechniqueId::HolyJudgment) {
+        let benefit_age = if catalogue == TechniqueId::HolyJudgment {
+            210
+        } else {
+            90
+        };
         spell.recovery.push(SpellRecovery {
             duration: 1,
             effect_placement: resonance_battle::RecoveryEffectPlacement::RecipientFacingCenter,
@@ -82,11 +87,14 @@ pub(super) fn prepare(
             effect: Some((appearance(2), Default::default())),
         });
     }
-    if matches!(catalogue, JUDGMENT | HOLY_JUDGMENT) {
+    if matches!(
+        catalogue,
+        TechniqueId::JudgmentColetteAndZelos | TechniqueId::HolyJudgment
+    ) {
         const STRIKE_COUNT: usize = 17;
         const STRIKE_INTERVAL: u16 = 6;
         const PATTERN_HEADING: f32 = 20.;
-        let (first_strike, strike_effect) = if catalogue == HOLY_JUDGMENT {
+        let (first_strike, strike_effect) = if catalogue == TechniqueId::HolyJudgment {
             (210, 3)
         } else {
             (30, 2)
@@ -95,15 +103,15 @@ pub(super) fn prepare(
             scene.strike_points.len() == STRIKE_COUNT,
             "Judgment scene has an incomplete strike pattern"
         );
-        let projectile = contact(files, scene, bank, resources, 1, 0)?;
+        let projectile = contact(files, recoil, scene, bank, resources, 1, 0)?;
         spell.origin = SpellOrigin::SceneFixed { position: [0.; 3] };
-        if catalogue == HOLY_JUDGMENT {
+        if catalogue == TechniqueId::HolyJudgment {
             const PORTRAIT_HOLD: u16 = 71;
             // Two invisible endpoints surround the 102 visible presentation updates.
             const PORTRAIT_DURATION: u16 = 104;
             spell.policy = SpellPolicy::Cutin {
                 at: at(90),
-                catalogue: resonance_battle::TechniqueId(catalogue),
+                catalogue: resonance_battle::TechniqueId(catalogue.raw()),
                 duration: PORTRAIT_DURATION,
                 hold_ticks: PORTRAIT_HOLD,
                 reveal: Some((at(150), "Holy Judgment")),
@@ -135,7 +143,7 @@ pub(super) fn prepare(
                 captured_heading_offset: Some(PATTERN_HEADING),
             });
         }
-    } else if catalogue == SACRIFICE {
+    } else if catalogue == TechniqueId::Sacrifice {
         const BENEFIT_AGE: u16 = 150;
         spell.origin = SpellOrigin::SceneFixed { position: [0.; 3] };
         spell.startup = Some((
@@ -170,7 +178,7 @@ pub(super) fn prepare(
         for (age, member, variant) in [(BENEFIT_AGE, 1, 0), (SACRIFICE_LAST_CONTACT_AGE, 2, 1)] {
             spell.projectiles.push(SpellProjectile::new(
                 at(age) + 1,
-                contact(files, scene, bank, resources, member, variant)?,
+                contact(files, recoil, scene, bank, resources, member, variant)?,
             ));
         }
         spell.recovery.push(SpellRecovery {
@@ -192,6 +200,7 @@ fn at(age: u16) -> u16 {
 
 fn contact(
     files: &Files,
+    recoil: &recoil::Parameters,
     scene: &Scene,
     bank: &EffectResource,
     resources: &mut ActionResources,
@@ -203,12 +212,11 @@ fn contact(
         .get(member)
         .context("angel scene has no requested contact")?;
     let rule = source.hit_variant(variant)?;
-    let recoil = recoil::Parameters::load(files)?;
     resources.scene_projectile(
         files,
         &source.projectile,
         rule,
-        &recoil,
+        recoil,
         bank,
         &[(0, bank), (2, bank), (6, bank)],
     )

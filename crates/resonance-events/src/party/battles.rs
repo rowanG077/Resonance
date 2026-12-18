@@ -1,7 +1,12 @@
 //! Persistent battle records. Transient actors and result tasks never enter saves.
-use super::Party;
+use super::{CharacterKey, Party};
 use anyhow::{Context, Result, ensure};
-use resonance_content::menu_data::{ExTendency, MenuData};
+use resonance_content::{
+    library::Library,
+    menu_data::{ExTendency, MenuData},
+};
+use std::collections::BTreeMap;
+use symphonia_constants::EquipmentSlot;
 
 // Shared by runtime counters, save recovery and strict validation.
 const MAX_BATTLES: u16 = 9_999;
@@ -17,39 +22,36 @@ const MAX_DEATHS_AND_ITEMS: u8 = 250;
 /// Compound EX skills do not contribute tendency.
 fn technique_drift(member: &super::Member, data: &MenuData) -> Result<i32> {
     let mut drift = 0i32;
-    for &id in &member.equipment {
-        if id != 0 {
-            drift += i32::from(
-                data.items
-                    .get(usize::from(id))
-                    .context("missing battle equipment")?
-                    .properties
-                    .technique_drift,
-            );
-        }
+    for id in member.equipment.iter().flatten() {
+        drift += i32::from(
+            data.items
+                .get(id)
+                .context("missing battle equipment")?
+                .properties
+                .technique_drift,
+        );
     }
-    for &id in &member.ex_skills {
-        if id != 0 {
-            drift += match data
-                .ex_skills
-                .skills
-                .get(&id)
-                .context("missing battle EX skill")?
-                .tendency
-            {
-                Some(ExTendency::Technical) => -1,
-                Some(ExTendency::Strike) => 1,
-                None => 0,
-            };
-        }
+    for id in member.ex_skills.iter().flatten() {
+        drift += match data
+            .ex_skills
+            .skills
+            .get(id)
+            .context("missing battle EX skill")?
+            .tendency
+        {
+            Some(ExTendency::Technical) => -1,
+            Some(ExTendency::Strike) => 1,
+            None => 0,
+        };
     }
     Ok(drift)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct BattleStatistics {
     /// No previous formation until the first encounter starts.
-    pub previous_formation: Option<u16>,
+    pub previous_formation: Option<resonance_content::battle_rules::FormationKey>,
     pub battle_gel_used: bool,
     /// Whether Lloyd entered battle or changed weapons with a non-Wooden Blade.
     pub lloyd_non_wooden_blade_used: bool,
@@ -63,9 +65,7 @@ pub struct BattleStatistics {
     #[serde(deserialize_with = "super::recovery::number")]
     pub hard_victories: u16,
     /// Consecutive victories against the same field symbol while leading with Presea.
-    #[serde(default)]
-    pub hunting_symbol: Option<u32>,
-    #[serde(default)]
+    pub hunting_symbol: Option<resonance_content::field::document::ModelKey>,
     #[serde(deserialize_with = "super::recovery::number")]
     pub hunting_streak: u8,
     #[serde(deserialize_with = "super::recovery::number")]
@@ -73,8 +73,7 @@ pub struct BattleStatistics {
     /// Duration of the most recently completed battle, not a cumulative clock.
     #[serde(deserialize_with = "super::recovery::number")]
     pub combat_ticks: u32,
-    /// Zero before a battle or in saves without this statistic.
-    #[serde(default)]
+    /// Zero before a battle.
     #[serde(deserialize_with = "super::recovery::number")]
     pub formation_count: u32,
     /// Signed hundredths, with a cap only on the positive total.
@@ -85,17 +84,16 @@ pub struct BattleStatistics {
     #[serde(deserialize_with = "super::recovery::number")]
     pub maximum_combo_damage: u32,
     /// One entry per character, independent of current formation order.
-    #[serde(deserialize_with = "super::recovery::array")]
-    pub participation: [u16; 9],
-    #[serde(deserialize_with = "super::recovery::array")]
-    pub kills: [u16; 9],
-    #[serde(deserialize_with = "super::recovery::array")]
-    pub deaths: [u8; 9],
-    /// Older saves use their death totals until a new playthrough resets eligibility.
-    #[serde(default)]
-    pub death_this_run: Option<bool>,
-    #[serde(deserialize_with = "super::recovery::array")]
-    pub items: [u8; 9],
+    #[serde(deserialize_with = "super::recovery::counts")]
+    pub participation: BTreeMap<CharacterKey, u16>,
+    #[serde(deserialize_with = "super::recovery::counts")]
+    pub kills: BTreeMap<CharacterKey, u16>,
+    #[serde(deserialize_with = "super::recovery::counts")]
+    pub deaths: BTreeMap<CharacterKey, u8>,
+    /// New Game Plus can retain lifetime deaths while resetting title eligibility.
+    pub death_this_run: bool,
+    #[serde(deserialize_with = "super::recovery::counts")]
+    pub items: BTreeMap<CharacterKey, u8>,
     /// Accepted victory voice groups, recorded at confirmation.
     pub victory_groups: u64,
 }
@@ -109,27 +107,36 @@ impl BattleStatistics {
         self.sheena_escapes = self.sheena_escapes.min(MAX_SHEENA_ESCAPES);
         self.combat_ticks = self.combat_ticks.min(MAX_COMBAT_TICKS);
         self.grade = self.grade.min(MAX_GRADE);
-        for count in &mut self.participation {
+        for count in self.participation.values_mut() {
             *count = (*count).min(MAX_BATTLES);
         }
-        for count in &mut self.kills {
+        for count in self.kills.values_mut() {
             *count = (*count).min(MAX_KILLS);
         }
-        for count in self.deaths.iter_mut().chain(&mut self.items) {
+        for count in self.deaths.values_mut().chain(self.items.values_mut()) {
             *count = (*count).min(MAX_DEATHS_AND_ITEMS);
         }
     }
 
-    pub fn has_death_this_run(&self) -> bool {
-        self.death_this_run
-            .unwrap_or_else(|| self.deaths.iter().any(|&n| n != 0))
-    }
-
-    pub fn record_deaths(&mut self, character: usize, count: u8) {
-        self.death_this_run = Some(self.has_death_this_run() || count != 0);
-        self.deaths[character] = self.deaths[character]
-            .saturating_add(count)
-            .min(MAX_DEATHS_AND_ITEMS);
+    /// Apply one actor's ledger to its persistent character. An unused counter stays absent.
+    pub fn record_actor_result(
+        &mut self,
+        character: &CharacterKey,
+        kills: u16,
+        deaths: u8,
+        items: u8,
+    ) {
+        self.death_this_run |= deaths != 0;
+        if kills != 0 {
+            let total = self.kills.entry(character.clone()).or_default();
+            *total = total.saturating_add(kills).min(MAX_KILLS);
+        }
+        for (history, count) in [(&mut self.deaths, deaths), (&mut self.items, items)] {
+            if count != 0 {
+                let total = history.entry(character.clone()).or_default();
+                *total = total.saturating_add(count).min(MAX_DEATHS_AND_ITEMS);
+            }
+        }
     }
 
     pub(super) fn for_new_game_plus(&self) -> Self {
@@ -138,7 +145,7 @@ impl BattleStatistics {
             battle_gel_used: false,
             lloyd_non_wooden_blade_used: false,
             ordinary_escape_used: false,
-            death_this_run: Some(false),
+            death_this_run: false,
             hunting_symbol: None,
             hunting_streak: 0,
             combat_ticks: 0,
@@ -147,12 +154,10 @@ impl BattleStatistics {
         }
     }
 
-    pub fn count(&self, member: i32) -> std::result::Result<u16, String> {
-        match member {
-            0 => Ok(self.total),
-            1..=9 => Ok(self.participation[(member - 1) as usize]),
-            _ => Err("invalid battle history member".into()),
-        }
+    pub fn count(&self, member: Option<&CharacterKey>) -> u16 {
+        member.map_or(self.total, |key| {
+            self.participation.get(key).copied().unwrap_or(0)
+        })
     }
 
     pub(super) fn validate(&self) -> Result<()> {
@@ -164,26 +169,19 @@ impl BattleStatistics {
                 && self.sheena_escapes <= MAX_SHEENA_ESCAPES
                 && self.combat_ticks <= MAX_COMBAT_TICKS
                 && self.grade <= MAX_GRADE
-                && self.participation.iter().all(|&n| n <= MAX_BATTLES)
-                && self.kills.iter().all(|&n| n <= MAX_KILLS)
-                && self.deaths.iter().all(|&n| n <= MAX_DEATHS_AND_ITEMS)
-                && self.items.iter().all(|&n| n <= MAX_DEATHS_AND_ITEMS),
+                && self.participation.values().all(|&n| n <= MAX_BATTLES)
+                && self.kills.values().all(|&n| n <= MAX_KILLS)
+                && self.deaths.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS)
+                && self.items.values().all(|&n| n <= MAX_DEATHS_AND_ITEMS),
             "invalid saved battle statistics"
         );
         Ok(())
     }
 
-    /// Returning to Wooden Blade cannot erase a recorded weapon change.
-    pub fn observe_lloyd_battle_weapon(&mut self, weapon: u16) {
-        if weapon != 135 {
-            self.lloyd_non_wooden_blade_used = true;
-        }
-    }
-
     /// Record an ordinary escape once, before updating the aggregate total.
-    pub fn record_ordinary_escape(&mut self, leader_character: u8) {
+    pub fn record_ordinary_escape(&mut self, sheena_leads: bool) {
         self.ordinary_escape_used = true;
-        if leader_character == 5 {
+        if sheena_leads {
             self.sheena_escapes = self
                 .sheena_escapes
                 .saturating_add(1)
@@ -191,7 +189,7 @@ impl BattleStatistics {
         }
     }
 
-    pub fn record_hunt(&mut self, symbol: Option<u32>) {
+    pub fn record_hunt(&mut self, symbol: Option<resonance_content::field::document::ModelKey>) {
         self.hunting_streak = match symbol {
             Some(_) if symbol == self.hunting_symbol => self
                 .hunting_streak
@@ -214,6 +212,25 @@ impl BattleStatistics {
 }
 
 impl super::Member {
+    /// Eternal Apprentice tracks Lloyd's weapon whenever he enters battle or changes it.
+    pub fn lloyd_uses_non_wooden_blade(&self, library: &Library) -> Result<bool> {
+        let role = library
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&self.character)?
+            .native_role;
+        if role != Some(symphonia_constants::PartyCharacterId::Lloyd) {
+            return Ok(false);
+        }
+        let wooden = library
+            .native_asset_if_bound("item", symphonia_constants::ItemId::WoodenBlade as u32)?;
+        Ok(
+            match (&self.equipment[EquipmentSlot::Weapon.index()], wooden) {
+                (Some(weapon), Some(wooden)) => weapon.as_str() != wooden.key,
+                _ => true,
+            },
+        )
+    }
+
     /// Project the balance once while admitting the battle actor.
     /// Equipment and menu reloads use the activated persistent value.
     pub fn activated_technique_balance(&self, data: &MenuData) -> Result<i8> {
@@ -227,30 +244,34 @@ impl super::Member {
 impl Party {
     /// Activate after the entire encounter is prepared.
     /// Keep mutations in the candidate party until the encounter is committed.
-    pub fn begin_battle(&mut self, active: &[(u8, i8)]) -> Result<()> {
+    pub fn begin_battle(&mut self, active: &[(CharacterKey, i8)], library: &Library) -> Result<()> {
         ensure!(
-            (1..=4).contains(&active.len())
-                && active.iter().all(|&(id, balance)| id > 0
-                    && usize::from(id) <= self.members.len()
-                    && id <= 9
-                    && (-100..=100).contains(&balance))
-                && active
-                    .iter()
-                    .enumerate()
-                    .all(|(i, (id, _))| !active[..i].iter().any(|(other, _)| id == other)),
+            (1..=4).contains(&active.len()),
             "invalid active battle formation"
         );
-        // Record Lloyd's equipment when he joins the encounter, regardless of HP
-        // or availability. A reserve character does not update this history.
-        if active.iter().any(|&(id, _)| id == 1) {
-            self.battles
-                .observe_lloyd_battle_weapon(self.members[0].equipment[0]);
+        let mut participants = Vec::with_capacity(active.len());
+        let mut non_wooden_blade = false;
+        for (key, balance) in active {
+            let index = self.member_index(key).map_err(anyhow::Error::msg)?;
+            ensure!(
+                (-100..=100).contains(balance)
+                    && !participants.iter().any(|(other, _)| *other == index),
+                "invalid active battle formation"
+            );
+            non_wooden_blade |= self.members[index].lloyd_uses_non_wooden_blade(library)?;
+            participants.push((index, *balance));
         }
+        self.battles.lloyd_non_wooden_blade_used |= non_wooden_blade;
         self.battles.total = self.battles.total.saturating_add(1).min(MAX_BATTLES);
-        for &(id, balance) in active {
-            let count = &mut self.battles.participation[usize::from(id - 1)];
+        for (index, balance) in participants {
+            let member = &mut self.members[index];
+            let count = self
+                .battles
+                .participation
+                .entry(member.character.clone())
+                .or_default();
             *count = count.saturating_add(1).min(MAX_BATTLES);
-            self.members[usize::from(id - 1)].technique_balance = balance;
+            member.technique_balance = balance;
         }
         self.cooking.full = false;
         Ok(())
@@ -264,7 +285,9 @@ mod tests {
     #[test]
     fn battle_history_roundtrips_and_requires_current_fields() -> Result<()> {
         let history = BattleStatistics {
-            previous_formation: Some(0),
+            previous_formation: Some(resonance_content::battle_rules::FormationKey::new(
+                "battle/formations/history",
+            )?),
             battle_gel_used: true,
             lloyd_non_wooden_blade_used: true,
             ordinary_escape_used: true,
@@ -318,10 +341,10 @@ mod tests {
             sheena_escapes: 49,
             ..Default::default()
         };
-        history.record_ordinary_escape(1);
+        history.record_ordinary_escape(false);
         assert_eq!(history.sheena_escapes, 49);
-        history.record_ordinary_escape(5);
-        history.record_ordinary_escape(5);
+        history.record_ordinary_escape(true);
+        history.record_ordinary_escape(true);
         assert_eq!(history.sheena_escapes, 50);
         assert!(history.ordinary_escape_used);
         assert_eq!(history.escaped, 0);
@@ -334,35 +357,56 @@ mod tests {
     }
 
     #[test]
-    fn weapon_history_remembers_any_non_wooden_blade() {
-        let mut history = BattleStatistics::default();
-        history.observe_lloyd_battle_weapon(135);
-        assert!(!history.lloyd_non_wooden_blade_used);
-        history.observe_lloyd_battle_weapon(136);
-        history.observe_lloyd_battle_weapon(135);
-        assert!(history.lloyd_non_wooden_blade_used);
+    fn weapon_history_remembers_any_non_wooden_blade() -> Result<()> {
+        use super::super::native_test_source as source;
+        let (_root, library) = source::library_with(|root| {
+            source::write(
+                root,
+                "bindings/items.jsonc",
+                &serde_json::json!({"135":source::item(1)}),
+            )
+        })?;
+        let data =
+            resonance_content::session::SessionData::load(source::files(&library)?.as_ref())?;
+        let mut party = Party::new(&data, Default::default())?;
+        let lloyd = [(source::character(1), 0)];
+        let member = party
+            .member_index(&lloyd[0].0)
+            .map_err(anyhow::Error::msg)?;
+        party.members[member].equipment[0] = Some(source::item(1));
+        party.begin_battle(&lloyd, &library)?;
+        assert!(!party.battles.lloyd_non_wooden_blade_used);
+        party.members[member].equipment[0] = Some(source::item(2));
+        party.begin_battle(&[(source::character(2), 0)], &library)?;
+        assert!(!party.battles.lloyd_non_wooden_blade_used);
+        party.begin_battle(&lloyd, &library)?;
+        party.members[member].equipment[0] = Some(source::item(1));
+        party.begin_battle(&lloyd, &library)?;
+        assert!(party.battles.lloyd_non_wooden_blade_used);
+        Ok(())
     }
 
     #[test]
     fn hunter_streak_survives_saves_and_resets_on_another_symbol_or_escape() -> Result<()> {
         let mut history = BattleStatistics::default();
+        let symbol =
+            resonance_content::field::document::ModelKey::new("models/field/hunting-symbol")?;
+        let other = resonance_content::field::document::ModelKey::new("models/field/other-symbol")?;
         for _ in 0..4 {
-            history.record_hunt(Some(42));
+            history.record_hunt(Some(symbol.clone()));
         }
         let mut history: BattleStatistics = serde_json::from_slice(&serde_json::to_vec(&history)?)?;
-        history.record_hunt(Some(42));
+        history.record_hunt(Some(symbol.clone()));
         assert_eq!(history.hunting_streak, 5);
-        history.record_hunt(Some(42));
+        history.record_hunt(Some(symbol.clone()));
         assert_eq!(history.hunting_streak, 5);
-        history.record_hunt(Some(43));
+        history.record_hunt(Some(other));
         assert_eq!(history.hunting_streak, 1);
         history.record_escape();
-        assert_eq!((history.hunting_symbol, history.hunting_streak), (None, 0));
-        let mut old = serde_json::to_value(&history)?;
-        old.as_object_mut().unwrap().remove("hunting_symbol");
-        old.as_object_mut().unwrap().remove("hunting_streak");
-        let restored: BattleStatistics = serde_json::from_value(old)?;
-        assert_eq!(restored, history);
+        assert_eq!(
+            (history.hunting_symbol.as_ref(), history.hunting_streak),
+            (None, 0)
+        );
         Ok(())
     }
 }

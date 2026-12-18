@@ -1,22 +1,18 @@
-//! Speech mappings contain FLAC paths or exact silence clocks, never empty audio files.
-use crate::{
-    library::{Snapshot, validate_path},
-    preparation::JSON_LIMIT,
-};
+//! Recorded voices use full FLAC paths or exact silence clocks.
+use crate::library::validate_path;
 use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
-pub type Mappings = BTreeMap<u32, Source>;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
 pub enum Source {
     Wave(String),
-    Silence { name: String, silence: Clock },
+    Silence { silence: Clock },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(deny_unknown_fields)]
 pub struct Clock {
     pub frames: u32,
@@ -43,21 +39,10 @@ impl Source {
             Self::Silence { .. } => None,
         }
     }
-    pub fn resolve(&self) -> Result<Self> {
-        Ok(match self {
-            Self::Wave(path) => {
-                validate_path(path)?;
-                Self::Wave(format!("audio/speech/{path}"))
-            }
-            Self::Silence { name, silence } => {
-                validate_path(name)?;
-                silence.validate()?;
-                self.clone()
-            }
-        })
+    pub fn validate(&self) -> Result<()> {
+        match self {
+            Self::Wave(path) => validate_path(path),
+            Self::Silence { silence } => silence.validate(),
+        }
     }
-}
-
-pub fn read(snapshot: &mut Snapshot) -> Result<Mappings> {
-    snapshot.json(super::document::SPEECH, JSON_LIMIT)
 }

@@ -1,0 +1,172 @@
+// Ghost Wolf release; the sole root program uses the named templates below.
+{
+  "templates": {
+    "release-crescent": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 6,
+        "fade": [
+          0,
+          0,
+          0,
+          27
+        ],
+        "fade_from": 1,
+        "state": {
+          "offset": [
+            0,
+            79,
+            64
+          ],
+          "colors": [
+            [
+              130,
+              215,
+              255,
+              110
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                17,
+                102,
+                0
+              ],
+              "velocity": [
+                0.25,
+                2.8,
+                0
+              ]
+            }
+          },
+          "uv": [
+            281,
+            97,
+            61,
+            15
+          ],
+          "angles": [
+            0,
+            0,
+            90
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    },
+    "release-thread": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 6,
+        "fade": [
+          0,
+          0,
+          0,
+          36
+        ],
+        "fade_from": 1,
+        "state": {
+          "offset": [
+            0,
+            79,
+            64
+          ],
+          "colors": [
+            [
+              205,
+              240,
+              255,
+              110
+            ],
+            [
+              0,
+              0,
+              0,
+              0
+            ]
+          ],
+          "geometry": {
+            "Size": {
+              "value": [
+                3,
+                116,
+                0
+              ],
+              "velocity": [
+                -0.25,
+                4,
+                0
+              ]
+            }
+          },
+          "uv": [
+            1,
+            101,
+            125,
+            39
+          ],
+          "angles": [
+            0,
+            0,
+            90
+          ]
+        }
+      },
+      "visual": {
+        "blend": "additive",
+        "texture": {
+          "kind": "atlas",
+          "slot": "bank-0"
+        }
+      }
+    }
+  },
+  "programs": [
+    [
+      {
+        "kind": "spawn",
+        "particle": "release-crescent"
+      },
+      {
+        "kind": "spawn",
+        "particle": "release-thread"
+      }
+    ]
+  ],
+  "artwork": {
+    "textures": {
+      "bank-0": [
+        {
+          "images": [
+            {
+              "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2",
+              "size": [
+                512,
+                512
+              ]
+            }
+          ],
+          "sampler": {
+            "wrap": [
+              "clamp",
+              "clamp"
+            ]
+          }
+        }
+      ]
+    }
+  }
+}

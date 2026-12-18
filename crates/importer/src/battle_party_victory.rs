@@ -101,15 +101,13 @@ fn timeline(bytes: &[u8], duration: f32) -> Result<Vec<(u16, Event)>> {
 }
 
 struct Row {
-    costume: u8,
     name: String,
     selector: u8,
     motion: Vec<u8>,
     timeline: Timeline,
-    existing: Option<String>,
 }
 
-pub fn cook_battle_victories(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     cook_battle_victory_group(
         root,
         library,
@@ -121,7 +119,7 @@ pub fn cook_battle_victory_group(root: &Path, library: &Path, characters: &[u8])
     let files = root.join("disc1/files");
     let module = Rel::read(fs::read(files.join("US_r_Top2Btl.rel"))?)?;
     let archive_name = module.text(4, 0x1e4)?;
-    let archive_path = battle_party_mappings::native_path(
+    let archive_path = crate::native_archive::path(
         &files,
         archive_name.strip_prefix("./").unwrap_or(&archive_name),
     )?
@@ -129,25 +127,6 @@ pub fn cook_battle_victory_group(root: &Path, library: &Path, characters: &[u8])
     let archive = fs::read(archive_path)?;
     ensure!(archive.len() >= 45 * 0x38000, "truncated victory archive");
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
-    let mut motions = BTreeMap::<Vec<u8>, String>::new();
-    let mut enemy_motions = BTreeMap::<u64, Vec<String>>::new();
-    for enemy in fs::read_dir(library.join("meshes/monsters"))? {
-        let directory = enemy?.path().join("animations");
-        if !directory.is_dir() {
-            continue;
-        }
-        for entry in fs::read_dir(directory)? {
-            let entry = entry?;
-            if entry.path().extension().is_some_and(|v| v == "glb") {
-                enemy_motions
-                    .entry(entry.metadata()?.len())
-                    .or_default()
-                    .push(crate::output::asset_path(
-                        entry.path().strip_prefix(library)?,
-                    )?);
-            }
-        }
-    }
     let selected = characters.iter().copied().collect::<BTreeSet<_>>();
     ensure!(
         !selected.is_empty() && selected.len() == characters.len(),
@@ -159,41 +138,19 @@ pub fn cook_battle_victory_group(root: &Path, library: &Path, characters: &[u8])
         let mut rows = Vec::new();
         for costume in 0..5u8 {
             let source = battle_party_mappings::source_name(&exe, 0x801f_ace4, character, costume)?;
-            if battle_party_mappings::native_path(&files, &source)?.is_none() {
+            if crate::native_archive::path(&files, &source)?.is_none() {
                 continue;
             }
             let costume_name = battle_party_mappings::costume_name(character, costume)?;
             let body_name = character_models::party_body_name(character, costume)?;
             let body_base = if body_name == "default" {
-                format!("meshes/characters/{name}")
+                format!("models/field/characters/{name}")
             } else {
-                format!("meshes/characters/{name}/{body_name}")
+                format!("models/field/characters/{name}/{body_name}")
             };
             let glb = fs::read(library.join(format!("{body_base}/meshes/body.glb")))
                 .with_context(|| format!("victory {name}:{costume} requires native body media"))?;
             let bindings = character_models::party_joint_bindings(root, character, costume)?;
-            let party: resonance_content::battle_model::document::PartyDefinition =
-                serde_json::from_slice(&fs::read(
-                    library.join(format!("battle/party/{name}/{costume_name}/party.json")),
-                )?)?;
-            let bank = crate::battle_party_model::motion_bank(root, character, costume)?;
-            let mut native_motions = BTreeMap::new();
-            for clip in party.animations.iter().flat_map(|group| &group.clips) {
-                let duel = (character == 1 && clip.resource_slot == 100)
-                    .then(|| crate::battle_party_model::duel_motion(root))
-                    .transpose()?;
-                let bytes = if let Some(bytes) = &duel {
-                    Some(bytes.as_slice())
-                } else {
-                    crate::field_core::optional_section(&bank, usize::from(clip.resource_slot) + 2)?
-                };
-                if let Some(bytes) = bytes {
-                    native_motions.insert(
-                        crate::battle_party_model::expanded_motion(bytes)?,
-                        clip.motion.clone(),
-                    );
-                }
-            }
             for selector in 0..5u8 {
                 let index = usize::from((character - 1) * 5 + selector);
                 let package = &archive[index * 0x38000..(index + 1) * 0x38000];
@@ -215,78 +172,33 @@ pub fn cook_battle_victory_group(root: &Path, library: &Path, characters: &[u8])
                     })?;
                 let events = timeline(&package[at..motion], duration)
                     .with_context(|| format!("victory {name}:{costume}, selector {selector}"))?;
-                // The body owner already established the receiving rig's native
-                // motion bindings, including compatible costume sharing.
-                let mut existing = None;
-                for (native, path) in &native_motions {
-                    if world_motion::same_source(native, &bytes)? {
-                        existing = Some(path.clone());
-                        break;
-                    }
-                }
-                let encoded = if let Some(path) = &existing {
-                    fs::read(library.join(path))?
-                } else {
-                    world_motion::encode_bound(&bytes, &glb, &bindings)
-                        .with_context(|| format!("victory {name}:{costume}, selector {selector}"))?
-                };
-                if existing.is_none() {
-                    if let Some(paths) = enemy_motions.get(&(encoded.len() as u64)) {
-                        for path in paths {
-                            if fs::read(library.join(path))? == encoded {
-                                existing = Some(path.clone());
-                                break;
-                            }
-                        }
-                    }
-                }
+                let encoded = world_motion::encode_bound(&bytes, &glb, &bindings)
+                    .with_context(|| format!("victory {name}:{costume}, selector {selector}"))?;
                 rows.push(Row {
-                    costume,
-                    name: costume_name.clone(),
+                    name: costume_name.to_owned(),
                     selector,
                     motion: encoded,
                     timeline: Timeline {
                         events: Some(events),
                         unsupported_reason: None,
                     },
-                    existing,
                 });
             }
         }
         let mut definition: Definition = Definition::default();
+        let mut motions = BTreeMap::<String, Vec<u8>>::new();
         for row in &rows {
             let selector = selector_name(row.selector)?;
-            let path = if let Some(path) = &row.existing {
-                motions
-                    .entry(row.motion.clone())
-                    .or_insert_with(|| path.clone());
-                path.clone()
-            } else if let Some(path) = motions.get(&row.motion) {
-                path.clone()
+            let path = format!("battle/party/{name}/{}/victory/{selector}.glb", row.name);
+            if let Some(previous) = motions.get(&path) {
+                ensure!(
+                    previous == &row.motion,
+                    "conflicting native victory owner {path}"
+                );
             } else {
-                let shared = rows
-                    .iter()
-                    .filter(|other| other.motion == row.motion)
-                    .map(|other| other.costume)
-                    .collect::<BTreeSet<_>>()
-                    .len()
-                    > 1;
-                let owner = if shared {
-                    format!("battle/party/{name}")
-                } else {
-                    format!("battle/party/{name}/{}", row.name)
-                };
-                let stem = format!("{owner}/victory/{selector}");
-                let mut path = format!("{stem}.glb");
-                let mut variant = 2;
-                while motions.values().any(|previous| previous == &path) {
-                    path = format!("{stem}-variant-{variant}.glb");
-                    variant += 1;
-                }
                 crate::output::write(&library.join(&path), &row.motion)?;
-                motions.insert(row.motion.clone(), path.clone());
-                path
-            };
+                motions.insert(path.clone(), row.motion.clone());
+            }
             let timeline = if let Some((name, _)) = definition
                 .timelines
                 .iter()
@@ -328,7 +240,7 @@ pub fn cook_battle_victory_group(root: &Path, library: &Path, characters: &[u8])
             "incomplete victory owner {name}"
         );
         crate::output::json(
-            &library.join(format!("battle/party/{name}/victory.json")),
+            &library.join(format!("battle/party/{name}/victory.jsonc")),
             &definition,
         )?;
     }

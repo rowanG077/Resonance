@@ -186,14 +186,18 @@ mod tests {
             });
         let mut snapshot = Library::open(&root, &[]).unwrap().snapshot();
         let catalogue = Catalogue::capture(&mut snapshot, &|| false).unwrap();
+        let key = catalogue.bindings.sounds.target(id as u32).unwrap();
         let program = snapshot
-            .json::<crate::effect::Definition>(&catalogue.resolved.effects[&id], 16 * 1024 * 1024)
+            .json::<crate::effect::Definition>(
+                catalogue.sounds.get(key).unwrap().effect_file().unwrap(),
+                16 * 1024 * 1024,
+            )
             .unwrap()
             .into_program(&mut |path, limit| snapshot.read(path, limit))
             .unwrap();
         program
             .prepare_in(
-                Some(catalogue.audio.program_reverbs(None).unwrap()),
+                Some(catalogue.audio.reverbs),
                 &mut |path, limit| snapshot.read(path, limit),
                 &mut Default::default(),
             )
@@ -270,7 +274,7 @@ mod tests {
     }
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
 pub struct Tables {
     pub mix: mix::Tables,
     pub dls: dls::Tables,

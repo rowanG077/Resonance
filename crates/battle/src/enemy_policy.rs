@@ -250,9 +250,19 @@ impl Battle {
         let Some(behavior) = &decision.behavior else {
             return Ok(());
         };
+        // Only these two behaviors observe exact attack ages before contact resolution.
+        let extra = self.action_substep.is_some();
+        if extra
+            && !matches!(
+                behavior,
+                EnemyBehavior::ReplaceWeapon { .. } | EnemyBehavior::ThreeStations { .. }
+            )
+        {
+            return Ok(());
+        }
         let combat = self.phase() == crate::BattlePhase::Combat;
         let runtime = &mut self.runtime[index];
-        let hurt_pending = std::mem::take(&mut runtime.enemy_behavior.hurt_pending);
+        let hurt_pending = !extra && std::mem::take(&mut runtime.enemy_behavior.hurt_pending);
         match behavior {
             EnemyBehavior::HealthRecoil {
                 hp_percent,
@@ -400,7 +410,7 @@ impl Battle {
                     runtime.enemy_behavior.initialized = true;
                     return Ok(());
                 }
-                if self.update.is_multiple_of(STATION_REARM_TICKS) {
+                if !extra && self.update.is_multiple_of(STATION_REARM_TICKS) {
                     runtime
                         .used_enemy_choices
                         .retain(|&row| row != STATION_ACTION);
@@ -416,7 +426,7 @@ impl Battle {
                     _ => false,
                 };
                 // A held attack tick keeps the station transition active through hit stop.
-                if changing {
+                if changing && (!extra || action_advanced) {
                     runtime.enemy_behavior.station =
                         (runtime.enemy_behavior.station + 1) % stations.len();
                 }
@@ -556,6 +566,10 @@ mod tests {
             Ok(())
         };
         step(&mut battle, 1, 0)?;
+        let mut hasted = battle.clone();
+        hasted.actors[owner.index()].haste = crate::ActionRate::new(100, 1);
+        step(&mut hasted, 3, 1)?;
+        step(&mut hasted, 4, 1)?;
         step(&mut battle, 2, 0)?;
         battle.actors[owner.index()].hit_stop = 2;
         step(&mut battle, 2, 0)?;
@@ -660,6 +674,12 @@ mod tests {
             Ok(frame)
         };
         for age in 0..=240 {
+            if age == 157 {
+                let mut hasted = battle.clone();
+                hasted.actors[owner.index()].haste = crate::ActionRate::new(100, 1);
+                assert_eq!(step(&mut hasted)?.weapons.len(), 1);
+                assert!(!hasted.enemy_behavior_allows_choice(owner, EnemyChoiceId(0)));
+            }
             let frame = step(&mut battle)?;
             if age < 158 {
                 assert_eq!(frame.weapons.len(), 2);

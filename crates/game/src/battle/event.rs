@@ -197,11 +197,28 @@ impl Sequence {
             .flatten()
             .cloned()
             .collect();
-        let reserve = party
-            .formation
-            .iter()
-            .take(4)
-            .position(|&character| character == 9)
+        // The native rescue script activates actor 9; its scene declares that actor's owner.
+        let reserve_owner = plan
+            .rescue
+            .scene
+            .as_ref()
+            .map(|scene| {
+                scene
+                    .party_actors
+                    .get(&9)
+                    .context("native rescue scene has no declared reserve owner")
+            })
+            .transpose()?;
+        let reserve = reserve_owner
+            .map(|owner| {
+                party
+                    .formation
+                    .iter()
+                    .take(4)
+                    .position(|character| character == owner)
+                    .context("native rescue owner is not in the prepared party")
+            })
+            .transpose()?
             .map(resonance_battle::ActorId::from_index)
             .transpose()?;
         Ok(Self {

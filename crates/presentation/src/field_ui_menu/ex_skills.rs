@@ -29,7 +29,7 @@ impl Drawing<'_> {
         self.offset = [left, 0.];
         self.frame([16., 60., 246., 140.])?;
         self.frame([16., 210., 246., 116.])?;
-        self.portrait(menu.member_index(), member, [208., 16.])?;
+        self.portrait(member, [208., 16.])?;
         self.technique([280., 16.], member.technique_balance)?;
         self.opacity = if state.focus == Focus::Character {
             opacity
@@ -59,7 +59,7 @@ impl Drawing<'_> {
             self.opacity = opacity;
         }
         let preview = menu.ex_preview();
-        let compounds = preview.active_compound_ex(ex, menu.member_index());
+        let compounds = preview.active_compound_ex(ex);
         for slot in 0..4 {
             let y = 92. + slot as f32 * 26.;
             let level = member.ex_gems[slot];
@@ -71,8 +71,7 @@ impl Drawing<'_> {
                 }
             };
             self.text(&label, [32., y], 20., GOLD)?;
-            let id = member.ex_skills[slot];
-            if id == 0 {
+            let Some(id) = member.ex_skills[slot].as_ref() else {
                 self.quad(
                     FONT,
                     [112., y + 10., 252., y + 13.],
@@ -80,23 +79,24 @@ impl Drawing<'_> {
                     [0., 0., 0., 1.],
                 );
                 self.quad(FONT, [113., y + 11., 251., y + 12.], [0.5; 4], [1.; 4]);
-            } else {
-                let enabled = state.focus != Focus::Compounds
-                    || ex.characters[menu.member_index()].compounds
-                        [usize::from(compounds[state.compound])]
-                    .required
-                    .contains(&id);
-                self.text(
-                    &captions
-                        .skills
-                        .get(&id)
-                        .context("EX skill caption was not prepared")?
-                        .name,
-                    [112., y],
-                    20.,
-                    if enabled { WHITE } else { DISABLED },
-                )?;
-            }
+                continue;
+            };
+            let enabled = state.focus != Focus::Compounds
+                || compounds.get(state.compound).is_some_and(|compound| {
+                    ex.characters[&member.character].compounds[compound]
+                        .required
+                        .contains(id)
+                });
+            self.text(
+                &captions
+                    .skills
+                    .get(id)
+                    .context("EX skill caption was not prepared")?
+                    .name,
+                [112., y],
+                20.,
+                if enabled { WHITE } else { DISABLED },
+            )?;
         }
         let first = state.first;
         let rows = self
@@ -119,18 +119,16 @@ impl Drawing<'_> {
             }
             let party = menu.party();
             for (row, &level) in gems.iter().skip(rows.first).take(rows.count).enumerate() {
-                let id = ex.gem_items[usize::from(level - 1)];
-                let item = &data.items[usize::from(id)];
+                let id = &ex.gem_items[usize::from(level - 1)];
+                let item = &data.items[id];
                 let item_text = data.item_text(id)?;
                 let y = 218. + row as f32 * 25. - rows.offset;
-                self.sprite(
-                    self.spec
-                        .sprite(Sprite::Items, usize::from(item.category - 1))?,
-                    [24., y],
-                );
+                if let Some(sprite) = self.item_sprite(item.category)? {
+                    self.sprite(sprite, [24., y]);
+                }
                 self.text(&item_text.name, [48., y], 16., WHITE)?;
                 self.text(":", [196., y], 16., 5)?;
-                self.number(u32::from(party.items[&id]), [244., y], [16., 24.], 5)?;
+                self.number(u32::from(party.items[id]), [244., y], [16., 24.], 5)?;
             }
         } else if matches!(state.focus, Focus::Skills | Focus::SkillList) {
             if state.focus == Focus::SkillList {
@@ -148,7 +146,12 @@ impl Drawing<'_> {
                         .name,
                     [48., 218. + row as f32 * 25. - rows.offset],
                     20.,
-                    if member.ex_skills.contains(id) {
+                    if member
+                        .ex_skills
+                        .iter()
+                        .flatten()
+                        .any(|selected| selected == id)
+                    {
                         DISABLED
                     } else {
                         WHITE
@@ -173,7 +176,7 @@ impl Drawing<'_> {
         self.offset = [right, 0.];
         if !compounds.is_empty() {
             self.frame([270., 60., 140., compounds.len() as f32 * 28. + 6.])?;
-            for (row, &i) in compounds.iter().enumerate() {
+            for (row, i) in compounds.iter().enumerate() {
                 let y = 63. + row as f32 * 28.;
                 if state.focus == Focus::Compounds && row == state.compound {
                     self.highlight([278., y, 128., 24.], 255);
@@ -181,12 +184,12 @@ impl Drawing<'_> {
                 self.text(
                     &captions
                         .skills
-                        .get(&ex.characters[menu.member_index()].compounds[usize::from(i)].skill)
+                        .get(i)
                         .context("EX compound caption was not prepared")?
                         .name,
                     [278., y],
                     16.,
-                    if member.recent_compound_ex_skills.contains(&i) {
+                    if member.recent_compound_ex_skills.contains(i) {
                         4
                     } else {
                         WHITE
@@ -221,17 +224,19 @@ impl Drawing<'_> {
         if state.focus == Focus::SkillList {
             self.ex_preview_offset(state.preview_opacity);
             self.frame([420., 60., 200., 266.])?;
-            let current = self.stats.member(data, member, menu.member_index());
-            let preview = self.stats.member(data, &preview, menu.member_index());
+            let current = self.stats.member(data, member);
+            let preview = self.stats.member(data, &preview);
+            let thrust = self
+                .library
+                .catalogue::<resonance_content::characters::Entry>()?
+                .get(&member.character)?
+                .native_role
+                == Some(resonance_content::overworld::PartyCharacter::Lloyd);
             for (row, (key, a, b)) in [
                 ("hp", current.hp, preview.hp),
                 ("tp", current.tp, preview.tp),
                 (
-                    if menu.member_index() == 0 {
-                        "slash"
-                    } else {
-                        "attack"
-                    },
+                    if thrust { "slash" } else { "attack" },
                     current.slash,
                     preview.slash,
                 ),
@@ -245,7 +250,7 @@ impl Drawing<'_> {
             .into_iter()
             .enumerate()
             {
-                if row == 3 && menu.member_index() != 0 {
+                if row == 3 && !thrust {
                     continue;
                 }
                 let y = 80. + row as f32 * 26.;
@@ -286,7 +291,7 @@ impl Drawing<'_> {
         }
         self.offset = [0., bottom];
         self.opacity = 255 - state.description_opacity;
-        self.ex_description(menu, state.description_previous)?;
+        self.ex_description(menu, state.description_previous.clone())?;
         self.opacity = crossfade_opacity(state.description_opacity, opacity);
         self.ex_description(menu, menu.ex_description())?;
         self.offset = [0.; 2];
@@ -357,7 +362,10 @@ impl Drawing<'_> {
                 }
             }
         } else if let Description::Gem(level) = description {
-            self.item_description(menu, ex.gem_items[usize::from(level - 1)])?;
+            self.item_description(
+                menu,
+                data.item_ui_handle(&ex.gem_items[usize::from(level - 1)])?,
+            )?;
         }
         Ok(())
     }

@@ -6,7 +6,7 @@ pub use symphonia_constants::WorldId as World;
 
 /// Canonical map coordinates increase east/south. Height is independent of the
 /// map. Construction and deserialization reject nonfinite positions.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(try_from = "[f32; 3]", into = "[f32; 3]")]
 pub struct Position([f32; 3]);
 impl TryFrom<[f32; 3]> for Position {

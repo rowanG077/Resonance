@@ -9,14 +9,12 @@ impl Snapshot {
         Capture(Arc::new(Mutex::new(self)))
     }
 
-    pub(super) fn observe_shared(
+    pub(super) fn with_shared_reader<T>(
         &mut self,
         path: &str,
-        limit: usize,
-        optional: bool,
-    ) -> Result<Option<Arc<[u8]>>> {
-        validate_path(path)?;
-        let source = self.source.as_ref().unwrap();
+        operation: impl FnOnce(&mut Snapshot) -> Result<T>,
+    ) -> Result<T> {
+        let source = self.source.as_ref().unwrap().clone();
         let path_lock = source
             .lock()
             .unwrap()
@@ -29,58 +27,37 @@ impl Snapshot {
             let source = source.lock().unwrap();
             let mut reader = source.library.snapshot();
             reader.source = source.source.clone();
-            reader.common = source.common.clone();
+            reader.captured.common = source.captured.common.clone();
             reader.reused = source.reused.clone();
-            if let Some(bytes) = source.bytes.get(path) {
-                reader.bytes.insert(path.to_owned(), bytes.clone());
-                reader.overrides.extend(
-                    source
-                        .overrides
-                        .iter()
-                        .filter(|row| row.path == path)
-                        .cloned(),
-                );
-            }
-            if source.missing.contains(path) {
-                reader.missing.insert(path.to_owned());
-            }
+            reader.merge_reader_path(path, &source, 0);
             reader
         };
-        // Slow storage and the injected I/O delay must not hold the namespace
-        // mutex. A path lock still admits exactly one first reader per file.
-        let bytes = if optional {
-            reader.read_optional(path, limit)?
-        } else {
-            Some(reader.read(path, limit)?)
-        };
-        let disk_bytes = reader.disk_bytes;
-        let overrides = reader.overrides;
-        {
-            let mut source = source.lock().unwrap();
-            source.disk_bytes += disk_bytes;
-            if let Some(bytes) = &bytes {
-                if source
-                    .bytes
-                    .insert(path.to_owned(), bytes.clone())
-                    .is_none()
-                {
-                    source.overrides.extend(overrides.clone());
-                }
-            } else {
-                source.missing.insert(path.to_owned());
-            }
+        // Slow storage and injected I/O delays must not hold
+        // the namespace mutex. One path lock still serializes its first capture.
+        let result = operation(&mut reader)?;
+        let disk_bytes = reader.captured.disk_bytes;
+        source
+            .lock()
+            .unwrap()
+            .merge_reader_path(path, &reader, disk_bytes);
+        self.merge_reader_path(path, &reader, disk_bytes);
+        Ok(result)
+    }
+
+    fn merge_reader_path(&mut self, path: &str, reader: &Snapshot, disk_bytes: u64) {
+        self.captured.disk_bytes += disk_bytes;
+        if let Some(bytes) = reader.captured.bytes.get(path) {
+            self.captured.record(path, bytes.clone());
         }
-        self.disk_bytes += disk_bytes;
-        self.overrides.extend(overrides);
-        match &bytes {
-            Some(bytes) => {
-                self.bytes.insert(path.to_owned(), bytes.clone());
-            }
-            None => {
-                self.missing.insert(path.to_owned());
-            }
+        if let Some(stream) = reader.streams.get(path) {
+            self.streams.insert(path.to_owned(), stream.clone());
         }
-        Ok(bytes)
+        if reader.missing.contains(path) {
+            self.missing.insert(path.to_owned());
+        }
+        self.captured
+            .overrides
+            .record(path, reader.captured.overrides.get(path));
     }
 }
 
@@ -88,7 +65,13 @@ impl Capture {
     pub fn view(&self) -> Snapshot {
         let source = self.0.lock().unwrap();
         let mut snapshot = source.library.snapshot();
-        snapshot.common = source.common.clone();
+        snapshot.captured.common = source.captured.common.clone();
+        if let Some(common) = &snapshot.captured.common {
+            snapshot
+                .captured
+                .overrides
+                .include(&source.captured.overrides, |path| common.contains_key(path));
+        }
         snapshot.source = Some(self.0.clone());
         snapshot
     }
@@ -104,7 +87,7 @@ impl Capture {
         snapshot.read_locks.clear();
         // Worker scheduling cannot change the diagnostic order. Stable sorting
         // preserves each path's original mod override chain.
-        snapshot.overrides.sort_by(|a, b| a.path.cmp(&b.path));
+        snapshot.captured.overrides.sort();
         Ok(snapshot)
     }
 }
@@ -145,13 +128,16 @@ mod tests {
         })?;
         assert!(Arc::ptr_eq(&original, &same));
         assert_eq!(second.as_ref(), b"second");
+        let mut stream = Vec::new();
+        first.open_stream("first.bin")?.read_to_end(&mut stream)?;
+        assert_eq!(stream, b"before");
         assert!(first.read("first.bin", 2).is_err());
         assert!(!first.contains_key("second.bin"));
         drop(first);
         let snapshot = capture.finish()?;
-        assert_eq!(snapshot.disk_bytes, 12);
-        assert_eq!(snapshot.bytes.len(), 2);
-        assert_eq!(snapshot.bytes["first.bin"].as_ref(), b"before");
+        assert_eq!(snapshot.captured.disk_bytes, 12);
+        assert_eq!(snapshot.captured.bytes.len(), 2);
+        assert_eq!(snapshot.captured.bytes["first.bin"].as_ref(), b"before");
         assert_eq!(library.snapshot().read("first.bin", 64)?.as_ref(), b"after");
         Ok(())
     }
@@ -177,7 +163,7 @@ mod tests {
                         let shared = view.read("shared.bin", 256 * 1024)?;
                         let own = format!("worker-{worker}.bin");
                         view.read(&own, 256 * 1024)?;
-                        assert_eq!(view.bytes.len(), 2);
+                        assert_eq!(view.captured.bytes.len(), 2);
                         assert!(view.read("shared.bin", 1).is_err());
                         Ok(shared)
                     })
@@ -190,8 +176,8 @@ mod tests {
         })?;
         assert!(results.iter().all(|bytes| Arc::ptr_eq(bytes, &results[0])));
         let mut snapshot = capture.finish()?;
-        assert_eq!(snapshot.bytes.len(), 5);
-        assert_eq!(snapshot.disk_bytes, 5 * payload.len() as u64);
+        assert_eq!(snapshot.captured.bytes.len(), 5);
+        assert_eq!(snapshot.captured.disk_bytes, 5 * payload.len() as u64);
         assert!(snapshot.read_locks.is_empty());
         fs::write(dir.path().join("shared.bin"), b"changed")?;
         assert_eq!(
@@ -213,7 +199,7 @@ mod tests {
         let capture = library.snapshot().concurrent();
         let mut first = capture.view();
         assert!(first.read_optional("optional.bin", 64)?.is_none());
-        let mut first_stream = StreamReader::new(first.open_stream("stream.bin")?)?;
+        let mut first_stream = first.open_stream("stream.bin")?;
         fs::write(dir.path().join("optional.bin"), b"new")?;
         fs::write(dir.path().join("replacement.bin"), b"replacement")?;
         fs::rename(
@@ -223,13 +209,14 @@ mod tests {
         let mut second = capture.view();
         assert!(second.read_optional("optional.bin", 64)?.is_none());
         assert!(second.read("optional.bin", 64).is_err());
-        let mut second_stream = StreamReader::new(second.open_stream("stream.bin")?)?;
+        let mut second_stream = second.open_stream("stream.bin")?;
         let mut a = String::new();
         let mut b = String::new();
         first_stream.read_to_string(&mut a)?;
         second_stream.read_to_string(&mut b)?;
         assert_eq!(a, "original");
         assert_eq!(a, b);
+        assert_eq!(&*second.read("stream.bin", 64)?, b"original");
         drop(first);
         drop(second);
         let snapshot = capture.finish()?;
@@ -265,6 +252,9 @@ mod tests {
         let capture = snapshot.concurrent();
         fs::write(dir.path().join("shared.bin"), b"edited")?;
         let mut view = capture.view();
+        let mut streamed = Vec::new();
+        view.open_stream("shared.bin")?.read_to_end(&mut streamed)?;
+        assert_eq!(streamed, b"original");
         assert!(Arc::ptr_eq(&bytes, &view.read("shared.bin", 64)?));
         assert!(
             view.reuse(seed.clone()).is_err(),

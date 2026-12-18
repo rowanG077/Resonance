@@ -9,7 +9,9 @@ pub(crate) fn pointer(exe: &[u8], address: u32) -> Result<String> {
 
 pub(crate) fn table<const N: usize>(exe: &[u8], address: u32) -> Result<[String; N]> {
     Ok(dol::slice(exe, address, N * 4)?
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| string(exe, dol::u32(row, 0)?))
         .collect::<Result<Vec<_>>>()?
         .try_into()

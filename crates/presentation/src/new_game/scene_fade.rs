@@ -36,7 +36,12 @@ pub(super) fn begin(world: &mut World) {
             .world
             .world_transition
             .as_ref()
-            .is_some_and(|request| request.following.is_none())
+            .is_some_and(|request| {
+                !matches!(
+                    request.target,
+                    resonance_events::WorldTarget::Cinematic { .. }
+                )
+            })
     {
         return;
     }
@@ -49,7 +54,7 @@ pub(super) fn begin(world: &mut World) {
     let tick = world.resource::<crate::Clock>().0.tick();
     let from = world
         .get_resource::<Fade>()
-        .filter(|fade| fade.destination == Place::Field(session.map_id()))
+        .filter(|fade| matches!(&fade.destination, Place::Field(field) if Some(field) == session.field_key()))
         .map_or(0., |fade| fade.opacity(tick));
     let source = &session.events().world;
     let phase = if source.brightness() == 0.
@@ -103,7 +108,7 @@ pub(crate) fn update(
     let Some(mut fade) = world.remove_resource::<Fade>() else {
         return;
     };
-    let arrived = Place::current(world) == Some(fade.destination);
+    let arrived = Place::current(world).as_ref() == Some(&fade.destination);
     let cancelled = world
         .get_resource::<super::Session>()
         .is_none_or(|session| {

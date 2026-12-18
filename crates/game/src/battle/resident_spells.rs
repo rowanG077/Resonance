@@ -7,66 +7,47 @@ use resonance_battle::{
 };
 use resonance_content::{battle_projectile, prepared::Files};
 use std::sync::Arc;
-
-pub const AQUA_EDGE: u16 = 62;
-pub const ICICLE: u16 = 82;
-pub const WIND_BLADE: u16 = 70;
-pub const STONE_BLAST: u16 = 74;
-pub const LIGHTNING: u16 = 78;
-
-#[derive(Clone, Copy)]
-#[repr(u16)]
-pub(super) enum Spell {
-    AquaEdge = 200,
-    WindBlade = 208,
-    StoneBlast = 212,
-    Lightning = 216,
-    Icicle = 220,
-}
-
-pub(super) fn source_spell(catalogue: u16) -> Option<Spell> {
-    match catalogue {
-        AQUA_EDGE => Some(Spell::AquaEdge),
-        ICICLE => Some(Spell::Icicle),
-        WIND_BLADE | 215 => Some(Spell::WindBlade),
-        STONE_BLAST | 217 => Some(Spell::StoneBlast),
-        LIGHTNING | 219 => Some(Spell::Lightning),
-        _ => None,
-    }
-}
-
-pub(super) fn rule(
-    table: &battle_projectile::Table,
-    spell: u16,
-) -> Result<&battle_projectile::ResidentSpell> {
-    table
-        .resident_spells
-        .get(&spell)
-        .with_context(|| format!("missing resident spell {spell} damage rules"))
-}
+use symphonia_constants::BattleCue;
+use symphonia_constants::ResidentProjectile;
+use symphonia_constants::ResidentSpellId as Spell;
+use symphonia_constants::TechniqueEffect;
 
 pub fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     table: &battle_projectile::Table,
-    catalogue: u16,
+    spell: Spell,
     bank: &EffectResource,
     resources: &mut ActionResources,
+    sound: &mut dyn FnMut(resonance_battle::Sound) -> Result<Option<resonance_battle::Sound>>,
 ) -> Result<PreparedSpell> {
-    let spell = source_spell(catalogue).context("unknown resident spell")?;
-    let rule = rule(table, spell as u16)?;
-    let recoil = recoil::Parameters::load(files)?;
+    let rule = table
+        .resident_spells
+        .get(&spell.raw())
+        .with_context(|| format!("missing resident spell {spell} damage rules"))?;
     let mut prepared = PreparedSpell::new(
         SpellOrigin::GroundAtRelease { toward_caster: 1. },
         rule.duration,
     );
     let hit = || -> Result<_> {
-        let mut hit = super::hit::authored(&rule.hit, &recoil)?;
+        let mut hit = super::hit::authored(&rule.hit, recoil)?;
         hit.overlimit_pause = false;
         Ok(hit)
     };
     let (mut projectile, births) = match spell {
+        Spell::FireBall => {
+            return super::fire_ball::prepare(
+                files,
+                recoil,
+                table,
+                rule,
+                bank,
+                resources,
+                sound(resonance_battle::Sound::from(BattleCue::FireBall))?,
+            );
+        }
         Spell::AquaEdge => {
-            prepared.projectiles = aqua_edge(files, table, rule, bank, resources, &recoil)?;
+            prepared.projectiles = aqua_edge(files, table, rule, bank, resources, recoil)?;
             prepared.origin = SpellOrigin::CasterRoot;
             prepared.duration = rule
                 .duration
@@ -75,8 +56,10 @@ pub fn prepare(
             return Ok(prepared);
         }
         Spell::Icicle => {
-            prepared.projectiles = icicle(files, table, rule, resources, &recoil)?;
-            prepared.effects.push(scene_effect(bank, resources, 32)?);
+            prepared.projectiles = icicle(files, table, rule, resources, recoil)?;
+            prepared
+                .effects
+                .push(scene_effect(bank, resources, TechniqueEffect::Icicle)?);
             prepared.duration = rule
                 .duration
                 .checked_add(1)
@@ -85,11 +68,7 @@ pub fn prepare(
         }
         Spell::WindBlade => {
             let hit = hit()?;
-            let mut template = table
-                .records
-                .get(1)
-                .context("missing Wind Blade contact")?
-                .clone();
+            let mut template = table.resident(ResidentProjectile::SpellContact)?.clone();
             template.contact.radius = 50.;
             template.contact.height = 50.;
             template.contact.recoil_direction = resonance_battle::RecoilDirection::AwayFromContact;
@@ -123,10 +102,7 @@ pub fn prepare(
             (
                 resources.projectile(
                     files,
-                    table
-                        .records
-                        .get(4)
-                        .context("missing Lightning projectile")?,
+                    table.resident(ResidentProjectile::Lightning)?,
                     hit,
                     &[(1, bank)],
                 )?,
@@ -142,7 +118,9 @@ pub fn prepare(
         Spell::WindBlade => {
             prepared.startup = Some((
                 6,
-                SpellStartup::DeferredEffect(resources.effect_member(bank, 27)?),
+                SpellStartup::DeferredEffect(
+                    resources.effect_member(bank, TechniqueEffect::WindBlade.raw())?,
+                ),
             ));
             // The release visit precedes the resident callback's first age update.
             prepared.duration = rule
@@ -150,7 +128,11 @@ pub fn prepare(
                 .checked_add(1)
                 .context("Wind Blade duration overflow")?;
         }
-        Spell::StoneBlast => prepared.effects.push(scene_effect(bank, resources, 21)?),
+        Spell::StoneBlast => {
+            prepared
+                .effects
+                .push(scene_effect(bank, resources, TechniqueEffect::StoneBlast)?)
+        }
         _ => {}
     }
     prepared.projectiles = births
@@ -168,10 +150,7 @@ fn aqua_edge(
     resources: &mut ActionResources,
     recoil: &recoil::Parameters,
 ) -> Result<Vec<SpellProjectile>> {
-    let row = table
-        .records
-        .get(8)
-        .context("missing Aqua Edge projectile")?;
+    let row = table.resident(ResidentProjectile::AquaEdge)?;
     let hit = super::hit::authored(&rule.hit, recoil)?;
     let projectile = resources.projectile(files, row, hit, &[(1, bank)])?;
     let mut projectiles = Vec::with_capacity(3);
@@ -197,11 +176,7 @@ fn icicle(
     resources: &mut ActionResources,
     recoil: &recoil::Parameters,
 ) -> Result<Vec<SpellProjectile>> {
-    let mut template = table
-        .records
-        .get(1)
-        .context("missing Icicle contact")?
-        .clone();
+    let mut template = table.resident(ResidentProjectile::SpellContact)?.clone();
     template.contact.shape = HitShape::Cylinder;
     template.contact.radius = 90.;
     template.contact.height = 180.;
@@ -231,11 +206,11 @@ fn icicle(
 fn scene_effect(
     bank: &EffectResource,
     resources: &mut ActionResources,
-    member: u16,
+    member: TechniqueEffect,
 ) -> Result<SpellEffect> {
     Ok(SpellEffect {
         at: 0,
-        appearance: resources.effect_member(bank, member)?,
+        appearance: resources.effect_member(bank, member.raw())?,
         placement: SpellEffectPlacement::Scene([0.; 3]),
         deferred: true,
         captured_heading_offset: Some(0.),

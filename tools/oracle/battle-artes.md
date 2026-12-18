@@ -39,8 +39,9 @@ python tools/oracle/battle_artes.py review \
 ```
 
 Preparation does not launch Dolphin. The manifest pins the base state, its movie,
-the authored technique catalogue and disc hash. Use `--state` and `--techniques`
-to relocate identical inputs. A mismatch stops preparation. Required source
+and disc hash. Use `--state` to relocate identical source inputs and `--assets`
+for the current library. Preparation records its metadata hashes and checks
+physical learning slots against the original source table. A mismatch stops preparation. Required source
 assets and checkpoints are local inputs, not repository blobs.
 
 Run captures under the existing bounded source-worker scheduler.

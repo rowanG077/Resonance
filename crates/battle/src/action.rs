@@ -22,6 +22,8 @@ pub(crate) enum Execution {
 #[derive(Clone)]
 pub(crate) struct Sequence {
     pub action: crate::ActionKey,
+    /// Automatic elemental variants keep the requested arte's TP price.
+    pub tp_action: crate::ActionKey,
     pub definition: Arc<ActionDefinition>,
     pub actor: ActorId,
     pub target: ActorId,
@@ -46,6 +48,11 @@ pub(crate) struct Sequence {
     pub(crate) execution: Execution,
 }
 impl Sequence {
+    /// Haste can advance a second action tick during the admission update.
+    pub(crate) fn at_admission(&self, update: u64) -> bool {
+        self.started_at == update && self.age == 0
+    }
+
     pub(crate) fn events_complete(&self) -> bool {
         matches!(
             self.execution,
@@ -99,6 +106,7 @@ impl Sequence {
         };
         Self {
             action: key,
+            tp_action: key,
             definition: Arc::clone(action),
             actor,
             target,

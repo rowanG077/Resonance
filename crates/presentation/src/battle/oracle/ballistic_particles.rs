@@ -99,18 +99,17 @@ pub(super) fn validate(source: &Trace, native: &Trace) -> Result<[Validated; 2]>
                 embedded_epoch(source, &descriptor, observations, &raw_bank, &spawns)
             })
             .transpose()?;
+        let run = DebrisRun {
+            bank,
+            descriptor: &descriptor,
+            metadata: &metadata,
+            template: &template,
+            fixed_slot: slot,
+            spawns: &spawns,
+            program_epoch,
+        };
         for (side, trace) in [source, native].into_iter().enumerate() {
-            validate_run(
-                trace,
-                bank,
-                &descriptor,
-                &metadata,
-                &template,
-                slot,
-                &spawns,
-                program_epoch,
-                &mut result[side],
-            )?;
+            validate_run(trace, run, &mut result[side])?;
         }
     }
     Ok(result)
@@ -215,15 +214,28 @@ fn embedded_epoch(
     Ok(epoch)
 }
 
+#[derive(Clone, Copy)]
+struct DebrisRun<'a> {
+    bank: &'a str,
+    descriptor: &'a Descriptor,
+    metadata: &'a Value,
+    template: &'a ParticleTemplate,
+    fixed_slot: u64,
+    spawns: &'a [(u32, ParticleBirth)],
+    program_epoch: Option<u64>,
+}
+
 fn validate_run(
     trace: &Trace,
-    bank: &str,
-    descriptor: &Descriptor,
-    metadata: &Value,
-    template: &ParticleTemplate,
-    fixed_slot: u64,
-    spawns: &[(u32, ParticleBirth)],
-    program_epoch: Option<u64>,
+    DebrisRun {
+        bank,
+        descriptor,
+        metadata,
+        template,
+        fixed_slot,
+        spawns,
+        program_epoch,
+    }: DebrisRun<'_>,
     output: &mut Validated,
 ) -> Result<()> {
     let owner = trace.setup["owner"]
@@ -536,14 +548,16 @@ fn validate_birth(
     angles: [f32; 3],
     scale: [f32; 3],
 ) -> Result<()> {
-    let mut supported = ParticleBirth::default();
-    supported.random_draws = birth.random_draws;
-    supported.offset = birth.offset;
-    supported.velocity = birth.velocity;
-    supported.angles = birth.angles;
-    supported.size = birth.size;
-    supported.model = birth.model;
-    supported.velocity_spread = birth.velocity_spread;
+    let supported = ParticleBirth {
+        random_draws: birth.random_draws,
+        offset: birth.offset,
+        velocity: birth.velocity,
+        angles: birth.angles,
+        size: birth.size,
+        model: birth.model,
+        velocity_spread: birth.velocity_spread,
+        ..Default::default()
+    };
     ensure!(*birth == supported, "unsupported debris birth modifier");
     ensure!(
         birth.velocity[0].is_none()

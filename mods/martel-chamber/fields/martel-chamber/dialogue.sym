@@ -1,0 +1,17 @@
+auxiliary:
+messages32 {
+    empty = j"\0";
+    colette = message_control(scenario::MessageControl::CharacterName, characters::CharacterId::Colette) + j"\0";
+    kratos = message_control(scenario::MessageControl::CharacterName, characters::CharacterId::Kratos) + j"\0";
+    wrong_turn = j"That's odd. This usually takes us\nstraight to the altar...\0";
+    interference = j"An evil presence may have bent\nthe path of the teleporter. Stay close.\0";
+    stone = j"Ancient Inscription\0";
+    summon = j"Touch a pillar to call forth its\nnarrowest band of light. Touch it\nagain to release the band.\0";
+    transfer = j"To send the light to another pillar,\ntouch one that stands empty or bears\nonly bands wider than the one you hold.\0";
+    unite = j"Gather all four lights at the golden\npillar. What they become belongs\nwithin the sleeping guardian.\0";
+    hollow_note = j"Lloyd, look at that circle.\nDo you think the orb goes there?\0";
+    warning = j"Stand back!\nIt's a Glass Golem!\0";
+    path_open = j"Oh, good! The teleporters are\nworking again!\0";
+    move_on = j"Stay close. We'll take the one\nat the far end.\0";
+    received = j"Obtained the Glass Orb.\0";
+}

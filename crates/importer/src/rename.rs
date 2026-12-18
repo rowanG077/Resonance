@@ -4,11 +4,15 @@ use anyhow::Result;
 use resonance_content::menu_data::RenameData;
 use std::{fs, path::Path};
 
-pub fn cook_rename(extracted: &Path, library: &Path) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path) -> Result<()> {
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let [heading, delete, default, confirm, restore, cancel] = text::table(&exe, 0x8019d3e8)?;
     let document = RenameData {
-        defaults: text::table(&exe, 0x8019d400)?,
+        defaults: text::table::<9>(&exe, 0x8019d400)?
+            .into_iter()
+            .enumerate()
+            .map(|(index, name)| Ok((crate::characters::source_key(index as u32 + 1)?, name)))
+            .collect::<Result<_>>()?,
         keyboard: text::pointer(&exe, 0x8035cf68)?,
         heading,
         delete,

@@ -3,7 +3,7 @@ use crate::{dol, rel::Rel, world_texture::tpl_texture};
 use anyhow::{Result, ensure};
 use std::{fs, path::Path};
 
-pub fn cook_world_dust(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let rel = Rel::read(fs::read(root.join("disc1/files/US_r_Top2field.rel"))?)?;
     let tpl = rel.tail(6, 0x2f100)?;
     ensure!(dol::u32(tpl, 0)? == 0x0020_af30, "missing world dust TPL");
@@ -13,7 +13,7 @@ pub fn cook_world_dust(root: &Path, library: &Path) -> Result<()> {
         .collect::<Vec<_>>();
     for (index, output) in outputs.iter().enumerate() {
         let (texture, _) = tpl_texture(tpl, index)?;
-        crate::output::write(&output, &texture)?;
+        crate::output::write(output, &texture)?;
     }
     Ok(())
 }

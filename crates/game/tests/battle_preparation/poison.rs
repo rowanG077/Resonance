@@ -1,6 +1,6 @@
 use super::*;
 use resonance_battle::{ActorId, Cue, Effects};
-use resonance_content::{diagnostics::Diagnostics, menu_data::MenuData, session::SessionData};
+use resonance_content::diagnostics::Diagnostics;
 use resonance_events::{
     battle::DefeatPolicy,
     party::{Party, Poison},
@@ -9,43 +9,25 @@ use resonance_events::{
 #[test]
 #[ignore = "requires current opening encounter and poison effect publications; no devices"]
 fn saved_poison_emits_scene_feedback_that_expires() -> Result<()> {
-    let root = common::asset_root();
-
-    let retained = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let menus: MenuData = resonance_content::menu_data::MenuData::load(&retained)?;
-    let mut data: SessionData = resonance_content::session::SessionData::load(&retained)?;
-    data.rules = Some(Arc::new(menus.clone()));
+    let (retained, data, menus) = super::installed_session()?;
     let mut party = Party::new(&data, Default::default())?;
-    party.formation = vec![1, 2, 3];
-    party.members[0].ailments.poison = Poison::Mild;
+    party.formation = [1, 2, 3]
+        .map(|id| native_key::<resonance_content::characters::Entry>(&retained, id))
+        .into_iter()
+        .collect::<Result<_>>()?;
+    let index = party
+        .member_index(&party.formation[0])
+        .map_err(anyhow::Error::msg)?;
+    party.members[index].ailments.poison = Poison::Mild;
     party.settings.battle_controls = [0; 4];
-    let (_, prepared) = {
-        let mut snapshot = (&retained)
-            .library()
-            .context("named library is required")?
-            .snapshot();
-        let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut snapshot,
-            &(|| false),
-        )?;
-        let inputs = resonance_game::battle::encounter::Assets::capture(
-            &mut snapshot,
-            &menus,
-            &data,
-            &party,
-            opening_setup(1, DefeatPolicy::GameOver),
-            (&retained).diagnostics().clone(),
-            &(|| false),
-        )?;
-        let (assets, prepared, _) =
-            inputs.prepare_named(&menus, opening_options(17), &catalogue)?;
-        Ok::<_, anyhow::Error>((assets, prepared))
-    }?;
+    let (_, prepared) = prepare_encounter(
+        &retained,
+        &menus,
+        &data,
+        &party,
+        opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
+        opening_options(&retained, 17)?,
+    )?;
 
     let diagnostics = Diagnostics::new(true);
     let mut effects = Effects::new(

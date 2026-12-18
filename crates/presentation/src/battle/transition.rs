@@ -356,13 +356,11 @@ fn advance(
 
 fn render(
     mut commands: Commands,
-    state: Option<ResMut<State>>,
-    owner: Option<Res<Owner>>,
+    (state, owner): (Option<ResMut<State>>, Option<Res<Owner>>),
     prediction: Res<crate::field_view::Prediction>,
     (mut cameras, field_cameras): (Query<&mut Camera>, Query<Entity, crate::FieldCameraFilter>),
-    mut meshes: ResMut<Assets<Mesh>>,
+    (mut meshes, mut images): (ResMut<Assets<Mesh>>, ResMut<Assets<Image>>),
     targets: Option<Res<crate::display::Targets>>,
-    mut images: ResMut<Assets<Image>>,
     mut exit: crate::diagnostics::Fatal,
 ) {
     let Some(mut state) = state else {

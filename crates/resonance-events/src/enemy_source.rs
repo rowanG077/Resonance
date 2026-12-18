@@ -127,7 +127,7 @@ mod tests {
 
     fn world(count: i32) -> GameWorld {
         let mut world = GameWorld::default();
-        let mut source = Actor::new(0, [0.; 3]);
+        let mut source = Actor::empty([0.; 3]);
         source.enemy_source = Some(
             EnemySource::new(ENEMY, Actor::new(7, [0.; 3]), RESPAWN_DELAY as i32, count).unwrap(),
         );
@@ -160,7 +160,7 @@ mod tests {
         step(&mut world, 2);
         world.insert_actor(ENEMY, Actor::new(9, [0.; 3]));
         step(&mut world, MATERIALIZE_TICKS + 1);
-        assert_eq!(world.actors[&ENEMY].resource, 9);
+        assert_eq!(world.actors[&ENEMY].resource, Some(9));
         assert!(world.actors.contains_key(&SOURCE));
         world.actors.remove(&ENEMY);
         step(&mut world, RESPAWN_DELAY + 2);

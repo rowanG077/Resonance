@@ -1,10 +1,10 @@
 use super::*;
-use crate::{diagnostics::Diagnostics, library::Mappings, ui_art};
+use crate::{diagnostics::Diagnostics, ui_art};
 use serde_json::Value;
 #[cfg(test)]
 mod tests;
 
-pub(super) const COLORS: &[&str] = &[
+pub const COLORS: &[&str] = &[
     "black",
     "blue",
     "red",
@@ -17,7 +17,7 @@ pub(super) const COLORS: &[&str] = &[
     "white",
     "pale_green",
 ];
-const NUMBER_COLORS: &[&str] = &[
+pub const NUMBER_COLORS: &[&str] = &[
     "black",
     "blue",
     "red",
@@ -37,7 +37,7 @@ const NUMBER_COLORS: &[&str] = &[
     "unassigned_16",
     "shadow",
 ];
-const BARS: &[&str] = &["hp", "tp", "shadow"];
+pub const BARS: &[&str] = &["hp", "tp", "shadow"];
 const BUTTONS: &[&str] = &[
     "stick_neutral",
     "stick_up",
@@ -73,7 +73,7 @@ const BUTTONS: &[&str] = &[
     "d_pad_left",
 ];
 
-fn roles(group: Sprite) -> Vec<String> {
+pub fn roles(group: Sprite) -> Vec<String> {
     let names = match group {
         Sprite::Buttons => BUTTONS,
         Sprite::Portraits | Sprite::PetrifiedPortraits | Sprite::StrategyCharacters => {
@@ -144,12 +144,12 @@ fn roles(group: Sprite) -> Vec<String> {
             "south",
         ],
         Sprite::Items => {
-            return (1..=49)
+            return (1u8..=49)
                 .map(|id| {
                     if id == 49 {
                         return "greens".into();
                     }
-                    crate::items::Category::from_index(id)
+                    crate::items::Category::try_from(id)
                         .map(String::from)
                         .unwrap_or_else(|_| format!("unassigned_{id}"))
                 })
@@ -160,14 +160,14 @@ fn roles(group: Sprite) -> Vec<String> {
     names.iter().map(|name| (*name).into()).collect()
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
-enum Gradient {
+pub enum Gradient {
     Solid([u8; 4]),
     Vertical([[u8; 4]; 2]),
 }
 impl Gradient {
-    fn from(value: [[u8; 4]; 2]) -> Self {
+    pub fn from(value: [[u8; 4]; 2]) -> Self {
         if value[0] == value[1] {
             Self::Solid(value[0])
         } else {
@@ -182,35 +182,6 @@ impl Gradient {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(untagged, deny_unknown_fields)]
-pub enum NamedSprite {
-    Rect([u32; 4]),
-    Image {
-        image: String,
-        size: [u32; 2],
-        rect: [u32; 4],
-    },
-}
-impl NamedSprite {
-    fn rect(&self) -> [u32; 4] {
-        match self {
-            Self::Rect(rect) | Self::Image { rect, .. } => *rect,
-        }
-    }
-
-    pub fn image(&self) -> Option<crate::font::UiTexture> {
-        match self {
-            Self::Rect(_) => None,
-            Self::Image { image, size, .. } => Some(crate::font::UiTexture {
-                path: image.clone(),
-                width: size[0],
-                height: size[1],
-            }),
-        }
-    }
-}
-
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct Source {
@@ -220,93 +191,73 @@ struct Source {
     names: Value,
 }
 
-impl MenuSprites {
-    pub fn name_catalogue(&mut self, group: Sprite, mappings: &Mappings) -> Result<()> {
-        let rects = self.group(group)?;
-        let names = rects
-            .iter()
-            .enumerate()
-            .map(|(i, rect)| {
-                Ok((
-                    mappings.target(i as u32)?.to_owned(),
-                    NamedSprite::Rect(*rect),
-                ))
-            })
-            .collect::<Result<_>>()?;
-        self.named.insert(group, names);
-        Ok(())
+/// One atlas rectangle or a set of named sprites whose slots depend on the group.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(untagged)]
+pub enum Rectangles {
+    Single([u32; 4]),
+    Named(BTreeMap<String, [u32; 4]>),
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpriteDocument {
+    pub rects: BTreeMap<Sprite, Rectangles>,
+    pub number_colors: BTreeMap<String, Gradient>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub bar_colors: BTreeMap<String, [[u8; 4]; 4]>,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub names: BTreeMap<String, String>,
+}
+
+impl SpriteDocument {
+    pub(super) fn tolerant(value: Value, diagnostics: &Diagnostics) -> Result<Self> {
+        let source: Source = decode_art_group(value, diagnostics, "menu sprite groups")?;
+        Ok(Self {
+            rects: decode_art_rows(source.rects, diagnostics, "menu sprites")?,
+            number_colors: decode_art_rows(
+                source.number_colors,
+                diagnostics,
+                "menu number colors",
+            )?,
+            bar_colors: decode_art_group(source.bar_colors, diagnostics, "menu bar colors")?,
+            names: decode_art_group(source.names, diagnostics, "menu party names")?,
+        })
     }
-    pub fn use_character_defaults(&mut self, defaults: &[String]) -> Result<()> {
-        anyhow::ensure!(
-            self.names.len() == 9 && defaults.len() == 9,
-            "incomplete menu character names"
-        );
-        self.name_overrides = ui_art::characters::NAMES
-            .iter()
-            .zip(self.names.iter().zip(defaults))
-            .filter(|(_, (name, default))| name != default)
-            .map(|(role, (name, _))| ((*role).into(), name.clone()))
-            .collect();
-        Ok(())
-    }
-    pub(super) fn decode(
-        value: Value,
+
+    pub(super) fn prepare(
+        self,
         palette: &[[u8; 4]],
         diagnostics: &Diagnostics,
-    ) -> Result<Self> {
-        let source: Source = decode_art_group(value, diagnostics, "menu sprite groups")?;
-        let mut result = Self::default();
-        for (group, value) in
-            decode_art_rows::<Sprite, Value>(source.rects, diagnostics, "menu sprites")?
-        {
+    ) -> Result<MenuSprites> {
+        let mut result = MenuSprites::default();
+        for (group, rows) in self.rects {
             let decoded = (|| -> Result<_> {
                 if matches!(group, Sprite::Leader | Sprite::Numbers) {
-                    return Ok(vec![serde_json::from_value(value)?]);
+                    let Rectangles::Single(rect) = rows else {
+                        anyhow::bail!("expected one menu sprite rectangle");
+                    };
+                    return Ok(vec![rect]);
                 }
-                if matches!(group, Sprite::ItemImages | Sprite::Recipes) {
-                    let entries: BTreeMap<String, Value> = serde_json::from_value(value)?;
-                    let mut values = BTreeMap::new();
-                    for (name, value) in entries {
-                        if let Some(sprite) = diagnostics.attempt(
-                            &format!("menu catalogue sprite {name}"),
-                            (|| {
-                                let sprite: NamedSprite = serde_json::from_value(value)?;
-                                if let Some(image) = sprite.image() {
-                                    image.validate()?;
-                                }
-                                Ok(sprite)
-                            })(),
-                        )? {
-                            values.insert(name, sprite);
-                        }
-                    }
-                    result.named.insert(group, values);
-                    return Ok(Vec::new());
-                }
-                let values: BTreeMap<String, [u32; 4]> = serde_json::from_value(value)?;
-                let names = roles(group);
-                // Sparse mod groups retain their slots, so a missing icon only
-                // affects the page selecting it rather than shifting later icons.
-                anyhow::ensure!(
-                    values.keys().all(|key| names.contains(key)),
-                    "unknown menu sprite role"
-                );
-                Ok(names
-                    .iter()
-                    .map(|name| values.get(name).copied().unwrap_or_default())
-                    .collect())
+                let Rectangles::Named(mut rows) = rows else {
+                    anyhow::bail!("expected named menu sprite roles");
+                };
+                let values = roles(group)
+                    .into_iter()
+                    .map(|role| rows.remove(&role).unwrap_or_default())
+                    .collect();
+                ensure!(rows.is_empty(), "unknown menu sprite role");
+                Ok(values)
             })();
-            if let Some(rects) = diagnostics.attempt("menu sprite group", decoded)? {
-                result.rects.insert(group, rects);
+            if let Some(values) = diagnostics.attempt("menu sprite group", decoded)? {
+                result.rects.insert(group, values);
             }
         }
-        let mut number_colors = palette.iter().map(|color| [*color; 2]).collect::<Vec<_>>();
-        number_colors.resize(NUMBER_COLORS.len(), [[0; 4]; 2]);
-        for (name, value) in decode_art_rows::<String, Gradient>(
-            source.number_colors,
-            diagnostics,
-            "menu number colors",
-        )? {
+        result.number_colors = palette.iter().map(|color| [*color; 2]).collect();
+        result
+            .number_colors
+            .resize(NUMBER_COLORS.len(), [[0; 4]; 2]);
+        for (name, value) in self.number_colors {
             if let Some(index) = diagnostics.attempt(
                 "menu number color role",
                 NUMBER_COLORS
@@ -314,156 +265,90 @@ impl MenuSprites {
                     .position(|role| *role == name)
                     .context("unknown menu number color"),
             )? {
-                number_colors[index] = value.colors();
+                result.number_colors[index] = value.colors();
             }
         }
-        result.number_colors = number_colors;
-        let bars: BTreeMap<String, [[u8; 4]; 4]> =
-            decode_art_group(source.bar_colors, diagnostics, "menu bar colors")?;
-        result.bar_colors = if bars.is_empty() {
-            Vec::new()
-        } else {
-            diagnostics
-                .attempt("menu bar colors", ui_art::ordered(bars, BARS))?
-                .unwrap_or_default()
-        };
-        result.name_overrides = decode_art_group(source.names, diagnostics, "menu party names")?;
-        anyhow::ensure!(
+        if !self.bar_colors.is_empty() {
+            result.bar_colors = diagnostics
+                .attempt("menu bar colors", ui_art::ordered(self.bar_colors, BARS))?
+                .unwrap_or_default();
+        }
+        result.name_overrides = self.names;
+        ensure!(
             result
                 .name_overrides
                 .keys()
-                .all(|name| ui_art::characters::NAMES.contains(&name.as_str())),
+                .all(|name| crate::characters::Key::new(name).is_ok()),
             "unknown menu character name"
         );
         Ok(result)
     }
+}
 
-    pub(super) fn prepare_catalogues<B: AsRef<[u8]>>(
+impl MenuSprites {
+    #[cfg(test)]
+    fn decode(value: Value, palette: &[[u8; 4]], diagnostics: &Diagnostics) -> Result<Self> {
+        SpriteDocument::tolerant(value, diagnostics)?.prepare(palette, diagnostics)
+    }
+    pub(super) fn prepare_catalogues(
         &mut self,
-        read: &mut impl FnMut(&str) -> Result<B>,
-    ) -> BTreeMap<(Sprite, usize), crate::font::UiTexture> {
-        #[derive(Deserialize)]
-        struct Catalogue {
-            mappings: Mappings,
-        }
+        library: &crate::library::Library,
+    ) -> Result<BTreeMap<(Sprite, usize), crate::font::UiTexture>> {
         let mut images = BTreeMap::new();
         self.texture_slots.clear();
-        for (group, path) in [
-            (Sprite::ItemImages, crate::items::PATH),
-            (Sprite::Recipes, crate::cooking::PATH),
-        ] {
-            let Some(named) = self.named.get(&group) else {
-                continue;
-            };
-            let result = (|| -> Result<Vec<[u32; 4]>> {
-                let catalogue: Catalogue = serde_json::from_slice(read(path)?.as_ref())?;
-                let size = catalogue
-                    .mappings
-                    .iter()
-                    .map(|(id, _)| id)
-                    .max()
-                    .unwrap_or(0);
-                anyhow::ensure!(size <= u32::from(u16::MAX), "menu sprite ID out of range");
-                let mut rects = vec![[0; 4]; size as usize + 1];
-                for (id, name) in catalogue.mappings.iter() {
-                    if let Some(sprite) = named.get(name) {
-                        rects[id as usize] = sprite.rect();
-                        if let Some(image) = sprite.image() {
-                            images.insert((group, id as usize), image);
-                        }
-                    }
-                }
-                Ok(rects)
-            })();
-            if let Ok(rects) = result {
-                self.rects.insert(group, rects);
-            } else {
-                self.rects.remove(&group);
+        let items = library.catalogue::<crate::items::Entry>()?;
+        let recipes = library.catalogue::<crate::cooking::Recipe>()?;
+        let mut item_rects = vec![
+            [0; 4];
+            items
+                .len()
+                .checked_add(1)
+                .context("item icon table overflow")?
+        ];
+        let mut recipe_rects = vec![[0; 4]; recipes.len()];
+        for (index, (_, item)) in items.iter().enumerate() {
+            if let Some(icon) = &item.icon {
+                let slot = usize::from(crate::menu_data::ui_handle(index)?);
+                item_rects[slot] = icon.rect;
+                images.insert(
+                    (Sprite::ItemImages, slot),
+                    crate::font::UiTexture {
+                        path: icon.image.clone(),
+                        width: icon.size[0],
+                        height: icon.size[1],
+                    },
+                );
             }
         }
-        #[derive(Deserialize)]
-        struct Character {
-            name: String,
-        }
-        #[derive(Deserialize)]
-        struct Characters {
-            mappings: Mappings,
-            characters: BTreeMap<String, Character>,
-        }
-        self.names = (|| -> Result<_> {
-            let defaults = read("game/characters.json")
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<Characters>(bytes.as_ref()).ok());
-            ui_art::characters::NAMES
-                .iter()
-                .enumerate()
-                .map(|(i, role)| {
-                    self.name_overrides
-                        .get(*role)
-                        .cloned()
-                        .or_else(|| {
-                            let defaults = defaults.as_ref()?;
-                            defaults
-                                .characters
-                                .get(defaults.mappings.target(i as u32 + 1).ok()?)
-                                .map(|v| v.name.clone())
-                        })
-                        .context("missing menu character name")
-                })
-                .collect()
-        })()
-        .unwrap_or_default();
-        images
-    }
-
-    fn encode_named(&self, group: Sprite) -> Result<Value> {
-        let values = self
-            .named
-            .get(&group)
-            .context("menu catalogue artwork is unnamed")?;
-        Ok(serde_json::to_value(values)?)
-    }
-
-    pub(super) fn encode(&self, palette: &[[u8; 4]]) -> Result<Value> {
-        let mut rects = BTreeMap::new();
-        for (group, values) in &self.rects {
-            let value = if matches!(group, Sprite::ItemImages | Sprite::Recipes) {
-                self.encode_named(*group)?
-            } else if matches!(group, Sprite::Leader | Sprite::Numbers) {
-                serde_json::to_value(values.first().context("missing menu sprite")?)?
-            } else {
-                let names = roles(*group);
-                anyhow::ensure!(
-                    values.len() == names.len(),
-                    "incomplete menu sprite group {group:?}"
+        for (index, (_, recipe)) in recipes.iter().enumerate() {
+            if let Some(icon) = &recipe.icon {
+                recipe_rects[index] = icon.rect;
+                images.insert(
+                    (Sprite::Recipes, index),
+                    crate::font::UiTexture {
+                        path: icon.image.clone(),
+                        width: icon.size[0],
+                        height: icon.size[1],
+                    },
                 );
-                serde_json::to_value(names.into_iter().zip(values).collect::<BTreeMap<_, _>>())?
-            };
-            rects.insert(*group, value);
+            }
         }
-        // A decoded catalogue has not necessarily prepared its machine slots.
-        for group in self.named.keys() {
-            rects.insert(*group, self.encode_named(*group)?);
+        self.rects.insert(Sprite::ItemImages, item_rects);
+        self.rects.insert(Sprite::Recipes, recipe_rects);
+        let characters = library.catalogue::<crate::characters::Entry>()?;
+        for owner in self.name_overrides.keys() {
+            characters.get(&crate::characters::Key::new(owner)?)?;
         }
-        let number_colors = self
-            .number_colors
+        self.names = library
+            .catalogue::<crate::characters::Entry>()?
             .iter()
-            .enumerate()
-            .filter(|(i, value)| palette.get(*i).is_none_or(|color| **value != [*color; 2]))
-            .map(|(i, value)| {
-                Ok((
-                    *NUMBER_COLORS.get(i).context("unknown number color slot")?,
-                    Gradient::from(*value),
-                ))
+            .map(|(key, entry)| {
+                self.name_overrides
+                    .get(key.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| entry.name.clone())
             })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        let mut value = serde_json::json!({"rects":rects,"number_colors":number_colors});
-        if !self.bar_colors.is_empty() {
-            value["bar_colors"] = serde_json::to_value(ui_art::named(&self.bar_colors, BARS)?)?;
-        }
-        if !self.name_overrides.is_empty() {
-            value["names"] = serde_json::to_value(&self.name_overrides)?;
-        }
-        Ok(value)
+            .collect();
+        Ok(images)
     }
 }

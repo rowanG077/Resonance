@@ -5,14 +5,14 @@ use crate::{
     battle_effect::{SourceBank, document as effects},
     battle_model::document as models,
     diagnostics::Diagnostics,
-    library::{Mappings, Snapshot},
+    library::Snapshot,
     preparation::{ASSET_LIMIT, JSON_LIMIT},
     prepared::Files,
 };
 use std::sync::Arc;
 
-pub const TECHNIQUES: &str = "battle/scenes/mappings.json";
-pub const SKILLS: &str = "battle/skills/mappings.json";
+pub const TECHNIQUES: &str = "bindings/scenes.jsonc";
+pub const SKILLS: &str = "bindings/skills.jsonc";
 
 #[derive(Debug, Clone, Copy)]
 pub enum Kind {
@@ -31,28 +31,110 @@ impl Kind {
 
 pub type Definition = Scene<models::WeaponDefinition>;
 
+pub type Key = crate::resources::Key<Definition>;
+impl crate::resources::Resource for Definition {
+    const FAMILY: &'static str = "battle-scene";
+    // Techniques and skills are the same actual stored choreography Rust type.
+    const ROOT: &'static str = "battle";
+    const ENTRY: &'static str = "scene.jsonc";
+    fn validate(&self) -> Result<()> {
+        if let Some(path) = &self.effects {
+            crate::library::validate_path(path)?;
+        }
+        if let Some(camera) = self.camera {
+            camera.validate()?;
+        }
+        if let Some(performance) = &self.unison {
+            ensure!(
+                self.duration > 0
+                    && performance.roles.iter().all(|roles| !roles.is_empty()
+                        && roles
+                            .iter()
+                            .map(|role| role.participant)
+                            .collect::<std::collections::BTreeSet<_>>()
+                            .len()
+                            == roles.len()),
+                "Unison choreography needs two nonempty roles with distinct local participants"
+            );
+            for (group, roles) in performance.roles.iter().enumerate() {
+                ensure!(
+                    roles
+                        .iter()
+                        .all(|role| usize::from(role.participant) == group),
+                    "Unison choreography supports the matching ingredient role only"
+                );
+            }
+            for role in performance.roles.iter().flatten() {
+                if let Some(p) = role.placement {
+                    ensure!(
+                        p.direction
+                            .iter()
+                            .chain([&p.distance])
+                            .all(|v| v.is_finite()),
+                        "invalid Unison placement"
+                    );
+                }
+            }
+            ensure!(
+                performance
+                    .voices
+                    .iter()
+                    .all(|voice| voice.speaker < 2 && voice.participants == [0, 1]),
+                "invalid Unison voice participants"
+            );
+        }
+        Ok(())
+    }
+    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+        if let Some(performance) = &self.unison {
+            for role in performance.roles.iter().flatten() {
+                ensure!(
+                    matches!(
+                        library
+                            .catalogue::<crate::action::Definition>()?
+                            .get(&role.action)?
+                            .execution,
+                        crate::action::Execution::Martial(_)
+                    ),
+                    "scene {owner} requires an ordinary martial action for a Unison role"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub fn read(
     path: &str,
     diagnostics: &Diagnostics,
     mut read: impl FnMut(&str) -> Result<Arc<[u8]>>,
-) -> Result<(Scene, SourceBank)> {
-    let definition: Definition = json(path, &mut read)?;
-    let bank = effects::read(&definition.effects, diagnostics, &mut read)?;
-    Ok((prepare(definition, path, diagnostics, &mut read)?, bank))
+) -> Result<(Scene, Option<SourceBank>)> {
+    let definition = json(path, &mut read)?;
+    prepare_bank(definition, path, diagnostics, &mut read)
+}
+
+fn prepare_bank(
+    definition: Definition,
+    path: &str,
+    diagnostics: &Diagnostics,
+    read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
+) -> Result<(Scene, Option<SourceBank>)> {
+    let bank = definition
+        .effects
+        .as_ref()
+        .map(|path| effects::read(path, diagnostics, &mut *read))
+        .transpose()?;
+    Ok((prepare(definition, path, diagnostics, read)?, bank))
 }
 
 fn prepare(
-    mut definition: Definition,
+    definition: Definition,
     path: &str,
     diagnostics: &Diagnostics,
     read: &mut impl FnMut(&str) -> Result<Arc<[u8]>>,
 ) -> Result<Scene> {
-    let weapon = definition
-        .weapon
-        .take()
-        .map(|weapon| models::read_weapon(weapon, diagnostics, &mut *read))
-        .transpose()?;
-    let scene = definition.with_weapon(weapon);
+    let scene =
+        definition.try_map(|weapon| models::read_weapon(weapon, diagnostics, &mut *read))?;
     scene.validate().with_context(|| path.to_owned())?;
     if let Some(cutin) = &scene.cutin {
         cutin.sampler.validate()?;
@@ -72,16 +154,34 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Scene, SourceBank)> {
     ensure!(!cancelled(), "battle scene preparation cancelled");
-    let path = snapshot.resolve(kind.mapping(), u32::from(id), Some("scene.json"))?;
-    let result = read(&path, diagnostics, |path| {
+    let key = snapshot
+        .document::<crate::resources::NativeBindings<Definition>>(kind.mapping())?
+        .target(id.into())?
+        .clone();
+    let (scene, bank) = capture_key(snapshot, &key, diagnostics, cancelled)?;
+    Ok((
+        scene,
+        bank.with_context(|| format!("native scene {key} has no effects bank"))?,
+    ))
+}
+
+pub fn capture_key(
+    snapshot: &mut Snapshot,
+    key: &Key,
+    diagnostics: &Diagnostics,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(Scene, Option<SourceBank>)> {
+    let definition = snapshot.capture_resource(key)?;
+    let path = key.entry_path();
+    let result = prepare_bank(definition, &path, diagnostics, &mut |path| {
         ensure!(!cancelled(), "battle scene preparation cancelled");
         snapshot.read(path, ASSET_LIMIT)
     });
     ensure!(!cancelled(), "battle scene preparation cancelled");
     let (scene, bank) = result?;
     for texture in bank
-        .art
         .iter()
+        .flat_map(|bank| &bank.art)
         .flat_map(|art| art.models.values())
         .flat_map(|model| &model.layers)
         .chain(
@@ -103,11 +203,17 @@ pub fn capture(
 /// Runtime consumers read scene rules and cut-ins from the captured view. Effect
 /// preparation owns the bank and its artwork; do not decode it again here.
 pub fn load(files: &Files, kind: Kind, id: u16) -> Result<Scene> {
-    let mappings: Mappings = files.json(kind.mapping())?;
-    let path = mappings.resolve(kind.mapping(), u32::from(id), Some("scene.json"))?;
+    let key = files
+        .document::<crate::resources::NativeBindings<Definition>>(kind.mapping())?
+        .target(id.into())?;
+    load_key(files, key)
+}
+
+pub fn load_key(files: &Files, key: &Key) -> Result<Scene> {
+    let path = key.entry_path();
     let mut read = |path: &str| files.read(path);
     prepare(
-        json(&path, &mut read)?,
+        files.resource(key)?.clone(),
         &path,
         files.diagnostics(),
         &mut read,
@@ -124,5 +230,5 @@ fn json<T: serde::de::DeserializeOwned>(
         bytes.len() <= JSON_LIMIT,
         "battle scene document exceeds size limit: {path}"
     );
-    serde_json::from_slice(&bytes).with_context(|| format!("decode scene document {path}"))
+    crate::library::decode(&bytes).with_context(|| format!("decode scene document {path}"))
 }

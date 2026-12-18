@@ -1,21 +1,40 @@
 use super::*;
-use resonance_content::menu_data::{Ingredient, RECIPE_COUNT, RECIPE_ROWS};
+use resonance_content::menu_data::{Ingredient, RECIPE_ROWS};
 use resonance_game::menu::cooking::{Content, Focus};
 
 impl Drawing<'_> {
-    fn recipe_icon(&mut self, recipe: usize, [x, y]: [f32; 2], size: f32) -> Result<()> {
-        self.catalogue_sprite(Sprite::Recipes, recipe, [x, y, x + size, y + size], [1.; 4])?;
-        Ok(())
+    fn recipe_icon(
+        &mut self,
+        menu: &Menu,
+        recipe: &resonance_content::cooking::Key,
+        [x, y]: [f32; 2],
+        size: f32,
+    ) -> Result<()> {
+        let catalogue = menu
+            .resources
+            .as_ref()
+            .context("menu resources are missing")?
+            .session
+            .catalogue::<resonance_content::cooking::Recipe>()?;
+        self.catalogue_sprite(
+            Sprite::Recipes,
+            catalogue.resolve(recipe)?,
+            [x, y, x + size, y + size],
+            [1.; 4],
+        )
     }
-    fn cooking_description(&mut self, menu: &Menu, recipe: usize) -> Result<()> {
-        let party = menu.party();
-        if party.cooking.knows(recipe as u8) {
-            self.recipe_icon(recipe, [32., 350.], 64.)?;
+    fn cooking_description(
+        &mut self,
+        menu: &Menu,
+        recipe: &resonance_content::cooking::Key,
+    ) -> Result<()> {
+        if menu.party().cooking.knows(recipe) {
+            self.recipe_icon(menu, recipe, [32., 350.], 64.)?;
             self.text(
                 &menu
                     .resources
                     .as_ref()
-                    .unwrap()
+                    .context("menu resources are missing")?
                     .data
                     .cooking_text()?
                     .recipe(recipe)?
@@ -30,7 +49,7 @@ impl Drawing<'_> {
     fn cooking_ingredient(
         &mut self,
         menu: &Menu,
-        ingredient: Ingredient,
+        ingredient: &Ingredient,
         [x, y]: [f32; 2],
         color: usize,
     ) -> Result<()> {
@@ -38,16 +57,20 @@ impl Drawing<'_> {
         let (name, category) = match ingredient {
             Ingredient::None => ("", 0),
             Ingredient::Item(id) => {
-                let item = &data.items[usize::from(id)];
+                let item = data.items.get(id).context("cooking item is not prepared")?;
                 let item_text = data.item_text(id)?;
-                (item_text.name.as_str(), item.category)
+                (item_text.name.as_str(), item.category.raw())
             }
             Ingredient::Any(id) => {
-                let group = &data.cooking.groups[usize::from(id)];
+                let group = data
+                    .cooking
+                    .groups
+                    .get(id)
+                    .context("ingredient group is not prepared")?;
                 (
                     data.cooking_text()?
                         .groups
-                        .get(usize::from(id))
+                        .get(id)
                         .context("ingredient caption was not prepared")?
                         .as_str(),
                     group.category,
@@ -69,9 +92,30 @@ impl Drawing<'_> {
         let captions = data.cooking_text()?;
         let party = menu.party();
         let (chef, recipe_id) = menu.cooking_selection();
-        let recipe = &catalog.recipes[recipe_id];
-        let known = party.cooking.knows(recipe_id as u8);
-        let grade = usize::from(party.members[chef].cooking[recipe_id] / 3);
+        let chef_index = party.member_index(&chef).map_err(anyhow::Error::msg)?;
+        let member = &party.members[chef_index];
+        let recipe = recipe_id
+            .as_ref()
+            .map(|key| {
+                catalog
+                    .recipes
+                    .get(key)
+                    .context("selected recipe is not prepared")
+            })
+            .transpose()?;
+        let known = recipe_id
+            .as_ref()
+            .is_some_and(|key| party.cooking.knows(key));
+        let grade = usize::from(
+            recipe_id
+                .as_ref()
+                .and_then(|key| member.cooking.get(key))
+                .copied()
+                .unwrap_or(0)
+                / 3,
+        );
+        let cook = recipe.and_then(|recipe| recipe.cooks.get(&chef));
+        let recipes = menu.cooking_recipes();
         let fade = u32::from(state.transition.page_fade);
         let opacity = 255 - state.transition.page_fade;
         let left = -((fade * 402 / 256) as f32);
@@ -99,16 +143,20 @@ impl Drawing<'_> {
         self.frame([404., 60., 216., 266.])?;
         self.offset = [0., bottom];
         self.frame_detail([16., 336., 604., 92.], true, self.menu_color(), true)?;
-        if state.description_opacity != 0 && state.description_previous != 0 {
+        if state.description_opacity != 0
+            && let Some(previous) = &state.description_previous
+        {
             self.opacity = state.description_opacity;
-            self.cooking_description(menu, state.description_previous)?;
+            self.cooking_description(menu, previous)?;
         }
         self.opacity = if fade == 0 {
             255 - state.description_fade
         } else {
             opacity
         };
-        self.cooking_description(menu, recipe_id)?;
+        if let Some(recipe) = &recipe_id {
+            self.cooking_description(menu, recipe)?;
+        }
         self.opacity = opacity;
         self.offset = [left, 0.];
         self.frame([16., 60., 378., 48.])?;
@@ -126,10 +174,10 @@ impl Drawing<'_> {
                 127
             },
         );
-        self.text(menu.character_name(chef), [28., 60.], 20., WHITE)?;
-        self.portrait(chef, &party.members[chef], [320., 46.])?;
-        if known {
-            let stars = usize::from(recipe.cooks[chef].base_stars);
+        self.text(menu.character_name(chef_index), [28., 60.], 20., WHITE)?;
+        self.portrait(member, [320., 46.])?;
+        if known && let Some(cook) = cook {
+            let stars = usize::from(cook.base_stars);
             for i in 0..stars + 1 {
                 self.sprite(
                     self.spec
@@ -138,31 +186,35 @@ impl Drawing<'_> {
                 );
             }
         }
-        let selected = party.cooking.recipe;
-        self.recipe_icon(usize::from(selected), [28., 84.], 24.)?;
-        self.text(
-            &captions.recipe(usize::from(selected))?.name,
-            [52., 84.],
-            20.,
-            if party.has_ingredients(data, selected) {
-                WHITE
-            } else {
-                DISABLED
-            },
-        )?;
+        if let Some(selected) = &party.cooking.recipe {
+            self.recipe_icon(menu, selected, [28., 84.], 24.)?;
+            self.text(
+                &captions.recipe(selected)?.name,
+                [52., 84.],
+                20.,
+                if party.has_ingredients(data, selected) {
+                    WHITE
+                } else {
+                    DISABLED
+                },
+            )?;
+        }
         self.offset = [right, 0.];
         let ingredients: Vec<_> = if let Some(meal) = result {
             meal.ingredients
                 .iter()
-                .copied()
+                .cloned()
                 .map(Ingredient::Item)
                 .collect()
-        } else if known {
+        } else if known && let Some(recipe) = recipe {
             recipe
                 .required
                 .iter()
-                .chain(&recipe.cooks[chef].grades[grade].extras)
-                .copied()
+                .chain(
+                    cook.into_iter()
+                        .flat_map(|cook| cook.grades[grade].extras.iter()),
+                )
+                .cloned()
                 .collect()
         } else {
             Vec::new()
@@ -179,8 +231,8 @@ impl Drawing<'_> {
             GOLD,
         )?;
         y += 24.;
-        for (i, ingredient) in ingredients.into_iter().enumerate() {
-            if i == recipe.required.len() {
+        for (i, ingredient) in ingredients.iter().enumerate() {
+            if i == recipe.map_or(0, |recipe| recipe.required.len()) {
                 self.quad(FONT, [412., y, 608., y + 1.], [0.5; 4], [0., 0., 0., 1.]);
                 self.quad(
                     FONT,
@@ -221,7 +273,11 @@ impl Drawing<'_> {
         self.offset = [left, 0.];
         let anchor = if state.choose_recipe {
             self.text_size(
-                &format!("{}/{}", state.recipe + 1, RECIPE_COUNT),
+                &format!(
+                    "{}/{}",
+                    usize::from(!recipes.is_empty()) * (state.recipe + 1),
+                    recipes.len()
+                ),
                 [24., 119.],
                 [16.; 2],
                 WHITE,
@@ -243,14 +299,14 @@ impl Drawing<'_> {
                 .primary
                 .rows(state.first, state.scroll, RECIPE_ROWS, 2, 27);
             let starts = self.vertex_counts();
-            for (row, id) in (rows.first..RECIPE_COUNT).take(rows.count).enumerate() {
-                let known = party.cooking.knows(id as u8);
+            for (row, id) in recipes.iter().skip(rows.first).take(rows.count).enumerate() {
+                let known = party.cooking.knows(id);
                 let [x, y] = [
                     32. + (row % 2) as f32 * 176.,
                     136. + (row / 2) as f32 * 27. - rows.offset,
                 ];
                 if known {
-                    self.recipe_icon(id, [x, y], 24.)?;
+                    self.recipe_icon(menu, id, [x, y], 24.)?;
                 }
                 self.text(
                     if known {
@@ -260,7 +316,7 @@ impl Drawing<'_> {
                     },
                     [x + 24., y],
                     16.,
-                    if known && party.has_ingredients(data, id as u8) {
+                    if known && party.has_ingredients(data, id) {
                         WHITE
                     } else {
                         DISABLED
@@ -271,7 +327,7 @@ impl Drawing<'_> {
             if state.first > 0 {
                 self.scroll_arrow(SCROLL_UP, [193., 120.])?;
             }
-            if state.first + RECIPE_ROWS < RECIPE_COUNT {
+            if state.first + RECIPE_ROWS < recipes.len() {
                 self.scroll_arrow(SCROLL_DOWN, [193., 317.])?;
             }
             if state.focus == Focus::Recipes {
@@ -280,8 +336,9 @@ impl Drawing<'_> {
                 state.header_cursor()
             }
         } else {
-            for (slot, &id) in party.formation.iter().enumerate() {
-                let member = &party.members[usize::from(id - 1)];
+            for (slot, id) in party.formation.iter().enumerate() {
+                let index = party.member_index(id).map_err(anyhow::Error::msg)?;
+                let member = &party.members[index];
                 let [x, y] = [
                     24. + (slot % 4) as f32 * 90.,
                     120. + (slot / 4) as f32 * 104.,
@@ -289,7 +346,7 @@ impl Drawing<'_> {
                 if state.focus == Focus::Cooks && slot == state.chef_slot {
                     self.highlight([x, y, 72., 96.], 255);
                 }
-                self.portrait(usize::from(id - 1), member, [x + 4., y])?;
+                self.portrait(member, [x + 4., y])?;
                 let [hp, tp] = member.maximum_vitals();
                 for (is_tp, value, maximum, top) in [
                     (false, member.hp, hp, y + 63.),
@@ -316,7 +373,9 @@ impl Drawing<'_> {
             return Ok(());
         };
         let data = &menu.resources.as_ref().unwrap().data;
-        let (title, effects) = popup.content.text(data, menu.party().cooking.recipe)?;
+        let (title, effects) = popup
+            .content
+            .text(data, menu.party().cooking.recipe.as_ref())?;
         let ingredients = match &popup.content {
             Content::Meal(meal) => meal.ingredients.as_slice(),
             Content::Notice(_) => &[],
@@ -356,10 +415,10 @@ impl Drawing<'_> {
             self.popup_color(),
         )?;
         self.text(&title, [x, y], 24., WHITE)?;
-        for (row, &id) in ingredients.iter().enumerate() {
+        for (row, id) in ingredients.iter().enumerate() {
             self.cooking_ingredient(
                 menu,
-                Ingredient::Item(id),
+                &Ingredient::Item(id.clone()),
                 [x, y + 30. + row as f32 * 26.],
                 WHITE,
             )?;

@@ -4,24 +4,24 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-pub const PATH: &str = "ui/title/title.json";
-pub const BOOT: &str = "ui/boot/sequence.json";
+pub const PATH: &str = "ui/title/title.jsonc";
+pub const BOOT: &str = "ui/boot/sequence.jsonc";
 pub mod boot;
 pub const VERSION: u32 = 1;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
-    pub day_field: u32,
-    pub night_field: u32,
+    pub day_field: crate::field::document::Key,
+    pub night_field: crate::field::document::Key,
     pub artwork: Vec<Artwork>,
-    pub music: String,
+    pub music: crate::music::Key,
     pub cues: String,
 }
 
 /// One centered title image, positioned from the top of the 640 × 480 canvas.
 /// Choices bind to menu behavior, independently of image order or source banks.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Artwork {
     #[serde(flatten)]
@@ -33,7 +33,9 @@ pub struct Artwork {
     pub selected_image: Option<crate::font::UiTexture>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Choice {
     NewGame,
@@ -63,7 +65,6 @@ impl Artwork {
 
 impl Definition {
     pub fn validate(&self) -> Result<()> {
-        crate::library::validate_path(&self.music)?;
         crate::library::validate_path(&self.cues)?;
         for artwork in &self.artwork {
             ensure!(artwork.top.is_finite(), "invalid title image position");
@@ -85,9 +86,9 @@ impl Definition {
 
 /// Cue names are the menu controller's interface; these are direct paths to
 /// editable programs, not another ID catalogue or a dependency inventory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct Cues<Entry = String> {
+pub struct Cues<Entry = crate::sound::Key> {
     pub version: u32,
     /// Override the common field/menu acoustics from audio/mix.json.
     #[serde(
@@ -105,15 +106,13 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Definition, Option<BootAssets>)> {
     ensure!(!cancelled(), "title preparation cancelled");
-    let definition: Definition = snapshot.json(PATH, preparation::JSON_LIMIT)?;
-    definition.validate()?;
+    let definition = snapshot.document::<Definition>(PATH)?.clone();
     for path in definition.artwork.iter().flat_map(Artwork::images) {
         ensure!(!cancelled(), "title preparation cancelled");
         snapshot.read(path, preparation::ASSET_LIMIT)?;
     }
     let boot = if boot {
-        let boot: BootAssets = snapshot.json(BOOT, preparation::JSON_LIMIT)?;
-        boot.duration()?;
+        let boot = snapshot.document::<BootAssets>(BOOT)?.clone();
         for logo in &boot.0 {
             ensure!(!cancelled(), "title preparation cancelled");
             snapshot.read(&logo.image, preparation::ASSET_LIMIT)?;

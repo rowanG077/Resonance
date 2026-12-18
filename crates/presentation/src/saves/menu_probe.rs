@@ -11,7 +11,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     };
     let mut app = harness::app(root, save, output, crate::Resolution::default())?;
     let mut steps = vec![
-        title_probe::field(expected.map_id),
+        title_probe::field(expected.field.clone()),
         Step::wait(Event::SavePoint, 1),
         Step::capture("baseline"),
     ];
@@ -28,7 +28,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     steps.push(Step::capture("save-selected"));
     steps.extend(Step::tap(Key::Cancel));
     steps.extend(Step::tap(Key::Cancel));
-    steps.push(title_probe::field(expected.map_id));
+    steps.push(title_probe::field(expected.field.clone()));
     steps.extend(Step::tap(Key::Interact));
     steps.push(slots(SlotMode::Save, SlotState::Bank));
     steps.extend(Step::tap(Key::Interact));
@@ -56,7 +56,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     steps.extend(Step::tap(Key::Interact));
     steps.extend(Step::tap(Key::Cancel));
     steps.extend(Step::tap(Key::Cancel));
-    steps.push(title_probe::field(expected.map_id));
+    steps.push(title_probe::field(expected.field.clone()));
     steps.push(Step::capture("save-closed"));
     steps.extend(Step::tap(Key::Menu));
     steps.push(menu(MenuPage::Main));
@@ -87,7 +87,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     steps.extend(Step::tap(Key::Interact));
     steps.push(slots(SlotMode::Load, SlotState::Confirm));
     steps.extend(Step::tap(Key::Interact));
-    steps.push(title_probe::field(expected.map_id));
+    steps.push(title_probe::field(expected.field.clone()));
     steps.push(Step::capture("loaded-field"));
     steps.push(Step::Hold {
         keys: vec![],
@@ -131,7 +131,7 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
         "save/load menu lost its saved slot"
     );
     let store = Store::new(output.join("slots"));
-    let bytes = store.read(Kind::Save, &SlotId::new("b-009")?)?;
+    let bytes = store.read(&SlotId::new("b-009")?)?;
     let (_, SceneCheckpoint::Field(persisted)) =
         resonance_persistence::decode(&bytes)?.into_parts()
     else {
@@ -148,13 +148,13 @@ pub fn run_menu_probe(root: &Path, save: &Path, output: &Path) -> Result<()> {
     let continued: FieldCheckpoint =
         serde_json::from_value(capture_from(&report, "field-continued")?["checkpoint"].clone())?;
     ensure!(
-        continued.map_id == restored.map_id
+        continued.field == restored.field
             && continued.progress.tick > restored.progress.tick
             && continued.played_ticks > restored.played_ticks,
         "loaded memory circle did not resume ordinary updates"
     );
     // The separate title-loading probe opens A-001 after starting a fresh process.
-    store.write(Kind::Save, &SlotId::new("a-001")?, &bytes)?;
+    store.write(&SlotId::new("a-001")?, &bytes)?;
     fs::write(
         output.join("result.json"),
         serde_json::to_vec_pretty(&serde_json::json!({

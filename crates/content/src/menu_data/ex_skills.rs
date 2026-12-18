@@ -1,164 +1,172 @@
 use super::*;
 use std::collections::BTreeSet;
 
-pub const EX_LABELS: [&str; 18] = [
-    "title",
-    "set_gem",
-    "replace_gem",
-    "yes",
-    "no",
-    "hp",
-    "tp",
-    "slash",
-    "thrust",
-    "defense",
-    "accuracy",
-    "evasion",
-    "intelligence",
-    "luck",
-    "attack",
-    "gem_empty",
-    "gem_max",
-    "gem_level",
-];
-
 /// Authored EX identities used by gameplay projections; these are not saved traits.
-pub mod ex_effect {
-    pub const STEAL_SUCCESS: u8 = 96;
-    pub const TAUNT: u8 = 3;
-    pub const DASH: u8 = 6;
-    pub const FIELD_MOBILITY: u8 = 8;
-    pub const HOLY_BOTTLE_DURATION: u8 = 18;
-    pub const ENCOUNTER_EVASION: u8 = 34;
-    pub const FIELD_FORAGING: u8 = 44;
-    pub const SHOP_DISCOUNT: u8 = 50;
-    pub const FIELD_RECOVERY: u8 = 53;
-    pub const ADDITIONAL_COMBO: u8 = 11;
-    pub const GUARD_REDUCTION: u8 = 12;
-    pub const AILMENT_RESISTANCE: u8 = 13;
-    pub const SKY_COMBO: u8 = 14;
-    pub const ABILITY_PLUS: u8 = 15;
-    pub const FOLLOW_UP: u8 = 16;
-    pub const AERIAL_ARTE: u8 = 17;
-    pub const RESURRECT: u8 = 20;
-    pub const BOOST: u8 = 21;
-    pub const ANGEL_SONG: u8 = 22;
-    pub const RHYTHM: u8 = 25;
-    pub const DAMAGE_REDUCTION: u8 = 26;
-    pub const SPEED_CAST: u8 = 27;
-    pub const SPELL_SAVE: u8 = 28;
-    pub const SPELL_CHARGE: u8 = 29;
-    pub const NULLIFY_DAMAGE: u8 = 30;
-    pub const QUICK_ITEM: u8 = 32;
-    pub const HAPPINESS: u8 = 33;
-    pub const PROLONG: u8 = 35;
-    pub const SIX_HIT_COMBO: u8 = 41;
-    pub const SUPER_CHAIN: u8 = 42;
-    pub const REAR_GUARD: u8 = 43;
-    pub const ENDURE: u8 = 45;
-    pub const CHARGE: u8 = 46;
-    pub const STUN_BONUS: u8 = 47;
-    pub const ALONE: u8 = 48;
-    pub const LOW_HP_RECOVERY: u8 = 49;
-    pub const GUILT: u8 = 51;
-    pub const FLASH: u8 = 52;
-    pub const GUARD_DAMAGE_BOOST: u8 = 54;
-    pub const PHYSICAL_STABILITY: u8 = 55;
-    pub const RETAIN_UNISON_GAUGE: u8 = 56;
-    pub const COUNTER: u8 = 57;
-    pub const PHYSICAL_AILMENT_GUARD: u8 = 58;
-    pub const EXTENDED_OVERLIMIT: u8 = 59;
-    pub const REBOUND: u8 = 60;
-    pub const TAUNT_GUARD: u8 = 61;
-    pub const HP_GROWTH: u8 = 62;
-    pub const TP_GROWTH: u8 = 63;
-    pub const TAUNT_CANCEL: u8 = 64;
-    pub const QUICK_TURN: u8 = 65;
-    pub const BACKSTEP_GUARD: u8 = 66;
-    pub const UNISON_DAMAGE: u8 = 67;
-    pub const IDLE_TP: u8 = 68;
-    pub const CRITICAL_BONUS: u8 = 69;
-    pub const AERIAL_ARTE_COMPOUND: u8 = 70;
-    pub const QUICK_ESCAPE: u8 = 71;
-    pub const INCREASE_EXPERIENCE: u8 = 72;
-    pub const JUMP_COMBO: u8 = 73;
-    pub const AERIAL_GUARD: u8 = 74;
-    pub const TP_COST_REDUCTION: u8 = 75;
-    pub const COUNTER_COMBO: u8 = 76;
-    pub const SELF_CURE: u8 = 77;
-    pub const IDLE_HP_TP: u8 = 79;
-    pub const ITEM_FINDER: u8 = 81;
-    pub const GALD_FINDER: u8 = 82;
-    pub const LOW_HP_SPECIAL_GUARD: u8 = 83;
-    pub const REFLECT_DAMAGE: u8 = 84;
-    pub const NULLIFY_DAMAGE_COMPOUND: u8 = 85;
-    pub const COMBO_HP: u8 = 87;
-    pub const COMBO_TP: u8 = 88;
-    pub const HAMMER_REVENGE: u8 = 89;
-    pub const PHYSICAL_COUNTER: u8 = 90;
-    pub const BATTLE_CRY: u8 = 91;
-    pub const EXPERIENCE_PLUS: u8 = 92;
-    pub const ANGEL_TEAR: u8 = 93;
-    pub const PHYSICAL_AILMENT_GUARD_COMPOUND: u8 = 94;
-    pub const CASTING_STABILITY: u8 = 95;
-    pub const LUCKY_RECOVERY: u8 = 97;
-    pub const ELEMENTAL_STABILITY: u8 = 98;
-    pub const MAGICAL_AILMENT_GUARD: u8 = 99;
-    pub const HARD_HIT: u8 = 100;
-    pub const DOWN_TP: u8 = 101;
-    pub const AIR_BRAKE: u8 = 102;
-    pub const REDUCER: u8 = 103;
-    pub const RANDOM_CAST: u8 = 104;
-    pub const NIMBLE: u8 = 106;
-    pub const ROLL: u8 = 107;
-    pub const STORED_SPELL_STABILITY: u8 = 108;
-    pub const DAMAGE_TP: u8 = 109;
-    pub const SPELL_REVENGE: u8 = 110;
-    pub const CASTING_STABILITY_COMPOUND: u8 = 111;
-    pub const AID_REVENGE: u8 = 113;
-    pub const ELEMENTAL_DAMAGE_REDUCTION: u8 = 114;
-    pub const LUCKY_MAGIC: u8 = 116;
-    pub const QUICK_CAST: u8 = 117;
-    pub const EXTENDED_CONDITIONS: u8 = 118;
-    pub const SPECIAL_GUARD_REDUCTION: u8 = 120;
-    pub const SPIRIT_HEALER: u8 = 122;
-    pub const ELEMENTAL_PHYSICAL_BOOST: u8 = 129;
-    pub const LIFE_DRAIN: u8 = 132;
-    pub const SPIRIT_DRAIN: u8 = 133;
-    pub const PHYSICAL_ARTE_BOOST: u8 = 134;
-    pub const TIMED_GUARD: u8 = 135;
-    pub const REPRISE: u8 = 136;
-    pub const LANDING: u8 = 137;
-    pub const SUPER_BLAST: u8 = 138;
-    pub const CHIVALRY: u8 = 139;
-    pub const IDLE_HP: u8 = 140;
-    pub const COMBO_FORCE: u8 = 142;
-    pub const RUN_MAGIC_STABILITY: u8 = 143;
-    pub const AERIAL_SPELL: u8 = 145;
-    pub const LUCKY_CHARGE: u8 = 146;
-    pub const CHARGED_NEUTRAL_STABILITY: u8 = 147;
-    pub const TAUNT_HP: u8 = 148;
-    pub const VARIABLE_ATTACK: u8 = 149;
-    pub const CHARGE_GUARD_BREAK: u8 = 150;
-    pub const SUPPRESS_SMALL_HITS: u8 = 151;
-    pub const TOUGH_EXPERIENCE: u8 = 152;
-    pub const CHARGED_RUN_STABILITY: u8 = 153;
-    pub const STABILITY: u8 = 154;
-    pub const SPECIAL_GUARD_SURVIVAL: u8 = 155;
-    pub const NORMAL_GUARD: u8 = 156;
-    pub const LAST_HIT_RECOVERY: u8 = 157;
-    pub const TAUNT_VITALS: u8 = 159;
-    pub const DOUBLE_JUMP: u8 = 160;
+macro_rules! ex_effects {
+    ($($name:ident => $variant:ident = $id:literal),* $(,)?) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, symphonia_script::AssetSchema)]
+        #[serde(rename_all = "snake_case")]
+        pub enum ExEffect { $($variant),* }
+        pub mod ex_effect {
+            $(pub const $name: super::ExEffect = super::ExEffect::$variant;)*
+        }
+        impl TryFrom<u8> for ExEffect {
+            type Error = anyhow::Error;
+            fn try_from(value: u8) -> Result<Self> {
+                match value { $($id => Ok(Self::$variant),)* _ => anyhow::bail!("unknown native EX effect {value}") }
+            }
+        }
+    };
+}
+ex_effects! {
+    STEAL_SUCCESS => StealSuccess = 96,
+    TAUNT => Taunt = 3,
+    DASH => Dash = 6,
+    FIELD_MOBILITY => FieldMobility = 8,
+    HOLY_BOTTLE_DURATION => HolyBottleDuration = 18,
+    ENCOUNTER_EVASION => EncounterEvasion = 34,
+    FIELD_FORAGING => FieldForaging = 44,
+    SHOP_DISCOUNT => ShopDiscount = 50,
+    FIELD_RECOVERY => FieldRecovery = 53,
+    ADDITIONAL_COMBO => AdditionalCombo = 11,
+    GUARD_REDUCTION => GuardReduction = 12,
+    AILMENT_RESISTANCE => AilmentResistance = 13,
+    SKY_COMBO => SkyCombo = 14,
+    ABILITY_PLUS => AbilityPlus = 15,
+    FOLLOW_UP => FollowUp = 16,
+    AERIAL_ARTE => AerialArte = 17,
+    RESURRECT => Resurrect = 20,
+    BOOST => Boost = 21,
+    ANGEL_SONG => AngelSong = 22,
+    RHYTHM => Rhythm = 25,
+    DAMAGE_REDUCTION => DamageReduction = 26,
+    SPEED_CAST => SpeedCast = 27,
+    SPELL_SAVE => SpellSave = 28,
+    SPELL_CHARGE => SpellCharge = 29,
+    NULLIFY_DAMAGE => NullifyDamage = 30,
+    QUICK_ITEM => QuickItem = 32,
+    HAPPINESS => Happiness = 33,
+    PROLONG => Prolong = 35,
+    SIX_HIT_COMBO => SixHitCombo = 41,
+    SUPER_CHAIN => SuperChain = 42,
+    REAR_GUARD => RearGuard = 43,
+    ENDURE => Endure = 45,
+    CHARGE => Charge = 46,
+    STUN_BONUS => StunBonus = 47,
+    ALONE => Alone = 48,
+    LOW_HP_RECOVERY => LowHpRecovery = 49,
+    GUILT => Guilt = 51,
+    FLASH => Flash = 52,
+    GUARD_DAMAGE_BOOST => GuardDamageBoost = 54,
+    PHYSICAL_STABILITY => PhysicalStability = 55,
+    RETAIN_UNISON_GAUGE => RetainUnisonGauge = 56,
+    COUNTER => Counter = 57,
+    PHYSICAL_AILMENT_GUARD => PhysicalAilmentGuard = 58,
+    EXTENDED_OVERLIMIT => ExtendedOverlimit = 59,
+    REBOUND => Rebound = 60,
+    TAUNT_GUARD => TauntGuard = 61,
+    HP_GROWTH => HpGrowth = 62,
+    TP_GROWTH => TpGrowth = 63,
+    TAUNT_CANCEL => TauntCancel = 64,
+    QUICK_TURN => QuickTurn = 65,
+    BACKSTEP_GUARD => BackstepGuard = 66,
+    UNISON_DAMAGE => UnisonDamage = 67,
+    IDLE_TP => IdleTp = 68,
+    CRITICAL_BONUS => CriticalBonus = 69,
+    AERIAL_ARTE_COMPOUND => AerialArteCompound = 70,
+    QUICK_ESCAPE => QuickEscape = 71,
+    INCREASE_EXPERIENCE => IncreaseExperience = 72,
+    JUMP_COMBO => JumpCombo = 73,
+    AERIAL_GUARD => AerialGuard = 74,
+    TP_COST_REDUCTION => TpCostReduction = 75,
+    COUNTER_COMBO => CounterCombo = 76,
+    SELF_CURE => SelfCure = 77,
+    IDLE_HP_TP => IdleHpTp = 79,
+    ITEM_FINDER => ItemFinder = 81,
+    GALD_FINDER => GaldFinder = 82,
+    LOW_HP_SPECIAL_GUARD => LowHpSpecialGuard = 83,
+    REFLECT_DAMAGE => ReflectDamage = 84,
+    NULLIFY_DAMAGE_COMPOUND => NullifyDamageCompound = 85,
+    COMBO_HP => ComboHp = 87,
+    COMBO_TP => ComboTp = 88,
+    HAMMER_REVENGE => HammerRevenge = 89,
+    PHYSICAL_COUNTER => PhysicalCounter = 90,
+    BATTLE_CRY => BattleCry = 91,
+    EXPERIENCE_PLUS => ExperiencePlus = 92,
+    ANGEL_TEAR => AngelTear = 93,
+    PHYSICAL_AILMENT_GUARD_COMPOUND => PhysicalAilmentGuardCompound = 94,
+    CASTING_STABILITY => CastingStability = 95,
+    LUCKY_RECOVERY => LuckyRecovery = 97,
+    ELEMENTAL_STABILITY => ElementalStability = 98,
+    MAGICAL_AILMENT_GUARD => MagicalAilmentGuard = 99,
+    HARD_HIT => HardHit = 100,
+    DOWN_TP => DownTp = 101,
+    AIR_BRAKE => AirBrake = 102,
+    REDUCER => Reducer = 103,
+    RANDOM_CAST => RandomCast = 104,
+    NIMBLE => Nimble = 106,
+    ROLL => Roll = 107,
+    STORED_SPELL_STABILITY => StoredSpellStability = 108,
+    DAMAGE_TP => DamageTp = 109,
+    SPELL_REVENGE => SpellRevenge = 110,
+    CASTING_STABILITY_COMPOUND => CastingStabilityCompound = 111,
+    AID_REVENGE => AidRevenge = 113,
+    ELEMENTAL_DAMAGE_REDUCTION => ElementalDamageReduction = 114,
+    LUCKY_MAGIC => LuckyMagic = 116,
+    QUICK_CAST => QuickCast = 117,
+    EXTENDED_CONDITIONS => ExtendedConditions = 118,
+    SPECIAL_GUARD_REDUCTION => SpecialGuardReduction = 120,
+    SPIRIT_HEALER => SpiritHealer = 122,
+    ELEMENTAL_PHYSICAL_BOOST => ElementalPhysicalBoost = 129,
+    LIFE_DRAIN => LifeDrain = 132,
+    SPIRIT_DRAIN => SpiritDrain = 133,
+    PHYSICAL_ARTE_BOOST => PhysicalArteBoost = 134,
+    TIMED_GUARD => TimedGuard = 135,
+    REPRISE => Reprise = 136,
+    LANDING => Landing = 137,
+    SUPER_BLAST => SuperBlast = 138,
+    CHIVALRY => Chivalry = 139,
+    IDLE_HP => IdleHp = 140,
+    COMBO_FORCE => ComboForce = 142,
+    RUN_MAGIC_STABILITY => RunMagicStability = 143,
+    AERIAL_SPELL => AerialSpell = 145,
+    LUCKY_CHARGE => LuckyCharge = 146,
+    CHARGED_NEUTRAL_STABILITY => ChargedNeutralStability = 147,
+    TAUNT_HP => TauntHp = 148,
+    VARIABLE_ATTACK => VariableAttack = 149,
+    CHARGE_GUARD_BREAK => ChargeGuardBreak = 150,
+    SUPPRESS_SMALL_HITS => SuppressSmallHits = 151,
+    TOUGH_EXPERIENCE => ToughExperience = 152,
+    CHARGED_RUN_STABILITY => ChargedRunStability = 153,
+    STABILITY => Stability = 154,
+    SPECIAL_GUARD_SURVIVAL => SpecialGuardSurvival = 155,
+    NORMAL_GUARD => NormalGuard = 156,
+    LAST_HIT_RECOVERY => LastHitRecovery = 157,
+    TAUNT_VITALS => TauntVitals = 159,
+    DOUBLE_JUMP => DoubleJump = 160,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExTendency {
     Technical,
     Strike,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExActivation {
     Constant,
@@ -167,7 +175,9 @@ pub enum ExActivation {
     Other,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ExStat {
     Strength,
@@ -180,15 +190,17 @@ pub enum ExStat {
     Intelligence,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ExStatBonus {
     pub stat: ExStat,
     /// Each bonus is rounded independently from the character's base statistic.
     pub percent: u8,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ExSkill {
+    #[serde(default)]
+    pub effects: BTreeSet<ExEffect>,
     pub stat_bonuses: Vec<ExStatBonus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub save_point_tp_cost: Option<u8>,
@@ -196,59 +208,58 @@ pub struct ExSkill {
     pub activation: ExActivation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CompoundExSkill {
-    pub skill: u8,
-    /// All these base skills must be equipped. Learning occurs through battle.
-    pub required: Vec<u8>,
+    pub required: Vec<crate::ex_skills::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CharacterExSkills {
     /// Four choices per gem level, in displayed order. Max gems offer all levels.
-    pub levels: [[u8; 4]; 4],
-    /// Indices are stable character-local identities used by saved knowledge.
-    pub compounds: Vec<CompoundExSkill>,
+    pub levels: [[crate::ex_skills::Key; 4]; 4],
+    /// Iterate in the character's declared menu order and resolve saved knowledge by key.
+    #[asset_schema(as = "BTreeMap<crate::ex_skills::Key, CompoundExSkill>")]
+    pub compounds: indexmap::IndexMap<crate::ex_skills::Key, CompoundExSkill>,
 }
 
 impl CharacterExSkills {
-    /// Equipped recipes are active even before their discovery notice is recorded.
     pub fn equipped_compounds<'a>(
         &'a self,
-        skills: &'a [u8; 4],
-    ) -> impl Iterator<Item = (usize, &'a CompoundExSkill)> + 'a {
-        self.compounds
-            .iter()
-            .enumerate()
-            .filter(move |(_, recipe)| recipe.required.iter().all(|id| skills.contains(id)))
+        skills: &'a [Option<crate::ex_skills::Key>; 4],
+    ) -> impl Iterator<Item = (&'a crate::ex_skills::Key, &'a CompoundExSkill)> + 'a {
+        self.compounds.iter().filter(move |(_, recipe)| {
+            recipe
+                .required
+                .iter()
+                .all(|key| skills.iter().flatten().any(|skill| skill == key))
+        })
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ExSkillData {
-    pub skills: BTreeMap<u8, ExSkill>,
-    pub characters: Vec<CharacterExSkills>,
+    pub skills: BTreeMap<crate::ex_skills::Key, ExSkill>,
+    pub characters: BTreeMap<crate::characters::Key, CharacterExSkills>,
     /// Inventory IDs for Lv1 through Lv4, followed by the Max gem.
-    pub gem_items: [u16; 5],
+    pub gem_items: Vec<crate::items::Key>,
     #[serde(default)]
     pub foraging: FieldForaging,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldForaging {
-    pub pools: Vec<Vec<u16>>,
+    pub pools: BTreeMap<String, Vec<crate::items::Key>>,
     /// Choose a pool first, then an item within it, preserving category weights.
-    pub fields: BTreeMap<u32, Vec<usize>>,
+    pub fields: BTreeMap<crate::field::document::Key, Vec<String>>,
 }
 
 impl ExSkillData {
-    pub fn validate_rules(&self, items: usize) -> Result<()> {
+    pub fn validate_rules(&self, items: &super::MenuItems) -> Result<()> {
         ensure!(
             self.foraging
                 .pools
-                .iter()
-                .all(|pool| !pool.is_empty()
-                    && pool.iter().all(|&id| id > 0 && usize::from(id) < items))
+                .values()
+                .all(|pool| !pool.is_empty() && pool.iter().all(|key| items.contains_key(key)))
                 && self
                     .foraging
                     .fields
@@ -256,50 +267,38 @@ impl ExSkillData {
                     .all(|choices| !choices.is_empty()
                         && choices
                             .iter()
-                            .all(|&index| index < self.foraging.pools.len())),
+                            .all(|key| self.foraging.pools.contains_key(key))),
             "invalid field foraging pools"
         );
         ensure!(
             !self.skills.is_empty()
-                && !self.skills.contains_key(&0)
-                && self.characters.len() == 9
-                && self
-                    .gem_items
-                    .iter()
-                    .all(|&id| id > 0 && usize::from(id) < items)
-                && self.gem_items.into_iter().collect::<BTreeSet<_>>().len() == 5,
-            "invalid EX skill catalog"
+                && self.gem_items.len() == 5
+                && self.gem_items.iter().all(|key| items.contains_key(key))
+                && self.gem_items.iter().collect::<BTreeSet<_>>().len() == 5,
+            "invalid EX gem catalogue"
         );
-        for (&id, skill) in &self.skills {
+        for (key, skill) in &self.skills {
             ensure!(
-                skill.stat_bonuses.iter().all(|b| b.percent > 0)
+                skill.stat_bonuses.iter().all(|bonus| bonus.percent > 0)
                     && skill.save_point_tp_cost.is_none_or(|cost| cost > 0),
-                "invalid EX skill {id}"
+                "invalid EX skill {key}"
             );
         }
-        for (character, data) in self.characters.iter().enumerate() {
-            let allowed: BTreeSet<_> = data.levels.iter().flatten().copied().collect();
+        for (owner, choices) in &self.characters {
+            let allowed: BTreeSet<_> = choices.levels.iter().flatten().collect();
             ensure!(
-                allowed.len() == 16
-                    && allowed
-                        .iter()
-                        .all(|id| self.skills.get(id).is_some_and(|s| s.tendency.is_some()))
-                    && data.compounds.len() <= usize::from(u8::MAX) + 1,
-                "invalid EX skill choices for character {character}"
+                allowed.len() == 16 && allowed.iter().all(|key| self.skills.contains_key(*key)),
+                "invalid EX choices for {owner}"
             );
-            for compound in &data.compounds {
-                ensure!(
-                    self.skills
-                        .get(&compound.skill)
-                        .is_some_and(|s| s.tendency.is_none())
-                        && (2..=4).contains(&compound.required.len())
-                        && compound.required.iter().all(|id| allowed.contains(id))
-                        && compound.required.iter().collect::<BTreeSet<_>>().len()
-                            == compound.required.len(),
-                    "invalid compound EX skill {} for character {character}",
-                    compound.skill
-                );
-            }
+            ensure!(
+                choices
+                    .compounds
+                    .iter()
+                    .all(|(key, recipe)| self.skills.contains_key(key)
+                        && !recipe.required.is_empty()
+                        && recipe.required.iter().all(|key| allowed.contains(key))),
+                "invalid EX compound for {owner}"
+            );
         }
         Ok(())
     }

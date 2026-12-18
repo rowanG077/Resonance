@@ -1,17 +1,3 @@
-//! Named Defense System components and exact GLB attachment joints.
-use super::*;
-use crate::library::Mappings;
-
-pub type DefenseSystem = defense::Definition<String>;
-
-impl DefenseSystem {
-    pub fn from_definition(value: defense::Definition, names: &Mappings) -> Result<Self> {
-        value.map_enemies(|id| Ok(names.target(id.into())?.into()))
-    }
-
-    pub fn prepare(self, names: &Mappings) -> Result<defense::Definition> {
-        let result = self.map_enemies(|name| Ok(u8::try_from(names.id(&name)?)?))?;
-        result.validate()?;
-        Ok(result)
-    }
-}
+//! The controller owns typed enemy and sound references; native slots are an adapter.
+pub type DefenseSystem =
+    crate::battle_defense_system::Definition<crate::battle_enemy::document::Key, crate::sound::Key>;

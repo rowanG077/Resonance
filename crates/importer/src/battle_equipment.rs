@@ -1,17 +1,17 @@
 //! Physical equipment directly from the native battle weapon archive.
+use crate::battle_trails::{self, Family, Owner};
+use crate::output::{self, clip};
 use crate::{
     battle_party_model, character_models, compression, dol, field_core, rel::Rel, world_gpl,
     world_motion, world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    CullFace, SceneClip,
+    CullFace,
     animation::Skeleton,
     battle_model::{
         AttachmentAnimation, AttachmentTextureAnimation, TrailMaterial, TrailTexture,
-        document::{
-            Equipment, EquipmentKind, Model, TrailDefinition, TrailStyle, WeaponDefinition,
-        },
+        document::{Model, TrailDefinition, TrailStyle, WeaponDefinition},
     },
     model_preview::PreviewPart,
 };
@@ -30,35 +30,40 @@ fn sections(bytes: &[u8]) -> Result<Vec<Option<&[u8]>>> {
         (1..=16).contains(&count),
         "invalid equipment section count {count}"
     );
-    let offsets = (0..count)
-        .map(|i| Ok(dol::u32(bytes, 4 + i * 4)? as usize))
-        .collect::<Result<Vec<_>>>()?;
-    offsets
-        .iter()
-        .map(|&start| {
-            if start == 0 {
-                return Ok(None);
-            }
-            ensure!(
-                start >= 4 + count * 4,
-                "equipment section overlaps directory"
-            );
-            let end = offsets
-                .iter()
-                .copied()
-                .filter(|&other| other > start)
-                .min()
-                .unwrap_or(bytes.len());
-            Ok(Some(
-                bytes
-                    .get(start..end)
-                    .context("equipment section exceeds package")?,
-            ))
-        })
+    (0..count)
+        .map(|index| crate::native_archive::member(bytes, index, count))
         .collect()
 }
 
-fn material(bytes: &[u8]) -> Result<TrailMaterial> {
+/// Shields may contain a single part directory directly. Multi-part weapons
+/// wrap those same directories in an outer directory.
+fn package_parts(package: &[u8]) -> Result<Vec<Option<&[u8]>>> {
+    let directory = sections(package).context("equipment package directory")?;
+    Ok(
+        if directory
+            .first()
+            .copied()
+            .flatten()
+            .is_some_and(|part| sections(part).is_ok())
+        {
+            directory
+        } else {
+            vec![Some(package)]
+        },
+    )
+}
+
+pub(crate) fn material_metadata(package: &[u8], part: u8) -> Result<&[u8]> {
+    let layers = package_parts(package)?;
+    let layer = layers
+        .get(usize::from(part))
+        .copied()
+        .flatten()
+        .context("missing trail weapon part")?;
+    sections(layer)?[0].context("missing trail weapon metadata")
+}
+
+pub(crate) fn material(bytes: &[u8]) -> Result<TrailMaterial> {
     let bytes = bytes.get(..0x1c).context("short equipment metadata")?;
     ensure!(bytes[0x0f] <= 1, "unsupported equipment trail blend");
     Ok(TrailMaterial {
@@ -101,17 +106,9 @@ pub(crate) fn trail(glb: &[u8], metadata: &[u8]) -> Result<Option<TrailDefinitio
         .iter()
         .map(|name| name.clone().context("equipment trail marker is absent"))
         .collect::<Result<Vec<_>>>()?;
-    let native = material(metadata)?;
-    let palette: BTreeMap<String, TrailMaterial> =
-        serde_json::from_str(include_str!("battle-trail-materials.json"))?;
-    let style = palette
-        .into_iter()
-        .find(|(_, candidate)| *candidate == native)
-        .map(|(name, _)| TrailStyle::Named(name))
-        .unwrap_or(TrailStyle::Inline(native));
     Ok(Some(TrailDefinition {
         joints,
-        material: style,
+        material: TrailStyle::Inline(material(metadata)?),
     }))
 }
 
@@ -182,24 +179,21 @@ pub(crate) fn texture_animation(bytes: &[u8]) -> Result<Option<AttachmentAnimati
     Ok((!animation.is_empty()).then_some(animation))
 }
 
-fn clip(path: String, slot: u16) -> SceneClip {
-    SceneClip {
-        motion: path,
-        joints: Default::default(),
-        resource_slot: slot,
-        duration_seconds: 0.,
-        animation_resource: None,
-        pose_chains: Vec::new(),
-    }
-}
-
-fn native_package(root: &Path, slot: usize) -> Result<Vec<u8>> {
+pub(crate) fn native_package(root: &Path, item: u16) -> Result<Vec<u8>> {
+    let slot = match item {
+        135..=273 => usize::from(item - 135),
+        356..=366 => usize::from(item - 217),
+        529 | 531 | 532 => usize::from(item - 379),
+        _ => anyhow::bail!("item has no named native weapon or shield"),
+    };
     let files = root.join("disc1/files");
     let module = Rel::read(fs::read(files.join("US_r_Top2Btl.rel"))?)?;
     let directory = module.slice(5, 0x6e8, 158 * 4)?;
     let start = dol::u32(directory, slot * 4)? as usize;
     let end = directory[(slot + 1) * 4..]
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| dol::u32(row, 0))
         .find(|value| !matches!(value, Ok(0)))
         .context("equipment archive has no range end")?? as usize;
@@ -227,28 +221,22 @@ fn equipment_name(item: u16) -> Result<String> {
 }
 
 fn convert(root: &Path, item: u16) -> Result<BTreeMap<String, Vec<u8>>> {
-    let (slot, kind) = match item {
-        135..=273 => (usize::from(item - 135), EquipmentKind::Weapon),
-        356..=366 => (usize::from(item - 217), EquipmentKind::Shield),
-        529 | 531 | 532 => (usize::from(item - 379), EquipmentKind::Weapon),
-        _ => anyhow::bail!("item has no named native weapon or shield"),
-    };
     let name = equipment_name(item)?;
     let base = format!("meshes/equipment/{name}");
     let owner_bank = (175..=189)
         .contains(&item)
         .then(|| battle_party_model::motion_bank(root, 3, 0))
         .transpose()?;
-    let package = native_package(root, slot)?;
-    let (weapon, mut files) = convert_package(&package, &base, owner_bank.as_deref(), Some(item))?;
+    let package = native_package(root, item)?;
+    let (weapon, mut files) = convert_package(
+        &package,
+        &base,
+        owner_bank.as_deref(),
+        (Family::Equipment, item),
+    )?;
     files.insert(
-        format!("{base}/equipment.json"),
-        resonance_asset_writer::json::encode(&Equipment {
-            kind,
-            parts: weapon.parts,
-            trails: weapon.trails,
-            uv_animation: weapon.uv_animation,
-        })?,
+        format!("{base}/equipment.jsonc"),
+        resonance_asset_writer::json::encode(&weapon)?,
     );
     Ok(files)
 }
@@ -259,27 +247,15 @@ pub(crate) fn convert_package(
     package: &[u8],
     base: &str,
     owner_bank: Option<&[u8]>,
-    item: Option<u16>,
+    owner: Owner,
 ) -> Result<(WeaponDefinition, BTreeMap<String, Vec<u8>>)> {
-    let directory = sections(&package).context("equipment package directory")?;
-    // Multi-part weapons wrap part directories in an outer directory. Simple
-    // shields and several weapons use the first directory as the part itself.
-    let packages = if directory
-        .first()
-        .and_then(Option::as_ref)
-        .is_some_and(|part| sections(part).is_ok())
-    {
-        directory
-    } else {
-        vec![Some(package)]
-    };
     let mut files = BTreeMap::new();
     let mut parts = BTreeMap::new();
     let mut trails = BTreeMap::new();
     let mut uv_animation = BTreeMap::new();
     let mut decoded =
         BTreeMap::<Vec<u8>, (Model, Option<TrailDefinition>, Option<AttachmentAnimation>)>::new();
-    for (index, package) in packages.into_iter().enumerate() {
+    for (index, package) in package_parts(package)?.into_iter().enumerate() {
         let Some(package) = package else { continue };
         let (model, ribbon, animation) = if let Some(existing) = decoded.get(package) {
             existing.clone()
@@ -358,31 +334,12 @@ pub(crate) fn convert_package(
                     let bindings = world_gpl::animation_bindings(source)?;
                     if bindings.iter().any(|(_, name)| name.starts_with("AB_ROOT")) {
                         scene.prepare_bones(&glb)?;
-                        let json_len = u32::from_le_bytes(
-                            glb.get(12..16).context("short equipment GLB")?.try_into()?,
-                        ) as usize;
-                        let gltf: serde_json::Value = serde_json::from_slice(
-                            glb.get(20..20 + json_len)
-                                .context("short equipment GLB JSON")?,
-                        )?;
-                        let native_names = bindings
-                            .into_iter()
-                            .map(|(_, name)| name)
-                            .collect::<Vec<_>>();
-                        scene.secondary_motion = character_models::character_dynamics::bind(
-                            "",
-                            &gltf,
-                            &native_names,
-                            &scene.bone_names,
-                        )?;
+                        scene.secondary_motion =
+                            character_models::dynamics("", &glb, &bindings, &scene.bone_names)?;
                     }
                 }
-                if !outline && !additive && !matches!(item, Some(179 | 186)) {
-                    for material in &mut scene.materials {
-                        if material.color.is_none() && material.multiply.is_none() {
-                            material.blend = false;
-                        }
-                    }
+                if !outline && !additive && !matches!(owner, (Family::Equipment, 179 | 186)) {
+                    world_gpl::opaque_untextured(&mut scene);
                 }
                 if outline || additive {
                     let span =
@@ -403,14 +360,14 @@ pub(crate) fn convert_package(
                 }
                 if additive {
                     independent_layers.insert(scene.resource);
-                } else if !outline && !matches!(item, Some(205..=218 | 258..=273)) {
+                } else if !outline && !matches!(owner, (Family::Equipment, 205..=218 | 258..=273)) {
                     // Stock cards and greaves use their attack effects without a carried ribbon.
                     ribbon = trail(&glb, metadata)?;
                 }
                 if outline {
                     scene.clips = primary_clips.clone();
                     // One World's outline uses Northern Lights' motion binding.
-                    if item == Some(187) {
+                    if owner == (Family::Equipment, 187) {
                         ensure!(index == 0 && layer == 1, "unexpected One World outline");
                         for clip in &mut scene.clips {
                             clip.motion = format!(
@@ -427,7 +384,7 @@ pub(crate) fn convert_package(
                             additive || owner_bank.is_none(),
                             "owner-linked equipment also has local motion"
                         );
-                        let motion = battle_party_model::expanded_motion(native)?;
+                        let motion = world_motion::expand(native)?;
                         let bindings = world_gpl::animation_bindings(source)?;
                         let path = format!(
                             "{base}/part-{index}-layer-{}-animation-0.glb",
@@ -437,7 +394,7 @@ pub(crate) fn convert_package(
                             path.clone(),
                             world_motion::encode_bound(&motion, &glb, &bindings)?,
                         );
-                        scene.clips.push(clip(path, 0));
+                        scene.clips.push(clip(path, 0, None));
                         scene.autoplay = true;
                     }
                     if !additive {
@@ -449,10 +406,10 @@ pub(crate) fn convert_package(
                                 else {
                                     continue;
                                 };
-                                let motion = battle_party_model::expanded_motion(native)?;
+                                let motion = world_motion::expand(native)?;
                                 let slot = u16::try_from(member - 2)?;
                                 // Thunderbolt has the same bound motions as Northern Lights.
-                                let path = if item == Some(180) {
+                                let path = if owner == (Family::Equipment, 180) {
                                     ensure!(
                                         index == 0 && layer == 0,
                                         "unexpected Thunderbolt part"
@@ -469,7 +426,7 @@ pub(crate) fn convert_package(
                                     );
                                     path
                                 };
-                                scene.clips.push(clip(path, slot));
+                                scene.clips.push(clip(path, slot, None));
                             }
                         }
                         primary_clips = scene.clips.clone();
@@ -498,7 +455,7 @@ pub(crate) fn convert_package(
         };
         let slot = u8::try_from(index)?;
         parts.insert(slot, model);
-        if let Some(ribbon) = ribbon {
+        if let Some(ribbon) = battle_trails::assign(owner, slot, ribbon)? {
             trails.insert(slot, ribbon);
         }
         if let Some(animation) = animation {
@@ -548,42 +505,32 @@ pub(crate) fn convert_package(
     ))
 }
 
-pub fn cook_battle_equipment(root: &Path, library: &Path, item: u16) -> Result<()> {
+pub fn cook(root: &Path, library: &Path, item: u16) -> Result<()> {
     let files = if item == 528 {
-        let source = library.join("meshes/equipment/blue-shield/equipment.json");
-        let mut shield: Equipment =
-            serde_json::from_slice(&fs::read(&source).with_context(|| {
-                format!(
-                    "cook Blue Shield before its carried prop: {}",
-                    source.display()
-                )
-            })?)?;
-        ensure!(
-            shield.kind == EquipmentKind::Shield,
-            "Blue Shield prop has no shield owner"
-        );
-        shield.kind = EquipmentKind::Weapon;
+        let shield: WeaponDefinition =
+            crate::authoring::read_json(library, "meshes/equipment/blue-shield/equipment.jsonc")
+                .context("cook Blue Shield before its explicitly shared carried prop")?;
         BTreeMap::from([(
-            "meshes/equipment/blue-shield-prop/equipment.json".into(),
+            "meshes/equipment/blue-shield-prop/equipment.jsonc".into(),
             resonance_asset_writer::json::encode(&shield)?,
         )])
     } else {
         convert(root, item)?
     };
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    output::write_files(library, files)
 }
 
 /// Publish the native equipment lookup without cooking any model or texture.
-pub fn cook_battle_equipment_mappings(root: &Path, library: &Path) -> Result<Vec<u16>> {
+pub(crate) fn source_bindings(
+    root: &Path,
+) -> Result<BTreeMap<u32, Option<resonance_content::battle_model::document::EquipmentKey>>> {
     let files = root.join("disc1/files");
     let module = Rel::read(fs::read(files.join("US_r_Top2Btl.rel"))?)?;
     let directory = module.slice(5, 0x6e8, 158 * 4)?;
     let offsets = directory
-        .chunks_exact(4)
+        .as_chunks::<4>()
+        .0
+        .iter()
         .map(|row| Ok(dol::u32(row, 0)? as usize))
         .collect::<Result<Vec<_>>>()?;
     let archive_len = usize::try_from(fs::metadata(files.join("BTL/BTLwepon.dat"))?.len())?;
@@ -594,13 +541,13 @@ pub fn cook_battle_equipment_mappings(root: &Path, library: &Path) -> Result<Vec
     let exe = fs::read(root.join("disc1/sys/main.dol"))?;
     let mut entries = BTreeMap::new();
     let mut names = BTreeSet::new();
-    for slot in 0..156_usize {
-        let present = slot == 0 || offsets[slot] != 0;
+    for (slot, &offset) in offsets[..156].iter().enumerate() {
+        let present = slot == 0 || offset != 0;
         if !present {
             continue;
         }
         ensure!(
-            offsets[slot] < archive_len,
+            offset < archive_len,
             "equipment slot {slot} exceeds archive"
         );
         let item = u16::try_from(if slot < 139 {
@@ -643,10 +590,18 @@ pub fn cook_battle_equipment_mappings(root: &Path, library: &Path) -> Result<Vec
         entries.len() == 179 && names.len() == 154,
         "incomplete equipment catalogue"
     );
-    let path = library.join("meshes/equipment/mappings.json");
-    crate::output::json(&path, &entries)?;
     entries
         .into_iter()
-        .filter_map(|(id, name)| name.map(|_| u16::try_from(id).map_err(Into::into)))
+        .map(|(id, name)| {
+            Ok((
+                id,
+                name.map(|name| {
+                    resonance_content::battle_model::document::EquipmentKey::new(format!(
+                        "meshes/equipment/{name}"
+                    ))
+                })
+                .transpose()?,
+            ))
+        })
         .collect()
 }

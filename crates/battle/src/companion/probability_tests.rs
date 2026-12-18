@@ -60,12 +60,12 @@ fn combo_probability_gate_preserves_short_circuit_draw_order() -> Result<()> {
             .companion
             .as_mut()
             .unwrap();
-        definition.character = if throwing {
+        definition.character = Some(if throwing {
             crate::Character::Colette
         } else {
             crate::Character::Lloyd
-        };
-        definition.limits[6].tp_reserve_percent = 30;
+        });
+        definition.limits[5].tp_reserve_percent = 30;
         let mut battle = prepared.finish()?;
         battle.runtime[2].combo.normal_links = links;
         let mut random = crate::Random::new(seed);

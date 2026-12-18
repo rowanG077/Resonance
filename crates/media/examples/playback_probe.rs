@@ -13,6 +13,10 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let root = PathBuf::from(args.next().unwrap_or_else(|| "local/all-assets".into()));
     let library = resonance_content::library::Library::open(&root, &[])?;
+    let bindings = library.document::<resonance_content::resources::NativeBindings<
+        resonance_content::movie::Definition,
+    >>(resonance_content::movie::BINDINGS)?;
+    let movies = [bindings.target(0)?.clone(), bindings.target(1)?.clone()];
     let seconds: f64 = args.next().unwrap_or_else(|| "640".into()).parse()?;
     let budget = Duration::try_from_secs_f64(seconds)?;
     let stall: u64 = args.next().unwrap_or_else(|| "200".into()).parse()?;
@@ -43,7 +47,7 @@ fn main() -> Result<()> {
     let mut rounds = 0;
     while !remaining().is_zero() {
         let id = rounds % 2;
-        let decoder = MovieDecoder::load(&mut library.snapshot(), id)?;
+        let decoder = MovieDecoder::load(&mut library.snapshot(), &movies[id as usize])?;
         let lookahead = decoder.format().video_lookahead();
         let stream = MovieStream::start(decoder, VecDeque::new(), SOURCE_RATE)?;
         let pcm = stream.audio();

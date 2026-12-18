@@ -3,6 +3,7 @@ use super::{MenuAction, Transition, TransitionStatus, fade_description};
 use anyhow::{Result, ensure};
 use resonance_content::menu_data::{MenuData, StrategyPreset};
 use resonance_events::party::Party;
+use symphonia_constants::ServiceCue;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -72,7 +73,7 @@ pub struct NameEditor {
 /// Outcome of a Strategy page update.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Visit {
-    pub cue: Option<u16>,
+    pub cue: Option<ServiceCue>,
     pub changed: bool,
     pub closed: bool,
 }
@@ -87,11 +88,13 @@ pub struct Page<'a> {
 }
 impl<'a> Page<'a> {
     fn member_index(self) -> usize {
-        usize::from(self.party.formation[self.state.character] - 1)
+        self.party
+            .member_index(&self.party.formation[self.state.character])
+            .expect("selected strategy member")
     }
     pub fn description(self) -> Option<[usize; 2]> {
         let option = if self.state.focus.options() {
-            *self.options().get(self.state.option)?
+            self.option_indices().nth(self.state.option)?
         } else if self.state.focus.setting() {
             usize::from(self.choices(self.member_index())[self.state.group])
         } else {
@@ -106,28 +109,30 @@ impl<'a> Page<'a> {
         }
     }
     pub fn choices(self, member: usize) -> [u8; 3] {
+        let member = &self.party.members[member];
         if self.state.focus.preset() {
-            self.party.strategy_presets.as_ref().map_or(
-                self.data.strategy.presets[self.state.preset][member],
-                |presets| presets[self.state.preset].members[member],
+            self.party.strategy_presets.as_ref().map_or_else(
+                || self.data.strategy.presets[self.state.preset][&member.character],
+                |presets| presets[self.state.preset].members[&member.character],
             )
         } else {
-            self.party.members[member].strategy
+            member.strategy
         }
     }
     pub fn options(self) -> Vec<usize> {
-        let member = self.member_index();
+        self.option_indices().collect()
+    }
+    pub fn option_indices(self) -> impl Iterator<Item = usize> + 'a {
+        let character = &self.party.formation[self.state.character];
         self.data.strategy.groups[self.state.group]
             .iter()
             .enumerate()
-            .filter_map(|(index, row)| (row.characters & (1 << member) != 0).then_some(index))
-            .collect()
+            .filter_map(move |(index, row)| row.characters.contains(character).then_some(index))
     }
     pub fn character_name(self, member: usize) -> &'a str {
         self.party.members[member]
-            .name
-            .as_deref()
-            .unwrap_or(&self.data.initial_names[member])
+            .display_name(self.data)
+            .expect("prepared character name")
     }
 }
 
@@ -150,8 +155,10 @@ impl Strategy {
     pub fn step(&mut self, input: Input, party: &mut Party, data: &MenuData) -> Result<Visit> {
         ensure!(
             (1..=8).contains(&party.formation.len())
-                && party.members.len() == 9
-                && party.formation.iter().all(|&id| (1..=9).contains(&id))
+                && party
+                    .formation
+                    .iter()
+                    .all(|key| party.member(key).is_some())
                 && self.character < party.formation.len()
                 && self.first <= self.character
                 && self.group < 3
@@ -219,7 +226,7 @@ impl Strategy {
         party: &mut Party,
         data: &MenuData,
         changed: &mut bool,
-    ) -> Result<Option<u16>> {
+    ) -> Result<Option<ServiceCue>> {
         use Focus::*;
         let focus = self.focus;
         let action = input;
@@ -244,12 +251,12 @@ impl Strategy {
                 PresetOptions => PresetSetting,
                 Rename => unreachable!(),
             };
-            return Ok(Some(3));
+            return Ok(Some(ServiceCue::Cancel));
         }
         if focus == Presets {
             if action == Some(MenuAction::Confirm) {
                 self.focus = PresetCharacter;
-                return Ok(Some(2));
+                return Ok(Some(ServiceCue::Confirm));
             }
             if action == Some(MenuAction::Alternate) {
                 self.rename = NameEditor {
@@ -257,7 +264,7 @@ impl Strategy {
                     ..Default::default()
                 };
                 self.focus = Rename;
-                return Ok(Some(1));
+                return Ok(Some(ServiceCue::Navigate));
             }
             if action == Some(MenuAction::Menu) {
                 let defaults = data.strategy_presets()?;
@@ -266,7 +273,7 @@ impl Strategy {
                     .get_or_insert_with(|| defaults.clone())[self.preset];
                 *changed = *target != defaults[self.preset];
                 *target = defaults[self.preset].clone();
-                return Ok(Some(2));
+                return Ok(Some(ServiceCue::Confirm));
             }
             if action == Some(MenuAction::Left) || action == Some(MenuAction::Right) {
                 let old = self.preset;
@@ -275,7 +282,7 @@ impl Strategy {
                 } else {
                     (old + 1).min(2)
                 };
-                return Ok((old != self.preset).then_some(1));
+                return Ok((old != self.preset).then_some(ServiceCue::Navigate));
             }
         } else if focus.character() {
             if action == Some(MenuAction::Confirm) || action == Some(MenuAction::Right) {
@@ -285,36 +292,37 @@ impl Strategy {
                     Setting
                 };
                 self.group = 0;
-                return Ok(Some(2));
+                return Ok(Some(ServiceCue::Confirm));
             }
             if action == Some(MenuAction::Alternate) && focus == Character {
                 self.focus = Presets;
                 self.preset_closing = false;
                 self.preset = 0;
-                return Ok(Some(2));
+                return Ok(Some(ServiceCue::Confirm));
             }
         } else if focus.setting() && action == Some(MenuAction::Confirm) {
             let page = self.page(party, data);
             let current = usize::from(page.choices(page.member_index())[self.group]);
-            self.option = page
-                .options()
-                .iter()
-                .position(|id| *id == current)
+            let option = page
+                .option_indices()
+                .position(|id| id == current)
                 .unwrap_or(0);
+            self.option = option;
             self.focus = if focus.preset() {
                 PresetOptions
             } else {
                 Options
             };
-            return Ok(Some(2));
+            return Ok(Some(ServiceCue::Confirm));
         } else if focus.options() {
-            let options = self.page(party, data).options();
+            let page = self.page(party, data);
             if action == Some(MenuAction::Confirm) {
-                let option = *options
-                    .get(self.option)
+                let option = page
+                    .option_indices()
+                    .nth(self.option)
                     .ok_or_else(|| anyhow::anyhow!("invalid Strategy option"))?
                     as u8;
-                let member = self.page(party, data).member_index();
+                let member = page.member_index();
                 if focus.preset() && party.strategy_presets.is_none() {
                     party.strategy_presets = Some(data.strategy_presets()?);
                 }
@@ -332,15 +340,15 @@ impl Strategy {
                 } else {
                     Setting
                 };
-                return Ok(Some(2));
+                return Ok(Some(ServiceCue::Confirm));
             }
             let old = self.option;
             if action == Some(MenuAction::Up) {
                 self.option = old.saturating_sub(1);
             } else if action == Some(MenuAction::Down) {
-                self.option = (old + 1).min(options.len().saturating_sub(1));
+                self.option = (old + 1).min(page.option_indices().count().saturating_sub(1));
             }
-            return Ok((old != self.option).then_some(1));
+            return Ok((old != self.option).then_some(ServiceCue::Navigate));
         }
         if (action == Some(MenuAction::Up) || action == Some(MenuAction::Down))
             && (focus.character() || focus.setting())
@@ -362,13 +370,13 @@ impl Strategy {
                 .min(self.character)
                 .max(self.character.saturating_sub(3));
             self.scroll = (self.first as i8 - first as i8).signum();
-            return Ok((old != next).then_some(1));
+            return Ok((old != next).then_some(ServiceCue::Navigate));
         }
         if focus.character() {
             let shift = super::party::page_shift(action, party.formation.len(), self.first);
             self.first = self.first.saturating_add_signed(shift);
             self.character = self.character.saturating_add_signed(shift);
-            return Ok((shift != 0).then_some(38));
+            return Ok((shift != 0).then_some(ServiceCue::Page));
         }
         Ok(None)
     }
@@ -379,14 +387,14 @@ impl Strategy {
         party: &mut Party,
         data: &MenuData,
         changed: &mut bool,
-    ) -> Result<Option<u16>> {
+    ) -> Result<Option<ServiceCue>> {
         let original = self.page(party, data).presets()?[self.preset].name.clone();
         let edit = &mut self.rename;
         let action = input;
         if action == Some(MenuAction::Cancel) {
             edit.column = 10;
             edit.row = 7;
-            return Ok(Some(3));
+            return Ok(Some(ServiceCue::Cancel));
         }
         if action == Some(MenuAction::Confirm) {
             if edit.column < 10 {
@@ -403,22 +411,22 @@ impl Strategy {
                 }
                 edit.value.insert(edit.position, c);
                 edit.position = (edit.position + 1).min(6);
-                return Ok(Some(2));
+                return Ok(Some(ServiceCue::Confirm));
             }
             return Ok(match edit.row {
                 3 if edit.position < edit.value.len() && edit.position < 6 => {
                     edit.position += 1;
-                    Some(1)
+                    Some(ServiceCue::Navigate)
                 }
                 4 if edit.position > 0 => {
                     edit.position -= 1;
-                    Some(1)
+                    Some(ServiceCue::Navigate)
                 }
                 5 if edit.position < edit.value.len() => {
                     edit.value.remove(edit.position);
-                    Some(1)
+                    Some(ServiceCue::Navigate)
                 }
-                6 if edit.value.is_empty() => Some(4),
+                6 if edit.value.is_empty() => Some(ServiceCue::Error),
                 6 => {
                     if party.strategy_presets.is_none() {
                         party.strategy_presets = Some(data.strategy_presets()?);
@@ -427,16 +435,16 @@ impl Strategy {
                     *changed = target.name != edit.value;
                     target.name = edit.value.clone();
                     self.focus = Focus::Presets;
-                    Some(2)
+                    Some(ServiceCue::Confirm)
                 }
                 7 => {
                     self.focus = Focus::Presets;
-                    Some(3)
+                    Some(ServiceCue::Cancel)
                 }
                 8 => {
                     edit.value = original;
                     edit.position = edit.position.min(edit.value.len().saturating_sub(1));
-                    Some(2)
+                    Some(ServiceCue::Confirm)
                 }
                 _ => None,
             });
@@ -455,7 +463,7 @@ impl Strategy {
             Some(MenuAction::NextPosition | MenuAction::NextTab) => {
                 return Ok(if edit.position < edit.value.len() && edit.position < 6 {
                     edit.position += 1;
-                    Some(38)
+                    Some(ServiceCue::Page)
                 } else {
                     None
                 });
@@ -463,21 +471,21 @@ impl Strategy {
             Some(MenuAction::PreviousPosition | MenuAction::PreviousTab) => {
                 return Ok(if edit.position > 0 {
                     edit.position -= 1;
-                    Some(38)
+                    Some(ServiceCue::Page)
                 } else {
                     None
                 });
             }
             _ if action == Some(MenuAction::Details) => {
                 edit.mode = (edit.mode + 1) % 3;
-                return Ok((edit.mode == 0).then_some(1));
+                return Ok((edit.mode == 0).then_some(ServiceCue::Navigate));
             }
             _ => return Ok(None),
         }
         if edit.column == 10 {
             edit.row = edit.row.max(3);
         }
-        Ok(Some(1))
+        Ok(Some(ServiceCue::Navigate))
     }
 }
 
@@ -499,7 +507,7 @@ impl super::Menu {
         self.strategy_page().options()
     }
 
-    pub(super) fn step_strategy(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_strategy(&mut self, input: Input) -> Option<ServiceCue> {
         let result = self.strategy.step(
             input,
             &mut self.checkpoint.as_mut()?.progress_mut().party,
@@ -514,11 +522,11 @@ impl super::Menu {
                 if visit.closed {
                     self.return_to_main();
                 }
-                visit.cue.map(|cue| cue as i16)
+                visit.cue
             }
             Err(error) => {
                 self.notice = Some(error.to_string());
-                Some(4)
+                Some(ServiceCue::Error)
             }
         }
     }

@@ -253,3 +253,37 @@ ids! {
         DarkArcher = 250 => "dark-archer-0250",
     }
 }
+
+ids! {
+    /// Callback selector at byte 8 of the enemy policy section. Values are
+    /// shared by multiple monster packages. No original package selects 14.
+    pub enum EnemyPolicyId: u8 {
+        Common = 0,
+        ConvictAndBacura = 1,
+        SwordDancer = 2,
+        Botta = 3,
+        DefenseSystem = 4,
+        Volt = 5,
+        Assassin = 6,
+        Kilia = 7,
+        Convict226 = 8,
+        Vidarr = 9,
+        Celsius = 10,
+        WingedDragon = 11,
+        Gnome = 12,
+        Guardians = 13,
+        KratosDuel = 15,
+        Meredy = 16,
+        Plantix = 17,
+        Seles = 18,
+        YggdrasillRetreat = 19,
+        SharedBossOpening = 20,
+        YggdrasillFinal = 21,
+        Zelos = 22,
+        MithosFirst = 23,
+        Abyssion = 24,
+        SharedScheduler = 25,
+        MithosFinal = 26,
+        Kuchinawa = 27,
+    }
+}

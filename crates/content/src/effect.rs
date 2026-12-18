@@ -9,7 +9,7 @@ mod frame_cycle;
 pub mod sprite;
 
 /// Eye atlas frames at the fixed update rate, including the open-eye rest.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(transparent)]
 pub struct BlinkCycle {
     #[serde(with = "frame_cycle")]
@@ -31,7 +31,7 @@ impl BlinkCycle {
 pub type OverlayArt = crate::physical_scene::TextureCatalogue;
 
 /// A textured leaf tumbling in world space, with wind expressed per gameplay tick.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FlutterRecipe<Image = String> {
     pub texture: Image,
     pub uv: [f32; 4],
@@ -63,15 +63,13 @@ impl<Image: AsRef<str>> FlutterRecipe<Image> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct FieldEffects<Image = String> {
     pub emote_texture: Image,
     pub status_texture: Image,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub flashback_mask: Option<Image>,
+    pub flashback_mask: Image,
     #[serde(with = "sprite::named")]
     pub sprites: BTreeMap<u16, SpriteRecipe<Image>>,
-    #[serde(default)]
     pub palette: Vec<[u8; 4]>,
     pub refraction: RefractionRecipe<Image>,
     pub air_refraction: SpriteRecipe<Image>,
@@ -79,15 +77,73 @@ pub struct FieldEffects<Image = String> {
     pub mouth_cycle: Vec<u8>,
     pub rising_light_destination: [f32; 3],
 }
+/// Independent field billboard artwork and motion. The existing native
+/// controllers keep their original selectors. New sprites use catalogue-local
+/// draw handles, never written to scripts, bindings or saves.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Particle {
+    pub sprite: SpriteRecipe,
+    #[serde(default)]
+    pub gravity: f32,
+    #[serde(default)]
+    pub spin: f32,
+    #[serde(default)]
+    pub growth: f32,
+}
+impl crate::resources::Resource for Particle {
+    const FAMILY: &'static str = "particle";
+    const ROOT: &'static str = "effects";
+    const ENTRY: &'static str = "particle.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        self.sprite.validate()?;
+        ensure!(
+            [self.gravity, self.spin, self.growth]
+                .into_iter()
+                .all(f32::is_finite),
+            "invalid particle motion"
+        );
+        Ok(())
+    }
+}
+impl Particle {
+    pub fn handle(index: usize) -> Result<u16> {
+        u16::try_from(index)?
+            .checked_add(0x8000)
+            .ok_or_else(|| anyhow::anyhow!("too many field particles"))
+    }
+}
+impl FieldEffects {
+    pub fn include_particles(&mut self, files: &crate::prepared::Files) -> Result<()> {
+        let Some(library) = files.library() else {
+            return Ok(());
+        };
+        for (index, (key, recipe)) in library.catalogue::<Particle>()?.iter().enumerate() {
+            if files.contains_key(&key.entry_path()) {
+                files.read(&recipe.sprite.texture)?;
+                let handle = Particle::handle(index)?;
+                ensure!(
+                    self.sprites.insert(handle, recipe.sprite.clone()).is_none(),
+                    "duplicate particle draw handle for {key}"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
 pub const SMOKE_UPDATES: u32 = 56;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SpriteFrame {
     pub uv: [f32; 4],
     pub ticks: u16,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
 pub struct SpriteRecipe<Image = String> {
     pub texture: Image,
     pub uv: [f32; 4],
@@ -142,13 +198,13 @@ impl<Image: AsRef<str>> SpriteRecipe<Image> {
         Ok(())
     }
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct RefractionRecipe<Image = String> {
     pub sprite: SpriteRecipe<Image>,
     /// Signed displacements in authored scene texels.
     pub displacement: [f32; 2],
 }
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VerticalAnchor {
     #[default]
@@ -157,7 +213,7 @@ pub enum VerticalAnchor {
     Top,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Sprite {
     pub offset: [f32; 3],
     pub size: [f32; 2],
@@ -173,15 +229,18 @@ fn opaque() -> u8 {
 }
 impl<Image: AsRef<str>> FieldEffects<Image> {
     pub fn references(&self) -> impl Iterator<Item = &str> {
-        [self.emote_texture.as_ref(), self.status_texture.as_ref()]
-            .into_iter()
-            .chain(self.flashback_mask.as_ref().map(AsRef::as_ref))
-            .chain(
-                self.sprites
-                    .values()
-                    .chain([&self.refraction.sprite, &self.air_refraction])
-                    .map(|sprite| sprite.texture.as_ref()),
-            )
+        [
+            self.emote_texture.as_ref(),
+            self.status_texture.as_ref(),
+            self.flashback_mask.as_ref(),
+        ]
+        .into_iter()
+        .chain(
+            self.sprites
+                .values()
+                .chain([&self.refraction.sprite, &self.air_refraction])
+                .map(|sprite| sprite.texture.as_ref()),
+        )
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -197,9 +256,7 @@ impl<Image: AsRef<str>> FieldEffects<Image> {
         );
         crate::validate_asset_path(self.emote_texture.as_ref())?;
         crate::validate_asset_path(self.status_texture.as_ref())?;
-        if let Some(path) = &self.flashback_mask {
-            crate::validate_asset_path(path.as_ref())?;
-        }
+        crate::validate_asset_path(self.flashback_mask.as_ref())?;
         for sprite in self
             .sprites
             .values()

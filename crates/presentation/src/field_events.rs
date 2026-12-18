@@ -3,10 +3,7 @@
 use super::{field_audio::validation::Playback, new_game};
 use anyhow::{Context as ContextExt, Result, ensure};
 use resonance_content::{
-    effect::FieldEffects,
-    field::FieldAssets,
-    font::{BitmapFont, DialogueArt},
-    prepared::Files,
+    effect::FieldEffects, field::FieldAssets, font::DialogueArt, prepared::Files,
 };
 use resonance_events::input::{Button, Buttons};
 use resonance_events::{PersistentState, party::Party};
@@ -19,6 +16,8 @@ use std::{
     fs,
     path::Path,
 };
+use symphonia_constants::{GlobalId, PartyCharacterId, StoryStage};
+use symphonia_script::scenario::known_global_address;
 
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 enum Target {
@@ -31,21 +30,37 @@ enum Target {
 const EVENT_LIMIT: u32 = (600 * UPDATE_RATE_NUMERATOR / UPDATE_RATE_DENOMINATOR) as u32;
 const STALL_LIMIT: u32 = (30 * UPDATE_RATE_NUMERATOR / UPDATE_RATE_DENOMINATOR) as u32;
 
-pub fn check_field_events(root: &Path, map: u32, story: i32, output: &Path) -> Result<()> {
-    let package = new_game::FieldPackage::prepare(root, map, &mut Default::default(), || false)?;
+pub fn check_field_events(
+    root: &Path,
+    key: &resonance_content::field::document::Key,
+    story: i32,
+    output: &Path,
+) -> Result<()> {
+    let package = new_game::FieldPackage::prepare(root, key, &mut Default::default(), || false)?;
     let files = package.files.clone();
-    let mappings: resonance_content::library::Mappings =
-        files.json(resonance_content::library::FIELDS)?;
-    let entry = mappings.resolve(resonance_content::library::FIELDS, map, Some("field.json"))?;
-    let definition: resonance_content::field::document::Definition = files.json(&entry)?;
+    let definition = files.resource(key)?;
+    let library = files
+        .library()
+        .context("field probe requires a content namespace")?;
+    let initial_party: &[_] = if story >= StoryStage::ColetteFirstTempleEscortStarted.raw() as i32 {
+        &[
+            PartyCharacterId::Lloyd,
+            PartyCharacterId::Colette,
+            PartyCharacterId::Genis,
+        ]
+    } else {
+        &[PartyCharacterId::Lloyd]
+    };
+    let formation = initial_party
+        .iter()
+        .map(|&id| library.native_key::<resonance_content::characters::Entry>(id.into()))
+        .collect::<Result<Vec<_>>>()?;
     let effects: FieldEffects = files
         .json::<resonance_content::field::settings::Settings>(&package.assets.effects)?
         .effects;
     effects.validate()?;
     let data = &package.data;
-    let art: DialogueArt = files.json("ui/dialogue.json")?;
-    let font: BitmapFont = files.json(&art.font)?;
-    let available_fields = new_game::available_fields(root)?;
+    let (_, font) = DialogueArt::select(library, |path| files.read(path))?;
     // Registry probes need a valid floor point even for rooms whose authored
     // entrances have not yet been captured by a navigation replay.
     let floor = package
@@ -63,25 +78,26 @@ pub fn check_field_events(root: &Path, map: u32, story: i32, output: &Path) -> R
     let position = std::array::from_fn(|axis| floor.iter().map(|p| p[axis]).sum::<f32>() / 3.);
     let new = |checkpoint: Option<&FieldCheckpoint>| -> Result<(FieldSession, Playback)> {
         let mut field = if let Some(checkpoint) = checkpoint {
-            package.restore(checkpoint, available_fields.clone())?.0
+            package
+                .restore(checkpoint, package.files.catalogue()?.clone())?
+                .0
         } else {
             let mut party = Party::new(data, Default::default())?;
-            party.formation = if story >= 2000 {
-                vec![1, 2, 3]
-            } else {
-                vec![1]
-            };
+            party.formation = formation.clone();
+            party.restore_field_leader();
             let mut persistent = PersistentState {
                 party: Some(party),
                 ..Default::default()
             };
-            persistent
-                .memory
-                .write(0x40, symphonia_script::Width::S32, story)?;
+            persistent.memory.write(
+                known_global_address(GlobalId::Story),
+                symphonia_script::Width::S32,
+                story,
+            )?;
             let mut field = package.enter(FieldEntry {
                 persistent,
                 position,
-                available_fields: available_fields.clone(),
+                available_fields: package.files.catalogue()?.clone(),
                 ..Default::default()
             })?;
             package.queue_entry(&mut field, resonance_game::field::EntryKind::Arrival);
@@ -96,7 +112,7 @@ pub fn check_field_events(root: &Path, map: u32, story: i32, output: &Path) -> R
             }
             field.step(FieldInput::default())?;
         }
-        anyhow::bail!("field {map} story {story} initialization stalled")
+        anyhow::bail!("field {key} story {story} initialization stalled")
     };
     let mut targets = VecDeque::from([Target::Entry]);
     let mut checkpoint = None;
@@ -198,7 +214,7 @@ pub fn check_field_events(root: &Path, map: u32, story: i32, output: &Path) -> R
                         menus.insert(format!("{:?}", menu.page));
                     }
                     if let Some(shop) = &field.shop {
-                        shops.insert(shop.id);
+                        shops.insert(shop.id.clone());
                     }
                     let in_menu = field.menu_is_open();
                     let dialogue_ready = field.dialogue.values().any(|page| {
@@ -335,8 +351,8 @@ pub fn check_field_events(root: &Path, map: u32, story: i32, output: &Path) -> R
     fs::write(
         output,
         serde_json::to_vec_pretty(
-            &serde_json::json!({"map":map,"story":story,"branches":reports,"failures":failures,
-        "field":entry,"audio":definition.audio,
+            &serde_json::json!({"field":key,"story":story,"branches":reports,"failures":failures,
+        "definition":key.entry_path(),"audio":definition.audio,
         "budgets":{"event_updates":EVENT_LIMIT,"stalled_updates":STALL_LIMIT},
         "dialogue_policy":"Wait for complete text and voice before confirming; enumerate every choice; cancel menus through normal input.",
         "scope":"All entry choices, then active actors/triggers from the default completed entry and their discovered choices. Real field initialization, native services, dialogue glyphs, emitted effect recipes/textures and PCM synthesis against the captured named content. Registry invocation; does not establish natural navigation, destination entry or image/audio equivalence."}),

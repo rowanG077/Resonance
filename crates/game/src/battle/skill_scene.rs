@@ -1,9 +1,10 @@
 //! Stored skill artwork joins the ordinary effect and model resource preparation.
 use anyhow::{Context, Result};
 use resonance_content::battle_scene;
+use symphonia_constants::BattleSkillId;
 
 pub(crate) fn contains(catalogue: u16) -> bool {
-    matches!(catalogue, 51 | 228)
+    BattleSkillId::try_from(catalogue).is_ok()
 }
 
 /// Falcon's Crest keeps its artwork on the same elapsed schedule as its prepared attack.
@@ -13,7 +14,7 @@ pub(crate) fn falcon(
     model: &resonance_battle::ModelDefinition,
 ) -> Result<()> {
     use resonance_battle::{AttackEvent, AttackOrigin, EffectAppearance, SpellCamera, StageTint};
-    const CATALOGUE: u16 = 228;
+    const CATALOGUE: u16 = BattleSkillId::FalconsCrest.raw();
     const SWORD_APPEARS: u16 = 25;
     const SWORD_RESTORES: u16 = 304;
     const EFFECT_HOLD_START: u16 = 141;
@@ -25,12 +26,13 @@ pub(crate) fn falcon(
         .skill_scenes
         .get(&CATALOGUE)
         .context("Falcon's Crest has no prepared scene")?
+        .bank
         .clone();
     bank.members = vec![1, 2];
     resources.prepared.effect(bank.clone())?;
     let weapons = resources
         .skill_weapons
-        .get(&(resonance_battle::Character::Lloyd, CATALOGUE))
+        .get(&(resources.party_owner()?.clone(), CATALOGUE))
         .context("Falcon's Crest has no prepared sword")?
         .clone();
     let effect = |member| EffectAppearance {

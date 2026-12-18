@@ -2,6 +2,7 @@ use super::*;
 use resonance_content::menu_data::{
     SYNOPSIS_COUNT, SYNOPSIS_LIST_ROWS, SYNOPSIS_TEXT_ROWS, SynopsisEntry,
 };
+use symphonia_constants::ServiceCue;
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
 pub struct Synopsis {
@@ -19,7 +20,7 @@ pub struct Synopsis {
 impl Menu {
     pub fn synopsis_data(&self) -> anyhow::Result<&menu_data::SynopsisData> {
         self.synopsis_data
-            .as_ref()
+            .as_deref()
             .context("synopsis page has not been prepared")
     }
 
@@ -48,11 +49,7 @@ impl Menu {
             .synopsis_records()
             .get(self.synopsis.row)
             .context("missing synopsis selection")?;
-        let entry = self
-            .synopsis_data()?
-            .entries
-            .get(usize::from(id))
-            .context("missing synopsis entry")?;
+        let entry = self.synopsis_data()?.record(id)?;
         let record = self
             .checkpoint
             .as_ref()
@@ -60,7 +57,7 @@ impl Menu {
             .context("missing synopsis event record")?;
         Ok((entry, record))
     }
-    pub(super) fn step_synopsis(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_synopsis(&mut self, input: Input) -> Option<ServiceCue> {
         use MenuAction::*;
         for scroll in [
             &mut self.synopsis.list_scroll,
@@ -92,23 +89,23 @@ impl Menu {
                 self.synopsis.transition.page_closing = true;
                 self.select_main(Page::Synopsis);
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if input == Some(Confirm) && !self.synopsis.reading {
             let (entry, record) = match self.synopsis_entry() {
                 Ok(entry) => entry,
                 Err(error) => {
                     self.report_failure("Synopsis is unavailable", error);
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 }
             };
             if entry.lines(record.value).is_empty() {
-                return Some(4);
+                return Some(ServiceCue::Error);
             }
             self.synopsis.reading = true;
             self.synopsis.text_opacity = 0;
             self.synopsis.line = 0;
-            return Some(2);
+            return Some(ServiceCue::Confirm);
         }
         let page = matches!(input, Some(PageUp | PageDown | PreviousTab | NextTab));
         let up = matches!(input, Some(Up | PageUp | PreviousTab));
@@ -121,7 +118,7 @@ impl Menu {
                 Ok(entry) => entry,
                 Err(error) => {
                     self.report_failure("Synopsis is unavailable", error);
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 }
             };
             let count = entry.lines(record.value).len();
@@ -138,7 +135,11 @@ impl Menu {
                 self.synopsis.text_scroll =
                     (self.synopsis.line as isize - old as isize).signum() as i8;
             }
-            return (old != self.synopsis.line).then_some(if page { 38 } else { 1 });
+            return (old != self.synopsis.line).then_some(if page {
+                ServiceCue::Page
+            } else {
+                ServiceCue::Navigate
+            });
         }
         let count = self.synopsis_records().len();
         let old = self.synopsis.row;
@@ -165,30 +166,32 @@ impl Menu {
                 .max(state.row.saturating_sub(SYNOPSIS_LIST_ROWS - 1));
             state.list_scroll = (state.first as isize - first as isize).signum() as i8;
         }
-        (old != state.row).then_some(if page { 38 } else { 1 })
+        (old != state.row).then_some(if page {
+            ServiceCue::Page
+        } else {
+            ServiceCue::Navigate
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu_fixture as source;
 
     #[test]
     fn page_keys_and_shoulders_page_both_synopsis_views() -> anyhow::Result<()> {
-        let checkpoint = serde_json::from_value(serde_json::json!({
-            "map_id": 330, "position": [0, 0, 0], "heading": 0, "played_ticks": 0,
-            "progress": {
-                "script_globals": [], "event_flags": [], "random_state": 0, "tick": 0,
-                "gameplay_random": resonance_events::GameplayRandom::default(),
-                "event_records": {},
-                "party": {
-                    "battles": resonance_events::party::BattleStatistics::default(),
-                    "members": [], "formation": [], "items": {}, "found_items": [],
-                    "recent_items": [], "gald": 0, "spent_gald": 0,
-                    "settings": resonance_events::party::Settings::default()
-                }
-            }
-        }))?;
+        let (session, _, party) = source::fixture();
+        let checkpoint = crate::field::FieldCheckpoint {
+            allow_incomplete_scripts: false,
+            field: session.initial.start_field.clone(),
+            new_game_plus: false,
+            position: [0.; 3],
+            heading: 0.,
+            camera: None,
+            progress: resonance_events::SavedProgress::new(party),
+            played_ticks: 0,
+        };
         let mut menu = Menu::new(Page::Synopsis, Some(Checkpoint::Field(checkpoint)), false);
         for id in 0..25 {
             menu.checkpoint
@@ -201,39 +204,66 @@ mod tests {
                     serde_json::from_value(serde_json::json!({"value": 1, "extra": 0, "tick": 0}))?,
                 );
         }
-        menu.synopsis_data = Some(menu_data::SynopsisData {
-            entries: (0..25)
-                .map(|_| SynopsisEntry {
+        menu.synopsis_data = Some(Arc::new(menu_data::SynopsisData {
+            mappings: resonance_content::library::Mappings::new(
+                (0..SYNOPSIS_COUNT as u32)
+                    .map(|id| (id, "opening".into()))
+                    .collect(),
+            )?,
+            entries: [(
+                "opening".into(),
+                SynopsisEntry {
                     heading: "Heading".into(),
                     title: "Title".into(),
                     location: None,
                     text: vec![resonance_content::menu_data::SynopsisLine(vec![]); 28],
                     updates: Default::default(),
-                })
-                .collect(),
-            months: Default::default(),
-        });
+                },
+            )]
+            .into(),
+            months: menu_data::SYNOPSIS_MONTHS
+                .map(|month| (month.into(), month.into()))
+                .into(),
+        }));
         for (up, down) in [
             (MenuAction::PageUp, MenuAction::PageDown),
             (MenuAction::PreviousTab, MenuAction::NextTab),
         ] {
             menu.synopsis = Synopsis::default();
             menu.synopsis.row = 2;
-            assert_eq!(menu.step_synopsis(Some(down)), Some(38));
+            assert_eq!(
+                menu.step_synopsis(Some(down)),
+                Some(symphonia_constants::ServiceCue::Page)
+            );
             assert_eq!((menu.synopsis.row, menu.synopsis.first), (14, 12));
-            assert_eq!(menu.step_synopsis(Some(down)), Some(38));
+            assert_eq!(
+                menu.step_synopsis(Some(down)),
+                Some(symphonia_constants::ServiceCue::Page)
+            );
             assert_eq!((menu.synopsis.row, menu.synopsis.first), (24, 24));
             assert_eq!(menu.step_synopsis(Some(down)), None);
-            assert_eq!(menu.step_synopsis(Some(up)), Some(38));
+            assert_eq!(
+                menu.step_synopsis(Some(up)),
+                Some(symphonia_constants::ServiceCue::Page)
+            );
             assert_eq!((menu.synopsis.row, menu.synopsis.first), (12, 12));
             menu.synopsis.reading = true;
             menu.synopsis.text_opacity = 255;
-            assert_eq!(menu.step_synopsis(Some(down)), Some(38));
+            assert_eq!(
+                menu.step_synopsis(Some(down)),
+                Some(symphonia_constants::ServiceCue::Page)
+            );
             assert_eq!(menu.synopsis.line, 13);
-            assert_eq!(menu.step_synopsis(Some(down)), Some(38));
+            assert_eq!(
+                menu.step_synopsis(Some(down)),
+                Some(symphonia_constants::ServiceCue::Page)
+            );
             assert_eq!(menu.synopsis.line, 26);
             assert_eq!(menu.step_synopsis(Some(down)), None);
-            assert_eq!(menu.step_synopsis(Some(up)), Some(38));
+            assert_eq!(
+                menu.step_synopsis(Some(up)),
+                Some(symphonia_constants::ServiceCue::Page)
+            );
             assert_eq!(menu.synopsis.line, 13);
             assert_eq!(menu.synopsis.text_scroll, 0);
         }

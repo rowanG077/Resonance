@@ -180,6 +180,8 @@ pub(crate) struct BattleResources {
     pub(crate) grade_rank: crate::Difficulty,
     pub(crate) arena_boundary: bool,
     pub(crate) actions: ActionDefinitions,
+    pub(crate) elemental_variants:
+        std::collections::BTreeMap<(crate::TechniqueId, crate::Element), crate::TechniqueId>,
 }
 
 impl PreparedBattle {
@@ -447,6 +449,7 @@ impl PreparedBattle {
                 unison_available: false,
                 arena_boundary: false,
                 actions,
+                elemental_variants: Default::default(),
             },
         })
     }
@@ -822,17 +825,11 @@ mod tests {
     fn automatic_special_guard_threat_is_targeted_and_policy_gated() {
         let mut battle = special_battle();
         battle.actors[0].control = Control::Auto;
-        battle.publish_special_guard_threat(
-            ActorId(1),
-            ActorId(0),
-            crate::CastingThreat {
-                // This is the enemy spell's catalogue, not the target's
-                // character-specific guard catalogue.
-                catalogue: TechniqueId(66),
-                offensive: true,
-                element: Some(crate::Element::Water),
-            },
-        );
+        let threat = crate::CastingThreat {
+            offensive: true,
+            element: Some(crate::Element::Water),
+        };
+        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
         assert_eq!(
             battle.runtime[0].special_guard_pending,
             Some(TechniqueId(34))
@@ -845,15 +842,7 @@ mod tests {
         battle.runtime[0].special_guard_pending = None;
         battle.runtime[1].special_guard_pending = None;
         battle.actors[0].equipment.affinities[1] = crate::Affinity::Resistant;
-        battle.publish_special_guard_threat(
-            ActorId(1),
-            ActorId(0),
-            crate::CastingThreat {
-                catalogue: TechniqueId(66),
-                offensive: true,
-                element: Some(crate::Element::Water),
-            },
-        );
+        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
         assert_eq!(battle.runtime[0].special_guard_pending, None);
 
         let mut battle = special_battle();
@@ -863,15 +852,7 @@ mod tests {
                 .set_technique_enabled(ActorId(0), crate::ActionKey(7), false)
                 .unwrap()
         );
-        battle.publish_special_guard_threat(
-            ActorId(1),
-            ActorId(0),
-            crate::CastingThreat {
-                catalogue: TechniqueId(66),
-                offensive: true,
-                element: Some(crate::Element::Water),
-            },
-        );
+        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
         assert_eq!(battle.runtime[0].special_guard_pending, None);
 
         let mut battle = special_battle();
@@ -886,27 +867,11 @@ mod tests {
                 &mut vec![],
             )
             .unwrap();
-        battle.publish_special_guard_threat(
-            ActorId(1),
-            ActorId(0),
-            crate::CastingThreat {
-                catalogue: TechniqueId(66),
-                offensive: true,
-                element: Some(crate::Element::Water),
-            },
-        );
+        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
         assert_eq!(battle.runtime[0].special_guard_pending, None);
 
         battle.interrupt_actor(ActorId(0), &mut vec![]);
-        battle.publish_special_guard_threat(
-            ActorId(1),
-            ActorId(0),
-            crate::CastingThreat {
-                catalogue: TechniqueId(66),
-                offensive: true,
-                element: Some(crate::Element::Water),
-            },
-        );
+        battle.publish_special_guard_threat(ActorId(1), ActorId(0), threat);
         assert_eq!(
             battle.runtime[0].special_guard_pending,
             Some(TechniqueId(34))

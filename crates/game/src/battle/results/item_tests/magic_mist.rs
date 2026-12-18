@@ -15,16 +15,28 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
         field,
         ..
     } = prepared_fixture_with_party(&[1, 2, 4], 0, &[], |party, session, _| {
-        party.members[0].equipment[3] = 0;
-        party.members[8].equipment[3] = MAGIC_MIST;
+        let lloyd = party
+            .member_index(&native_key::<CharacterEntry>(session, 1)?)
+            .map_err(anyhow::Error::msg)?;
+        let kratos = party
+            .member_index(&native_key::<CharacterEntry>(session, 9)?)
+            .map_err(anyhow::Error::msg)?;
+        party.members[lloyd].equipment[3] = None;
+        party.members[kratos].equipment[3] = Some(native_item(session, MAGIC_MIST)?);
         party
-            .change_item(session, ALL_DIVIDE, 1)
+            .change_item(session, &native_item(session, ALL_DIVIDE)?, 1)
             .map_err(anyhow::Error::msg)?;
         party
-            .change_item(session, MAGIC_MIST, 1)
+            .change_item(session, &native_item(session, MAGIC_MIST)?, 1)
             .map_err(anyhow::Error::msg)?;
         Ok(())
     })?;
+    let magic_mist = native_item(&candidate.session, MAGIC_MIST)?;
+    let all_divide = native_item_id(&candidate.session, ALL_DIVIDE)?;
+    let lloyd = candidate
+        .party
+        .member_index(&native_key::<CharacterEntry>(&candidate.session, 1)?)
+        .map_err(anyhow::Error::msg)?;
     enter_battle(&mut candidate, &mut battle)?;
     let user = candidate.setup.actors[0].0;
     release(
@@ -33,7 +45,7 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
         Release {
             user,
             target: user,
-            item: ALL_DIVIDE,
+            item: all_divide,
         },
     )?;
     assert!(battle.all_divide_active());
@@ -42,7 +54,7 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
 
     for equipped in [true, false, true] {
         let random = battle.random_state();
-        let committed_equipment = candidate.party.members[0].equipment;
+        let committed_equipment = candidate.party.members[lloyd].equipment.clone();
         let committed_inventory = candidate.party.items.clone();
         let (mut page, mut character) = candidate.begin_equipment(&mut battle, 0)?;
         for _ in 0..12 {
@@ -76,8 +88,12 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
             )?;
         }
         assert_eq!(
-            candidate.menu_party.as_ref().unwrap().members[0].equipment[3],
-            if equipped { MAGIC_MIST } else { 0 }
+            candidate.menu_party.as_ref().unwrap().members[lloyd].equipment[3],
+            if equipped {
+                Some(magic_mist.clone())
+            } else {
+                None
+            }
         );
         assert_eq!(
             candidate
@@ -85,12 +101,15 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
                 .as_ref()
                 .unwrap()
                 .items
-                .get(&MAGIC_MIST)
+                .get(&magic_mist)
                 .copied()
                 .unwrap_or(0),
             u8::from(!equipped)
         );
-        assert_eq!(candidate.party.members[0].equipment, committed_equipment);
+        assert_eq!(
+            candidate.party.members[lloyd].equipment,
+            committed_equipment
+        );
         assert_eq!(candidate.party.items, committed_inventory);
         assert!(candidate.menu_party.is_some());
         close_equipment(&mut candidate, &mut battle, &mut page, &mut character)?;
@@ -104,8 +123,8 @@ fn magic_mist_equipment_page_refresh_preserves_all_divide_and_rng() -> Result<()
     // Reserve gear cannot supply the bonus after the combatant unequips it.
     assert!(growth[1] > 0 && growth[0] > growth[1]);
     assert_eq!(growth[0], growth[2], "re-equipping must restore the bonus");
-    assert_eq!(field.members[0].equipment[3], 0);
-    assert_eq!(field.items[&MAGIC_MIST], 1);
+    assert_eq!(field.members[lloyd].equipment[3], None);
+    assert_eq!(field.items[&magic_mist], 1);
     assert!(battle.all_divide_active());
     assert!(!battle.is_diagnostic());
     Ok(())

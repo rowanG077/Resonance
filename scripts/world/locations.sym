@@ -2,33 +2,36 @@ script library;
 use std::world::WorldInteraction;
 use std::locations::WorldLocationId;
 use game::world;
+use game::native;
+use std::world::WorldId;
 use std::world::SylvarantMarkerId;
 use std::world::TetheAllaMarkerId;
 // World-event registry, from the cooked location catalogue.
 pub fn set_interaction(location: WorldLocationId, state: WorldInteraction) {
-    world::set_interaction(i32(location), i32(state));
+    world::set_interaction(native::world::location(i32(location)), i32(state));
 }
 pub fn sylvarant_model(location: WorldLocationId, model: SylvarantMarkerId) {
-    world::set_model(i32(location), i32(model));
+    world::set_model(native::world::location(i32(location)), native::world::marker_model(i32(WorldId::Sylvarant), i32(model)));
 }
 pub fn tethe_alla_model(location: WorldLocationId, model: TetheAllaMarkerId) {
-    world::set_model(i32(location), i32(model));
+    world::set_model(native::world::location(i32(location)), native::world::marker_model(i32(WorldId::TetheAlla), i32(model)));
 }
 pub fn hide(location: WorldLocationId) {
-    world::hide_marker(i32(location));
+    world::hide_marker(native::world::location(i32(location)));
 }
 pub fn unmodeled(location: WorldLocationId) {
-    world::unmodeled_marker(i32(location));
+    world::unmodeled_marker(native::world::location(i32(location)));
 }
 pub fn visited(location: WorldLocationId) -> bool {
-    return world::visited(i32(location));
+    return world::visited(native::world::location(i32(location)));
 }
 pub fn blocked(location: WorldLocationId) -> bool {
-    return world::blocked(i32(location));
+    return world::blocked(native::world::location(i32(location)));
 }
 // Contiguous catalogue ranges are converted only here, never in story rules.
 pub fn discoveries(first: WorldLocationId, last: WorldLocationId) {
-    for key in i32(first) .. i32(last) + 1 {
+    for selector in i32(first) .. i32(last) + 1 {
+        let key = native::world::location(selector);
         let available = !world::visited(key) && world::party_available(key);
         if available {
             world::set_interaction(key, i32(WorldInteraction::Active));
@@ -37,8 +40,8 @@ pub fn discoveries(first: WorldLocationId, last: WorldLocationId) {
         }
     }
 }
-pub fn record_range(key: i32, first: WorldLocationId, last: WorldLocationId) -> bool {
-    return key >= i32(first) && key <= i32(last);
+pub fn record_range(key: world::Location, first: WorldLocationId, last: WorldLocationId) -> bool {
+    return native::world::location_in_range(key, i32(first), i32(last));
 }
 pub fn refresh_guideposts() {
     for index in 0 .. world::guidepost_count() {

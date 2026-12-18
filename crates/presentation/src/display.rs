@@ -1,8 +1,11 @@
 //! Physical render sizes and a centered, authored UI coordinate system.
 use anyhow::{Result, ensure};
 use bevy::{
-    camera::{RenderTarget, ScalingMode},
+    camera::{RenderTarget, ScalingMode, visibility::RenderLayers},
+    core_pipeline::tonemapping::Tonemapping,
+    image::ImageSampler,
     prelude::*,
+    render::render_resource::{TextureFormat, TextureUsages},
     window::{
         EnabledButtons, Monitor, MonitorSelection, OnMonitor, PresentMode, PrimaryWindow,
         RawHandleWrapper, VideoModeSelection, WindowMode, WindowResizeConstraints,
@@ -335,11 +338,10 @@ pub(super) fn preview_preferences(
             display.confirmation = None;
         } else {
             let seconds = remaining.as_secs_f64().ceil() as u8;
-            if seconds != remaining_secs {
-                if let Focus::DisplayConfirmation { remaining_secs, .. } = &mut menu.customize.focus
-                {
-                    *remaining_secs = seconds;
-                }
+            if seconds != remaining_secs
+                && let Focus::DisplayConfirmation { remaining_secs, .. } = &mut menu.customize.focus
+            {
+                *remaining_secs = seconds;
             }
         }
     } else {
@@ -386,20 +388,38 @@ fn mode(
     })
 }
 
+type PrimaryWindows<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static mut Window,
+        Option<&'static OnMonitor>,
+        Option<&'static RawHandleWrapper>,
+    ),
+    With<PrimaryWindow>,
+>;
+
+#[derive(bevy::ecs::system::SystemParam)]
+pub(super) struct DisplayOutput<'w> {
+    display: ResMut<'w, Display>,
+    targets: Res<'w, Targets>,
+    images: ResMut<'w, Assets<Image>>,
+    outputs: ResMut<'w, Assets<crate::materials::TitleOutput>>,
+}
+
 /// Apply the current display preview or committed settings. Keeping handles stable
 /// lets every scene, movie and UI camera retain its target across a size change.
 pub(super) fn apply_preferences(
     preferences: Res<crate::config::Preferences>,
     mut applied: ResMut<InteractiveDisplay>,
     mut aa: ResMut<crate::anti_aliasing::AntiAliasingSettings>,
-    mut display: ResMut<Display>,
-    targets: Res<Targets>,
-    mut images: ResMut<Assets<Image>>,
-    mut outputs: ResMut<Assets<crate::materials::TitleOutput>>,
-    mut windows: Query<
-        (&mut Window, Option<&OnMonitor>, Option<&RawHandleWrapper>),
-        With<PrimaryWindow>,
-    >,
+    DisplayOutput {
+        mut display,
+        targets,
+        mut images,
+        mut outputs,
+    }: DisplayOutput,
+    mut windows: PrimaryWindows<'_, '_>,
     monitors: Query<&Monitor>,
     device: Option<Res<bevy::render::renderer::RenderDevice>>,
 ) {
@@ -499,6 +519,123 @@ pub(super) struct Targets {
     pub source: Handle<Image>,
     pub output: Option<Handle<Image>>,
 }
+impl Targets {
+    /// Scene art is combined in encoded color space, then converted once for display.
+    pub(super) fn new(images: &mut Assets<Image>, size: Resolution, offscreen: bool) -> Self {
+        let output = offscreen.then(|| {
+            let mut image = Image::new_target_texture(
+                size.width,
+                size.height,
+                TextureFormat::Bgra8UnormSrgb,
+                None,
+            );
+            image.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+            images.add(image)
+        });
+        let mut scene = Image::new_target_texture(
+            size.width,
+            size.scene_height(),
+            TextureFormat::Bgra8Unorm,
+            None,
+        );
+        scene.sampler = ImageSampler::linear();
+        scene.texture_descriptor.usage |= TextureUsages::COPY_SRC;
+        Self {
+            source: images.add(scene),
+            output,
+        }
+    }
+
+    fn projection() -> Projection {
+        Projection::Orthographic(OrthographicProjection {
+            scaling_mode: ScalingMode::Fixed {
+                width: WIDTH as f32,
+                height: HEIGHT as f32,
+            },
+            ..OrthographicProjection::default_2d()
+        })
+    }
+
+    pub(super) fn spawn_overlay(&self, commands: &mut Commands, order: isize) {
+        commands.spawn((
+            Camera2d,
+            Tonemapping::Linear,
+            Msaa::Off,
+            Camera {
+                order,
+                clear_color: ClearColorConfig::None,
+                ..default()
+            },
+            crate::FieldOverlayCamera,
+            crate::camera::overlay_alignment(),
+            RenderTarget::Image(self.source.clone().into()),
+            Self::projection(),
+        ));
+    }
+
+    pub(super) fn spawn_output(
+        &self,
+        commands: &mut Commands,
+        meshes: &mut Assets<Mesh>,
+        outputs: &mut Assets<crate::materials::TitleOutput>,
+        camera: Camera,
+    ) -> (Entity, Entity) {
+        let target = self
+            .output
+            .as_ref()
+            .map_or_else(RenderTarget::default, |image| {
+                RenderTarget::Image(image.clone().into())
+            });
+        commands.insert_resource(crate::Framebuffer(target.clone()));
+        let quad = commands
+            .spawn((
+                Mesh2d(meshes.add(Rectangle::new(WIDTH as f32, HEIGHT as f32))),
+                crate::MeshMaterial2d(outputs.add(crate::materials::TitleOutput {
+                    overlay: None,
+                    source: self.source.clone(),
+                    brightness: Vec4::new(1., 0., 0., 0.),
+                })),
+                RenderLayers::layer(2),
+            ))
+            .id();
+        let camera = commands
+            .spawn((
+                Camera2d,
+                Tonemapping::Linear,
+                Msaa::Off,
+                RenderLayers::layer(2),
+                camera,
+                target,
+                Self::projection(),
+            ))
+            .id();
+        (quad, camera)
+    }
+
+    pub(super) fn capture(
+        commands: &mut Commands,
+        images: &mut Assets<Image>,
+        meshes: &mut Assets<Mesh>,
+        outputs: &mut Assets<crate::materials::TitleOutput>,
+        size: Resolution,
+    ) -> (Handle<Image>, Entity) {
+        let targets = Self::new(images, size, true);
+        targets.spawn_overlay(commands, 0);
+        let (quad, _) = targets.spawn_output(
+            commands,
+            meshes,
+            outputs,
+            Camera {
+                order: 1,
+                ..default()
+            },
+        );
+        // The native renderer selects cameras by these targets, including offscreen.
+        let source = targets.source.clone();
+        commands.insert_resource(targets);
+        (source, quad)
+    }
+}
 #[derive(Component)]
 pub(super) struct OutputQuad;
 #[derive(Component)]
@@ -508,18 +645,24 @@ pub(super) struct OutputCamera;
 #[derive(Component)]
 pub(super) struct UiCamera;
 
+type DisplayCameras<'w, 's> = Query<
+    'w,
+    's,
+    (
+        &'static bevy::camera::RenderTarget,
+        &'static mut Projection,
+        Has<OutputCamera>,
+        Has<super::FieldCamera>,
+        Has<UiCamera>,
+    ),
+>;
+
 /// Reframe on startup and after a render-size change. Only the final window
 /// camera fits the compositor surface; previews retain their authored framing.
 pub(super) fn initialize(
     display: Res<Display>,
     targets: Option<Res<Targets>>,
-    mut cameras: Query<(
-        &bevy::camera::RenderTarget,
-        &mut Projection,
-        Has<OutputCamera>,
-        Has<super::FieldCamera>,
-        Has<UiCamera>,
-    )>,
+    mut cameras: DisplayCameras<'_, '_>,
     mut output: Query<&mut Transform, With<OutputQuad>>,
 ) {
     let desired = display.0;
@@ -727,41 +870,8 @@ mod tests {
     }
 
     fn customize_menu(settings: resonance_content::menu_data::CustomizeSettings) -> Menu {
-        use resonance_content::{menu_data::*, options};
-        let defaults = CustomizeSettings::default();
-        let data = CustomizeData {
-            options: options::OPTIONS
-                .iter()
-                .map(|name| CustomizeOption {
-                    name: (*name).into(),
-                    description: String::new(),
-                })
-                .collect(),
-            difficulties: options::DIFFICULTIES.map(String::from),
-            actions: options::ACTIONS.map(String::from),
-            color_groups: options::COLOR_GROUPS.map(String::from),
-            volume_channels: options::VOLUME_CHANNELS.map(String::from),
-            themes: std::array::from_fn(|_| defaults.colors.clone()),
-            defaults,
-            control_buttons: options::control_buttons(),
-            labels: [
-                "cancel",
-                "default",
-                "cancel_help",
-                "default_help",
-                "on",
-                "off",
-                "stereo",
-                "mono",
-                "color",
-                "volume",
-            ]
-            .map(|key| (key.into(), key.into()))
-            .into(),
-            confirmations: options::CONFIRMATIONS
-                .map(|key| (key.into(), key.into()))
-                .into(),
-        };
+        let data =
+            resonance_content::test_support::options(resonance_content::options::DIFFICULTIES);
         let mut menu = Menu::title_customize(settings, data).unwrap();
         menu.customize.transition = default();
         menu
@@ -851,28 +961,20 @@ mod tests {
     }
 
     #[test]
-    fn legacy_f1_config_load_preserves_keyboard_confirm_without_toggling_fullscreen() {
+    fn remapped_f1_config_load_preserves_keyboard_confirm_without_toggling_fullscreen() {
         use resonance_content::input::{PhysicalInput, StandardAction};
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("config.toml");
-        let mut legacy = resonance_content::menu_data::CustomizeSettings::default();
-        legacy
-            .keymap
-            .assign(StandardAction::Confirm, PhysicalInput::Key("F1".into()));
-        legacy
-            .keymap
-            .assign(StandardAction::Skit, PhysicalInput::Key("KeyJ".into()));
-        legacy
-            .keymap
-            .bindings
-            .truncate(StandardAction::Fullscreen as usize);
-        std::fs::write(&path, toml::to_string_pretty(&legacy).unwrap()).unwrap();
-        let loaded = crate::config::Preferences::load(path.clone()).unwrap();
-        let mut expected = legacy.clone();
+        let mut expected = resonance_content::menu_data::CustomizeSettings::default();
         expected
             .keymap
-            .bindings
-            .resize_with(StandardAction::ALL.len(), Vec::new);
+            .assign(StandardAction::Confirm, PhysicalInput::Key("F1".into()));
+        expected
+            .keymap
+            .assign(StandardAction::Skit, PhysicalInput::Key("KeyJ".into()));
+        expected.keymap.clear(StandardAction::Fullscreen).unwrap();
+        std::fs::write(&path, toml::to_string_pretty(&expected).unwrap()).unwrap();
+        let loaded = crate::config::Preferences::load(path.clone()).unwrap();
         assert_eq!(loaded.settings, expected);
         assert!(
             loaded

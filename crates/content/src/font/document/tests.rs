@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::fs;
 
 fn fixture() -> Value {
-    json!({"texture":"fonts/test.ktx2", "width":16, "height":8, "line_height":8,
+    json!({"texture":"fonts/test/atlas.ktx2", "width":16, "height":8, "line_height":8,
     "glyph_size":[4,8], "advance":4, "glyphs":[
         {"characters":["AB","😀"],"position":[0,0]},
         {"characters":"C","position":[4,0],"size":[2,8],"advance":3}
@@ -15,16 +15,16 @@ fn fixture() -> Value {
 fn font_groups_share_edits_without_alias_resolution_and_keep_explicit_coverage() -> Result<()> {
     let base = tempfile::tempdir()?;
     let modifications = tempfile::tempdir()?;
-    fs::create_dir(base.path().join("fonts"))?;
-    fs::create_dir(modifications.path().join("fonts"))?;
+    fs::create_dir_all(base.path().join("fonts/test"))?;
+    fs::create_dir_all(modifications.path().join("fonts/test"))?;
     fs::write(
-        base.path().join("content.json"),
+        base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(&json!({
             "game":"tales-of-symphonia", "version":crate::library::VERSION
         }))?,
     )?;
-    fs::write(base.path().join("fonts/test.ktx2"), b"captured atlas")?;
-    let path = "fonts/test.json";
+    fs::write(base.path().join("fonts/test/atlas.ktx2"), b"captured atlas")?;
+    let path = "fonts/test/font.jsonc";
     fs::write(base.path().join(path), serde_json::to_vec(&fixture())?)?;
     fs::copy(base.path().join(path), modifications.path().join(path))?;
     let library = Library::open(
@@ -58,7 +58,14 @@ fn font_groups_share_edits_without_alias_resolution_and_keep_explicit_coverage()
         modifications.path().join(path),
         serde_json::to_vec(&edited)?,
     )?;
-    let current = crate::preparation::font(&mut library.snapshot(), path)?;
+    let refreshed = Library::open(
+        base.path(),
+        &[Mod {
+            name: "font".into(),
+            root: modifications.path().into(),
+        }],
+    )?;
+    let current = crate::preparation::font(&mut refreshed.snapshot(), path)?;
     assert_eq!(
         current.glyphs[&'A'],
         Glyph {
@@ -72,6 +79,10 @@ fn font_groups_share_edits_without_alias_resolution_and_keep_explicit_coverage()
     assert_eq!(current.glyphs[&'C'], original.glyphs[&'C']);
     assert_eq!(
         crate::preparation::font(&mut retained, path)?.glyphs,
+        original.glyphs
+    );
+    assert_eq!(
+        crate::preparation::font(&mut library.snapshot(), path)?.glyphs,
         original.glyphs
     );
     let reloaded: BitmapFont = serde_json::from_value(serde_json::to_value(&current)?)?;

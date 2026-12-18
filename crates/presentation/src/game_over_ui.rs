@@ -84,6 +84,10 @@ impl Artwork {
     ) -> Result<MenuOverlay> {
         MenuOverlay::load_with(
             |path| Ok(self.data.files.read(path)?.to_vec()),
+            self.data
+                .files
+                .library()
+                .context("game-over menu needs a captured library")?,
             server,
             materials,
             self.data.files.diagnostics(),
@@ -248,7 +252,9 @@ mod tests {
                 assert!(
                     batch
                         .positions
-                        .chunks_exact(4)
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
                         .all(|quad| (quad[1][0] - quad[0][0] - 17.).abs() < 0.001)
                 );
                 assert_eq!(batch.colors[0], [64. / 255., 64. / 255., 64. / 255., 1.]);

@@ -4,14 +4,22 @@ use crate::battle::results::PreparedGroup;
 use resonance_battle::{Control, Sound};
 use resonance_content::battle_victory::{Condition, RandomGate, SelectionRule};
 
+fn owner(role: Character) -> resonance_content::characters::Key {
+    crate::battle::rewards::tests::key(role as u16)
+}
+fn formation(id: u16) -> resonance_content::battle_rules::FormationKey {
+    crate::battle::rewards::tests::key(id)
+}
+
 fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context<'a> {
     Context {
-        leader: characters[0],
-        formation: 1,
+        leader: owner(characters[0]),
+        formation: formation(1),
         party: characters
             .iter()
             .map(|&character| Participant {
-                character,
+                character: owner(character),
+                native_role: Some(character),
                 available: true,
                 dead: false,
                 hp_percent: 100,
@@ -37,14 +45,14 @@ fn context<'a>(characters: &[Character], groups: &'a [PreparedGroup]) -> Context
 fn group(id: u8, participants: &[Character], condition: Condition) -> PreparedGroup {
     PreparedGroup {
         id: VictoryGroupId(id),
-        leader: participants[0],
-        participants: participants.to_vec(),
+        leader: owner(participants[0]),
+        participants: participants.iter().copied().map(owner).collect(),
         required_leader: None,
         condition,
         // Synthetic rules preserve these tests' established odds and ordering.
         selection: match id {
             46 | 47 => SelectionRule::Encounter {
-                formations: vec![31],
+                formations: vec![formation(31)],
                 priority: u8::from(id == 46),
             },
             _ => SelectionRule::Ordinary {
@@ -81,7 +89,7 @@ fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
     };
     let groups = [ordinary];
     let mut state = context(&[Lloyd], &groups);
-    state.formation = 31;
+    state.formation = formation(31);
     let mut draws = [0, 128].into_iter();
     assert_eq!(
         select(&state, || draws.next().unwrap()),
@@ -92,11 +100,11 @@ fn dialogue_identity_does_not_override_declared_formation_or_random_gate() {
     let mut forced = group(15, &[Lloyd, Colette], Condition::Always);
     forced.selection = SelectionRule::Encounter {
         priority: 0,
-        formations: vec![900],
+        formations: vec![formation(900)],
     };
     let groups = [forced];
     let mut state = context(&[Lloyd, Colette], &groups);
-    state.formation = 900;
+    state.formation = formation(900);
     state.colette = ColetteState::Silent;
     state.party[1].dead = true;
     state.party[1].available = false;
@@ -238,7 +246,7 @@ fn encounter_exchange_uses_prepared_roster_priority_without_random_draws() {
         group(47, &[Lloyd, Kratos], Condition::Always),
     ];
     let mut context = context(&[Lloyd, Kratos], &groups);
-    context.formation = 31;
+    context.formation = formation(31);
     context.party[1].dead = true;
     context.party[1].available = false;
     assert_eq!(

@@ -20,23 +20,23 @@ fn zero_offset(value: &[f32; 2]) -> bool {
     value.map(f32::to_bits) == [0; 2]
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
-enum Timeline {
+pub(crate) enum Timeline {
     One(Segment),
     Many(Vec<Segment>),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(untagged)]
-enum Segment {
+pub(crate) enum Segment {
     Offset([f32; 2]),
     Motion(Motion),
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-enum Motion {
+pub(crate) enum Motion {
     Hold {
         ticks: u32,
         #[serde(default, skip_serializing_if = "zero_offset")]
@@ -185,7 +185,8 @@ fn whole(offsets: &[[f32; 2]]) -> Option<Motion> {
         .iter()
         .take_while(|&&value| equal(value, origin))
         .count();
-    if offsets.len() % interval != 0 || offsets.iter().flatten().any(|&value| value < 0.) {
+    if !offsets.len().is_multiple_of(interval) || offsets.iter().flatten().any(|&value| value < 0.)
+    {
         return None;
     }
     let mut grid = [1; 2];
@@ -286,7 +287,7 @@ pub(crate) fn serialize<S: Serializer>(
 pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<[f32; 2]>, D::Error> {
-    let sequence = Timeline::deserialize(deserializer)?;
+    let sequence = Wire::deserialize(deserializer)?;
     let segments = match sequence {
         Timeline::One(segment) => vec![segment],
         Timeline::Many(segments) => segments,
@@ -317,6 +318,8 @@ pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
     })();
     result.map_err(serde::de::Error::custom)
 }
+
+pub(crate) type Wire = Timeline;
 
 #[cfg(test)]
 mod tests;

@@ -26,7 +26,9 @@ fn main() -> Result<()> {
             println!("  {note:?}");
             for (pc, words) in bank
                 .object(ObjectKind::Macro, note.macro_id)?
-                .chunks_exact(8)
+                .as_chunks::<8>()
+                .0
+                .iter()
                 .enumerate()
             {
                 println!(

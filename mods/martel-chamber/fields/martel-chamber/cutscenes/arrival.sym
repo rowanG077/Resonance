@@ -1,0 +1,129 @@
+// Tower of Mana 0369, sub_09A4 and events 2801, 2802, 2803 and 2805.
+// Slots 08A4..08B0 hold the cast. 08B4 and 08B8 select the actors who
+// arrive together. Tower of Salvation 0150 event 400 uses the same
+// motion for the field leader alone.
+pub task prepare_arrivals() {
+    for (memory::i32[0x08BC] = 0; memory::i32[0x08BC] < memory::i32[0x08A0]; memory::i32[0x08BC]++) {
+        memory::i32[0x08C0] = memory::i32[0x08A4][memory::i32[0x08BC]];
+        result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::Radius, 0);
+        result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::Opacity, 0);
+        result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::ScaleX, 0);
+        result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::ScaleY, 0);
+        result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::ScaleZ, 300);
+        result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::CullingFlag0, 1);
+    }
+    native::configure_camera_parameters(0, 0, 0, 0, 0, 0, 1, 1);
+    native::yield_command(scenario::WaitCondition::Camera, 0);
+    native::configure_camera_parameters(0, 0, 0, 0, 0, 0, 11, 11);
+    return;
+}
+
+pub task materialize() {
+    for (memory::i32[0x08BC] = memory::i32[0x08B4]; memory::i32[0x08BC] <= memory::i32[0x08B8]; memory::i32[0x08BC]++) {
+        native::play_sound_simple(effects::EffectId::MagicalFade, 0);
+    }
+    for (memory::i32[0x08C4] = 0; memory::i32[0x08C4] <= 30; memory::i32[0x08C4]++) {
+        for (memory::i32[0x08BC] = memory::i32[0x08B4]; memory::i32[0x08BC] <= memory::i32[0x08B8]; memory::i32[0x08BC]++) {
+            memory::i32[0x08C0] = memory::i32[0x08A4][memory::i32[0x08BC]];
+            result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::Radius, memory::i32[0x08C4] * 14 / 10);
+            result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::Opacity, memory::i32[0x08C4] * 2);
+            result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::ScaleX, memory::i32[0x08C4] * 100 / 30);
+            result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::ScaleY, memory::i32[0x08C4] * 100 / 30);
+            result = native::set_actor_property(memory::i32[0x08C0], scenario::ActorProperty::ScaleZ, 300 - memory::i32[0x08C4] * 200 / 30);
+        }
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    for (memory::i32[0x08C4] = 0; memory::i32[0x08C4] < 50; memory::i32[0x08C4]++) {
+        for (memory::i32[0x08BC] = memory::i32[0x08B4]; memory::i32[0x08BC] <= memory::i32[0x08B8]; memory::i32[0x08BC]++) {
+            result = native::set_actor_property(memory::i32[0x08A4][memory::i32[0x08BC]], scenario::ActorProperty::Opacity, 58 + memory::i32[0x08C4] * 4);
+        }
+        native::yield_command(scenario::WaitCondition::Ticks, 1);
+    }
+    for (memory::i32[0x08BC] = memory::i32[0x08B4]; memory::i32[0x08BC] <= memory::i32[0x08B8]; memory::i32[0x08BC]++) {
+        result = native::set_actor_property(memory::i32[0x08A4][memory::i32[0x08BC]], scenario::ActorProperty::Opacity, 255);
+    }
+    return;
+}
+
+pub task receive_leader() {
+    call exploration_camera;
+    memory::i32[0x08A0] = 1;
+    memory::i32[0x08A4][0] = scenario::ActorSelector::Controlled;
+    call prepare_arrivals;
+    native::yield_command(scenario::WaitCondition::Ticks, 30);
+    native::set_transition_mode(scenario::TransitionMode::FadeFromBlack, 20);
+    native::yield_command(scenario::WaitCondition::Ticks, 20);
+    memory::i32[0x08B4] = 0;
+    memory::i32[0x08B8] = 0;
+    call materialize;
+    // The altar enters from the other end, facing south.
+    if (native::get_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::PositionY) == 6200) {
+        native::move_actor(scenario::ActorSelector::Controlled, 0, 5900, 480, 8);
+        native::face_actor_after_movement(scenario::ActorSelector::Controlled, 0);
+    } else {
+        native::move_actor(scenario::ActorSelector::Controlled, 0, 300, 0, 8);
+        native::face_actor_after_movement(scenario::ActorSelector::Controlled, 180);
+    }
+    result = native::set_actor_property(scenario::ActorSelector::Controlled, scenario::ActorProperty::CullingFlag0, 0);
+    return;
+}
+
+pub task arrival() {
+    result = native::select_party_member(characters::CharacterId::Lloyd);
+    native::set_actor_position(characters::CharacterId::Lloyd, -36, 0, 0);
+    native::set_actor_heading(characters::CharacterId::Lloyd, 180);
+    native::spawn_actor(2, 3, -82, 0, 180, "characters/colette", scenario::ActorBehavior::Stationary, 0);
+    native::spawn_actor(3, 52, -6, 0, 180, "characters/genis", scenario::ActorBehavior::Stationary, 0);
+    native::spawn_actor(9, 52, -6, 0, 180, "characters/kratos", scenario::ActorBehavior::Stationary, 0);
+    memory::i32[0x08A0] = 4;
+    memory::i32[0x08A4][0] = characters::CharacterId::Lloyd;
+    memory::i32[0x08A4][1] = characters::CharacterId::Colette;
+    memory::i32[0x08A4][2] = characters::CharacterId::Genis;
+    memory::i32[0x08A4][3] = characters::CharacterId::Kratos;
+    native::set_camera_target_actor(10000);
+    native::set_camera_target_offset(0, 0, 350);
+    native::set_camera_orbit(329, 0, 0, 1320);
+    result = native::set_camera_property(scenario::CameraProperty::FovHundredths, 3250);
+    call prepare_arrivals;
+    native::set_transition_mode(scenario::TransitionMode::FadeFromBlack, 15);
+    native::yield_command(scenario::WaitCondition::Ticks, 15);
+
+    // sub_09A4 starts each group 100 ticks apart. Each actor starts
+    // walking on tick 81. Use the Choir's marks for the conversation.
+    memory::i32[0x08B4] = 0;
+    memory::i32[0x08B8] = 0;
+    call materialize;
+    native::move_actor(1, 32, 410, 0, 4);
+    native::yield_command(scenario::WaitCondition::Ticks, 19);
+    memory::i32[0x08B4] = 1;
+    memory::i32[0x08B8] = 2;
+    call materialize;
+    native::move_actor(2, -153, 483, 0, 4);
+    native::move_actor(3, -102, 300, 0, 4);
+    native::yield_command(scenario::WaitCondition::Ticks, 19);
+    memory::i32[0x08B4] = 3;
+    memory::i32[0x08B8] = 3;
+    call materialize;
+    native::move_actor(9, 166, 398, 0, 4);
+    native::set_camera_target_actor(scenario::ActorSelector::Controlled);
+    native::set_camera_target_offset(-32, 56, 122);
+    native::face_actor_after_movement(1, 180);
+    native::face_actor_after_movement(2, 180);
+    native::face_actor_after_movement(3, 180);
+    native::face_actor_after_movement(9, 180);
+    native::yield_command(scenario::WaitCondition::Ticks, 20);
+    native::set_actor_heading(2, 61);
+    native::set_actor_heading(1, 235);
+    native::set_actor_heading(9, 240);
+    native::yield_command(scenario::WaitCondition::Ticks, 12);
+    native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::AutoSide,
+        scenario::DialogueAnchor::Actor, 2, 0, 0, u16(colette), u16(wrong_turn));
+    call wait_line;
+    native::set_actor_heading(9, 180);
+    native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::AutoSide,
+        scenario::DialogueAnchor::Actor, 9, 0, 0, u16(kratos), u16(interference));
+    call wait_line;
+    result = native::set_actor_property(1, scenario::ActorProperty::CullingFlag0, 0);
+    call end_scene;
+    return;
+}

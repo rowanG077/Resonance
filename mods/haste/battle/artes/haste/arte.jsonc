@@ -1,0 +1,21 @@
+{
+  "action": "battle/artes/haste",
+  "rules": {
+    "tp_cost": 14,
+    "required_level": 12,
+    "learn_on_level_up": true,
+    "action_range": 8000,
+    "casting": {
+      "effects": "healing"
+    },
+    "capabilities": {
+      "family": "basic",
+      "spell": true,
+      "target": "ally"
+    }
+  },
+  "text": {
+    "name": "Haste",
+    "description": "Speed up an ally's actions and movement\nby 20% for thirty seconds."
+  }
+}

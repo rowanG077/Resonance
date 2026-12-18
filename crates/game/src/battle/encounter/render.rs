@@ -35,6 +35,32 @@ pub struct RenderModel {
     pub target_anchor: Option<TargetAnchor>,
 }
 
+impl RenderModel {
+    pub(super) fn body(
+        resource: ResourceId,
+        skeleton: &Skeleton,
+        parts: Vec<PreviewPart>,
+        primary: &resonance_content::ScenePart,
+        profile: &resonance_content::battle_profile::ProfileBody,
+    ) -> Result<Self> {
+        Ok(Self {
+            resource,
+            skeleton: skeleton.clone(),
+            parts,
+            instances: RenderInstances::Fixed(1),
+            lit: true,
+            texture_channels: texture_channels(&profile.expressions, primary)?,
+            target_anchor: Some(TargetAnchor::prepare(
+                &profile.target_anchor,
+                &profile.head_anchor,
+                skeleton,
+            )?),
+            suppressed_nodes: suppressed_body_nodes(skeleton, profile.traits.show_body_attachments),
+            weapon_style: None,
+        })
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct TargetAnchor {
     pub bone: Option<u16>,
@@ -431,7 +457,7 @@ pub struct RenderTrail {
     pub textures: Vec<Option<(UiTexture, Sampler)>>,
 }
 
-pub(super) fn effects(
+pub fn effects(
     resource: ResourceId,
     source: &Arc<SourceBank>,
     programs: &[u16],

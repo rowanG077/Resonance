@@ -19,7 +19,7 @@ impl Treasures {
                 !world
                     .party
                     .as_ref()
-                    .is_some_and(|party| party.travel.opened_treasures.contains(&chest.flag))
+                    .is_some_and(|party| chest.flag.is_opened(&party.travel))
             })
             .filter_map(|(index, chest)| {
                 let actor = world.actors.get(&chest.actor)?;
@@ -46,7 +46,7 @@ impl Treasures {
             self.event
                 .as_ref()
                 .context("treasure script was not prepared")?
-                .start_with_arguments(events, &[i32::try_from(index)?])?;
+                .start_with_arguments(events, &[i32::try_from(index)?.into()])?;
         }
         Ok(())
     }
@@ -55,16 +55,35 @@ impl Treasures {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::menu_fixture as source;
     use resonance_events::{
         Actor, Animation, GameWorld, ResourceLibrary, TreasureChest, party::Party,
     };
     use std::sync::Arc;
 
+    fn namespace() -> resonance_content::library::Library {
+        static SOURCE: std::sync::OnceLock<resonance_content::library::Library> =
+            std::sync::OnceLock::new();
+        SOURCE.get_or_init(|| source::library_with(|root| {
+            source::write(root,&source::item(3).entry_path(),&serde_json::json!({
+                "category":"article","characters":"all","stack_limit":20,
+                "text":{"name":"Apple Gel","description":"","details":""}
+            }))?;
+            for name in ["treasure-reward","treasure-open","treasure-bag"] {
+                source::write(root,&format!("audio/sounds/effects/{name}/sound.jsonc"),&serde_json::json!({
+                    "kind":"effect","file":format!("audio/sounds/effects/{name}/recipe.jsonc")
+                }))?;
+            }
+            Ok(())
+        }).unwrap().1).clone()
+    }
+
     fn prepared_treasures() -> Treasures {
-        struct Resources;
+        struct Resources(resonance_content::library::Library);
         impl crate::authored::Resources for Resources {
-            fn asset(&mut self, _: &crate::authored::AssetReference) -> Result<()> {
-                anyhow::bail!("unexpected treasure asset")
+            fn asset(&mut self, reference: &crate::authored::AssetReference) -> Result<()> {
+                self.0.asset_reference(&reference.kind, &reference.path)?;
+                Ok(())
             }
             fn message(&mut self, _: &str) -> Result<()> {
                 Ok(())
@@ -75,14 +94,13 @@ mod tests {
         }
         let sources = resonance_script_content::modules();
         let event = crate::authored::PreparedEvent::prepare(
-            &mut Default::default(),
             &sources,
             crate::authored::Entry {
                 module: "field::treasure",
                 task: "open",
-                arguments: &[0],
+                arguments: &[0.into()],
             },
-            &mut Resources,
+            &mut Resources(namespace()),
         )
         .unwrap();
         Treasures {
@@ -91,17 +109,13 @@ mod tests {
     }
 
     fn fixture(full: bool) -> EventRuntime {
-        let data = Arc::new(serde_json::from_value(serde_json::json!({
-            "version":1,"experience":[0,0,10],
-            "items":[{"equipment_kind":null,"allowed_characters":511,"stack_limit":20}],
-            "characters":vec![serde_json::json!({"level":1,"experience":0,"affinity":0,
-                "base_stats":[100,20,30,40,50,60,70],"luck":10,"overlimit":0,
-                "equipment":vec![0;6],"techniques":[],"allowed_techniques":[],"shortcuts":vec![0;4],
-                "growth":vec![serde_json::json!({"base":1,"random":1,"title_bonus":0});7],"level_techniques":{}});9]
-        })).unwrap());
+        let library = namespace();
+        let files = source::files(&library).unwrap();
+        let data = Arc::new(resonance_content::session::SessionData::load(&files).unwrap());
         let mut party = Party::new(&data, Default::default()).unwrap();
+        party.items.clear();
         if full {
-            party.items.insert(0, 20);
+            party.items.insert(source::item(3), 20);
         }
         let mut world = GameWorld::default();
         world.controlled_actor = 1;
@@ -116,18 +130,18 @@ mod tests {
         world.actors.insert(2, chest);
         world.treasures.push(TreasureChest {
             actor: 2,
-            flag: 9,
-            reward: resonance_events::TreasureReward::Item(0),
+            flag: resonance_events::TreasureId::Original(9),
+            reward: resonance_events::TreasureReward::Item(source::item(3)),
             kind: resonance_events::TreasureKind::Chest,
         });
         let program = Arc::new(
             symphonia_script::Program::decode(&[0, 4, 0, 0, 0, 0, 0, 0, 0x20, 0xff]).unwrap(),
         );
-        let mut text = resonance_content::session::GameText::default();
-        text.items.insert(0, "Apple Gel".into());
+        let text = resonance_content::session::GameText::load(&files).unwrap();
         EventRuntime::with_state(
             program,
             Arc::new(ResourceLibrary {
+                library: Some(library),
                 session_data: Some(data),
                 text: Arc::new(text),
                 ..Default::default()
@@ -147,7 +161,10 @@ mod tests {
         assert!(events.world.party.as_ref().unwrap().items.is_empty());
         events.world.tick = 10;
         events.step().unwrap();
-        assert_eq!(events.world.party.as_ref().unwrap().items[&0], 1);
+        assert_eq!(
+            events.world.party.as_ref().unwrap().items[&source::item(3)],
+            1
+        );
         assert!(
             !events
                 .world
@@ -174,7 +191,10 @@ mod tests {
         service.step(&mut events, true).unwrap();
         events.step().unwrap();
         assert!(events.player_has_control());
-        assert_eq!(events.world.party.as_ref().unwrap().items[&0], 1);
+        assert_eq!(
+            events.world.party.as_ref().unwrap().items[&source::item(3)],
+            1
+        );
     }
     #[test]
     fn full_inventory_closes_the_chest_and_leaves_it_available() {
@@ -205,12 +225,17 @@ mod tests {
                 .opened_treasures
                 .is_empty()
         );
-        assert_eq!(events.world.party.as_ref().unwrap().items[&0], 20);
+        assert_eq!(
+            events.world.party.as_ref().unwrap().items[&source::item(3)],
+            20
+        );
     }
 
     #[test]
-    fn gald_rewards_use_the_same_script_and_persist_after_acknowledgement() {
+    fn named_chest_persists_gald_reward_independently_of_numbered_chests() {
         let mut events = fixture(false);
+        let flag = resonance_events::TreasureId::Named("my-field/gald".into());
+        events.world.treasures[0].flag = flag.clone();
         events.world.treasures[0].reward = resonance_events::TreasureReward::Gald(200);
         events.world.treasures[0].kind = resonance_events::TreasureKind::CustomModel1;
         let service = prepared_treasures();
@@ -222,15 +247,11 @@ mod tests {
         events.world.dialogue[&0].operation.complete(None).unwrap();
         events.step().unwrap();
         assert!(events.player_has_control());
-        assert!(
-            events
-                .world
-                .party
-                .as_ref()
-                .unwrap()
-                .travel
-                .opened_treasures
-                .contains(&9)
-        );
+        let travel = &events.world.party.as_ref().unwrap().travel;
+        let saved = serde_json::to_vec(travel).unwrap();
+        let loaded = serde_json::from_slice(&saved).unwrap();
+        assert!(flag.is_opened(&loaded));
+        assert!(loaded.opened_treasures.is_empty());
+        assert!(Treasures::target(&events.world).is_none());
     }
 }

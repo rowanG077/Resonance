@@ -1,0 +1,10 @@
+script library;
+pub fn listed(visit: i32) -> bool {
+    let stops = [1, 3, 5];
+    for stop in stops {
+        if stop == visit {
+            return true;
+        }
+    }
+    return false;
+}

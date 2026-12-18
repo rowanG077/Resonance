@@ -71,11 +71,15 @@ impl Candidate {
             .setup
             .actors
             .iter()
-            .map(|&(actor, character)| StrategyRefresh {
-                actor,
-                choices: preset.map_or(self.party.members[character.index()].strategy, |members| {
-                    members[character.index()]
-                }),
+            .map(|(actor, character)| StrategyRefresh {
+                actor: *actor,
+                choices: preset.map_or(
+                    self.party
+                        .member(character)
+                        .expect("validated strategy owner")
+                        .strategy,
+                    |members| members[character],
+                ),
             })
             .collect();
         battle.refresh_strategy(&rows)?;

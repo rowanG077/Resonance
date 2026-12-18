@@ -8,11 +8,15 @@ pub mod document;
 mod spell;
 pub use spell::{PatternContact, PatternOrigin, PatternSpell, SpellRecipe};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields, bound(deserialize = "W: Deserialize<'de>"))]
+#[derive(symphonia_script::TryMap)]
 pub struct Scene<W = Weapon> {
     /// Standard source bank, consumed by the shared effect preparation path.
-    pub effects: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effects: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unison: Option<UnisonPerformance>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cutin: Option<Texture>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -42,24 +46,35 @@ pub struct Scene<W = Weapon> {
     pub spell_recipe: Option<SpellRecipe>,
 }
 
-impl<W> Scene<W> {
-    /// Only the attachment binding differs between authored and prepared scenes.
-    pub fn with_weapon<T>(self, weapon: Option<T>) -> Scene<T> {
-        Scene {
-            effects: self.effects,
-            cutin: self.cutin,
-            weapon,
-            projectiles: self.projectiles,
-            actions: self.actions,
-            actions_error: self.actions_error,
-            duration: self.duration,
-            stage_color: self.stage_color,
-            camera: self.camera,
-            strike_points: self.strike_points,
-            recovery_radius: self.recovery_radius,
-            spell_recipe: self.spell_recipe,
-        }
-    }
+/// Ordinary team choreography addresses local recipe participants and actual actions.
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonPerformance {
+    pub roles: [Vec<UnisonRole>; 2],
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub voices: Vec<UnisonVoice>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonRole {
+    pub participant: u8,
+    pub action: crate::action::Key,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub placement: Option<UnisonPlacement>,
+    pub visible: bool,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonPlacement {
+    pub direction: [f32; 3],
+    pub distance: f32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct UnisonVoice {
+    pub participants: [u8; 2],
+    pub speaker: u8,
+    pub sound: crate::sound::Key,
 }
 
 impl Scene {
@@ -71,7 +86,7 @@ impl Scene {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum SceneAction {
     Prepared(Box<crate::battle_martial::Attack>),
@@ -87,7 +102,7 @@ impl SceneAction {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CameraBounds {
     pub minimum_distance: f32,
     pub minimum_elevation: f32,
@@ -106,7 +121,7 @@ impl CameraBounds {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct SceneProjectile {
     pub projectile: crate::battle_projectile::Projectile,
     pub hit: Option<crate::battle_action::ActionHit>,
@@ -138,7 +153,7 @@ impl SceneProjectile {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Texture {
     /// Palette pages retain their original order.
     pub images: Vec<crate::font::UiTexture>,

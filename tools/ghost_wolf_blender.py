@@ -14,28 +14,19 @@ import tempfile
 
 
 def sources(assets):
-    body = json.loads((assets / 'meshes/characters/lloyd/model.json').read_text())
-    sword = json.loads((assets / 'meshes/equipment/wooden-blade/equipment.json').read_text())['parts']['0']['layers'][0]
+    body = json.loads((assets / 'models/field/characters/lloyd/model.jsonc').read_text())
+    weapon = json.loads((assets / 'meshes/equipment/wooden-blade/equipment.jsonc').read_text())['parts']['0']
+    body_part, sword = body['parts'][0], weapon['layers'][0]
     return [
-        ('body', body['parts'][0], body['shared']['textures']),
-        ('sword', sword, sword['textures']),
+        ('body', body_part, body_part.get('textures', body.get('shared', {}).get('textures', []))),
+        ('sword', sword, sword.get('textures', weapon.get('shared', {}).get('textures', []))),
     ]
 
 
 def decode_texture(source, target):
-    from compression import zstd
-    from PIL import Image
-    data = source.read_bytes()
-    header = struct.unpack_from('<9I', data, 12)
-    fmt, size, width, height, depth, layers, faces, levels, compression = header
-    if data[:12] != b'\xabKTX 20\xbb\r\n\x1a\n' or (fmt, size, depth, layers, faces, compression) != (37, 1, 0, 0, 1, 2) or levels < 1:
-        raise ValueError(f'Expected imported RGBA8/Zstd KTX2: {source}')
-    offset, length, raw_length = struct.unpack_from('<3Q', data, 80)
-    pixels = zstd.decompress(data[offset:offset + length])
-    if len(pixels) != raw_length or raw_length != width * height * 4:
-        raise ValueError(f'Invalid texture dimensions: {source}')
-    target.parent.mkdir(parents=True, exist_ok=True)
-    Image.frombytes('RGBA', (width, height), pixels).save(target)
+    # Use the same decoder as the game for BC7, RGBA8 and mip selection.
+    subprocess.run(['cargo', 'run', '--quiet', '-p', 'resonance-media-tools', '--',
+                    'decode', str(source), '--output', str(target)], check=True)
 
 
 def preview_material(bpy, source, textures, output, label):
@@ -615,10 +606,10 @@ def main():
                     '--assets', str(assets), '--preview', str(preview), '--source', str(source)], check=True)
     if args.operation == 'export':
         sanitize_blend_pose_cache(source)
-        reference = json.loads((source.parent.parent / 'example.json').read_text())['motion_reference']
+        skeleton = sources(assets)[0][1]['mesh']
         temporary = preview / 'delta.glb'
-        export_reference_motion(preview / 'absolute.glb', assets / reference['skeleton'],
-                                assets / reference['motion'], temporary, reference['frame'])
+        export_reference_motion(preview / 'absolute.glb', assets / skeleton,
+                                assets / IDLE_MOTION, temporary, 0.0)
         temporary.replace(args.destination)
         print(f'Exported authored reference-relative motion to {args.destination}')
 

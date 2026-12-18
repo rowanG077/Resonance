@@ -1,0 +1,53 @@
+{
+  "motions": {
+    "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
+    "spin": { "file": "meshes/monsters/golem-0058/animations/motion-32.glb" },
+    "wind": { "file": "meshes/monsters/golem-0058/animations/motion-31.glb" }
+  },
+  "execution": {
+    "kind": "martial",
+    "duration": 96,
+    "recovery": 16,
+    "events": [
+      [0, {"reaction_armor": 55}],
+      [0, {"pose": {"clip": "wind", "rate": 0.43, "blend": 6}}],
+      [0, {"projectile": {"member": "battle/projectiles/martel-chamber/mirror"}}],
+      [0, {"sound": "audio/sounds/martel-chamber/rush"}],
+      [20, {"pose": {"clip": "spin", "rate": 0.05, "blend": 4}}],
+      [20, {"pass_through": true}],
+      [20, {"traverse_target": {"duration": 34, "clearance": 132, "max_distance": 365}}],
+      [20, {"sound": "audio/sounds/effects/cue-0063"}],
+      [20, {"effect": "battle/effects/martel-chamber/wake"}],
+      [27, {"effect": "battle/effects/martel-chamber/wake"}],
+      [30, {"animation_rate": 0.1}],
+      [34, {"effect": "battle/effects/martel-chamber/wake"}],
+      [41, {"effect": "battle/effects/martel-chamber/wake"}],
+      [48, {"effect": "battle/effects/martel-chamber/wake"}],
+      [55, {"pass_through": false}],
+      [64, {"animation_rate": 0.05}],
+      [69, {"turn": 4}],
+      [70, {"pose": {"clip": "rest", "rate": 0.5, "blend": 18, "repeat": true}}],
+      [70, {"turn": 6}],
+      [71, {"turn": 8}],
+      [72, {"turn": 9}],
+      [73, {"turn": 9}],
+      [74, {"turn": 9}],
+      [75, {"turn": 9}],
+      [76, {"turn": 9}],
+      [77, {"turn": 9}],
+      [78, {"turn": 9}],
+      [79, {"turn": 9}],
+      [80, {"turn": 9}],
+      [81, {"turn": 9}],
+      [82, {"turn": 9}],
+      [83, {"turn": 9}],
+      [84, {"turn": 9}],
+      [85, {"turn": 9}],
+      [86, {"turn": 9}],
+      [87, {"turn": 9}],
+      [88, {"turn": 8}],
+      [89, {"turn": 6}],
+      [90, {"turn": 4}]
+    ]
+  }
+}

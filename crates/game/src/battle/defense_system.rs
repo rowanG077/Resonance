@@ -9,25 +9,26 @@ use resonance_content::battle_defense_system::Definition;
 mod tests;
 
 pub fn definition(
-    content: &Definition,
-    members: &[(ActorId, u8)],
+    content: &Definition<resonance_content::battle_enemy::document::Key, resonance_battle::Sound>,
+    members: &[(ActorId, resonance_content::battle_enemy::document::Key)],
     core_model: &ModelDefinition,
     mut sound: impl FnMut(resonance_battle::Sound) -> Result<Option<resonance_battle::Sound>>,
 ) -> Result<DefenseSystemDefinition> {
-    content.validate()?;
-    let instances = |enemy| {
+    content.validate_rules()?;
+    let instances = |enemy: &resonance_content::battle_enemy::document::Key| {
+        let enemy = enemy.clone();
         members
             .iter()
-            .filter_map(move |&(actor, id)| (id == enemy).then_some(actor))
+            .filter_map(move |(actor, id)| (id == &enemy).then_some(*actor))
     };
-    let cores: Vec<_> = instances(content.core.enemy).collect();
-    let arms: Vec<_> = instances(content.arm).collect();
+    let cores: Vec<_> = instances(&content.core.enemy).collect();
+    let arms: Vec<_> = instances(&content.arm).collect();
     ensure!(
         cores.len() == 1
             && arms.len() == 4
-            && instances(content.orbit).count() == usize::from(content.orbit_count)
-            && instances(content.repair.enemy).count() == 1
-            && members.iter().all(|&(_, enemy)| content.contains(enemy)),
+            && instances(&content.orbit).count() == usize::from(content.orbit_count)
+            && instances(&content.repair.enemy).count() == 1
+            && members.iter().all(|(_, enemy)| content.contains(enemy)),
         "Defense System members do not match its composition"
     );
     let mut anchors = Vec::new();
@@ -57,19 +58,19 @@ pub fn definition(
         core_position: content.core.position,
         core_heading: content.core.heading,
         repair: (
-            instances(content.repair.enemy).next().unwrap(),
+            instances(&content.repair.enemy).next().unwrap(),
             content.repair.position,
         ),
         repair_heading: content.repair.heading,
-        orbits: instances(content.orbit).collect(),
+        orbits: instances(&content.orbit).collect(),
         repair_cycle: content.repair_cycle,
-        repair_sound: sound(resonance_battle::Sound::Cue(content.repair_sound))?
+        repair_sound: sound(content.repair_sound)?
             .context("Defense System repair sound is not prepared")?,
         repair_sound_priority: content.repair_sound_priority,
         messages: content.messages.clone(),
         components: members
             .iter()
-            .filter_map(|&(actor, enemy)| (enemy != content.core.enemy).then_some(actor))
+            .filter_map(|(actor, enemy)| (enemy != &content.core.enemy).then_some(*actor))
             .collect(),
         arms: anchors
             .try_into()

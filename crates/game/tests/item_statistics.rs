@@ -1,5 +1,5 @@
 //! Start changes item information without editing the selected equipment or party.
-#[path = "common/menu_fixture.rs"]
+#[path = "common/menu_party.rs"]
 mod menu_fixture;
 use resonance_events::{SavedProgress, input::Button};
 use resonance_game::{
@@ -14,7 +14,8 @@ fn menu() -> Menu {
         Page::Main,
         Some(resonance_game::Checkpoint::Field(FieldCheckpoint {
             allow_incomplete_scripts: false,
-            map_id: 330,
+            new_game_plus: false,
+            field: resonance_content::field::document::Key::new("fields/test").unwrap(),
             position: [0.; 3],
             heading: 0.,
             camera: None,

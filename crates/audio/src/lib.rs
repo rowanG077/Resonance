@@ -12,6 +12,7 @@ pub mod data;
 pub mod dls;
 pub mod effect;
 pub mod envelope;
+pub mod flac;
 pub mod mix;
 pub mod modulation;
 pub mod music_voice;
@@ -22,6 +23,7 @@ pub mod resample;
 pub mod reverb;
 pub mod sample;
 pub mod sequence;
+pub mod stream;
 pub mod volume;
 
 mod release;

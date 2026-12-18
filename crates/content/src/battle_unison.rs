@@ -5,23 +5,25 @@ use serde::{Deserialize, Serialize};
 mod host;
 pub use host::{Host, Prelude};
 
-pub const PATH: &str = "battle/unison.json";
+pub const PATH: &str = "battle/unison.jsonc";
+pub use crate::battle_rules::Unison as Catalogue;
+pub use crate::battle_rules::unison::{Combination, Placement};
 
 #[derive(Debug, Clone, Serialize)]
-pub struct Catalogue {
+pub struct NativeCatalogue {
     pub host: Host,
     /// Characters 1 through 9; an absent sound is an authored silent request.
     pub voices: [Option<crate::battle_voice::Sound>; 9],
     /// Indexed by party character ID minus one.
     pub openers: Vec<Opener>,
     /// Selection priority follows the authored row order.
-    pub combinations: Vec<Combination>,
+    pub combinations: Vec<NativeCombination>,
     /// Keyed by nonzero catalogue technique ID.
     /// Placement values do not establish whether an arte is usable in Unison.
-    pub placements: std::collections::BTreeMap<u16, Placement>,
+    pub placements: std::collections::BTreeMap<u16, NativePlacement>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct Opener {
     pub duration: u16,
     pub recovery: u16,
@@ -31,7 +33,7 @@ pub struct Opener {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Placement {
+pub struct NativePlacement {
     pub native_id: u16,
     pub altitude: u32,
     /// Planar placement contribution, not the complete actor-to-target distance.
@@ -41,7 +43,7 @@ pub struct Placement {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Combination {
+pub struct NativeCombination {
     /// Stable row identity; distinct rows can select the same native action.
     pub id: u8,
     pub name: String,
@@ -53,7 +55,7 @@ pub struct Combination {
     pub camera_pitch: f32,
 }
 
-impl Catalogue {
+impl NativeCatalogue {
     pub fn validate(&self) -> Result<()> {
         ensure!(
             !self.combinations.is_empty()

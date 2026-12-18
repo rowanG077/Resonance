@@ -2,13 +2,13 @@
 //! Grand Fall has a model and projectile contacts; Falcon's Crest additionally
 //! has a cut-in, a weapon and a larger effect bank.
 use crate::{
-    battle_effect_recipes, battle_equipment, battle_projectiles, battle_scene_package, dol,
-    rel::Rel, world_gpl, world_texture,
+    battle_effect_media, battle_effect_recipes, battle_equipment, battle_projectiles,
+    battle_scene_package, dol, rel::Rel,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     battle_effect::{
-        EffectOperation, ScheduledEvent, UvAnimation, UvChange,
+        EffectOperation, ScheduledEvent,
         declaration::Declaration,
         document::{Artwork, Definition},
         visual::ParticleTexture,
@@ -16,8 +16,6 @@ use resonance_content::{
     battle_model::document::{Model, WeaponDefinition},
     battle_projectile::DamageKind,
     battle_scene::{Scene, SceneProjectile, Texture},
-    font::UiTexture,
-    model_preview::PreviewPart,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -70,35 +68,13 @@ fn models(
                 "skill model {slot} has motion or outline artwork"
             );
         }
-        let tpl = world_texture::model_palette(source)?;
         let stem = format!("{owner}/models/model-{slot}-layer-0");
-        let mut paths = Vec::new();
-        let mut alpha = Vec::new();
-        for index in 0..dol::u32(tpl, 4)? as usize {
-            let (image, transparent) = world_texture::tpl_texture(tpl, index)?;
-            let path = format!("{stem}-texture-{index}.ktx2");
-            files.push((path.clone(), image));
-            paths.push(path);
-            alpha.push(transparent);
-        }
-        let (glb, mut scene) = world_gpl::static_model(source, paths, alpha)?;
-        let path = format!("{stem}.glb");
-        scene.mesh = path.clone();
-        files.push((path, glb));
-        models.insert(
-            slot as u8,
-            Model {
-                attachment_nodes: Default::default(),
-                independent_layers: Default::default(),
-                layers: vec![PreviewPart {
-                    scene,
-                    animation: None,
-                    attached_to: None,
-                    additive: false,
-                    uv_offsets: Vec::new(),
-                }],
-            },
-        );
+        let (glb, scene) = battle_effect_media::static_model(source, &stem, |path, pixels| {
+            files.push((path.clone(), resonance_asset_writer::gpu::encode(&pixels)?));
+            Ok(path)
+        })?;
+        files.push((scene.mesh.clone(), glb));
+        models.insert(slot as u8, battle_effect_media::effect_model([scene]));
     }
     Ok(models)
 }
@@ -129,7 +105,9 @@ fn projectiles(package: &[u8], module: &Rel) -> Result<Vec<SceneProjectile>> {
     let reset_scale = f32::from_bits(dol::u32(module.slice(4, 0xce8, 4)?, 0)?);
     ensure!(reset_scale.is_finite(), "invalid projectile reset scale");
     rows[..length]
-        .chunks_exact(400)
+        .as_chunks::<400>()
+        .0
+        .iter()
         .map(|row| -> Result<_> {
             let kind = match row[17] {
                 0 => DamageKind::Slash,
@@ -140,12 +118,14 @@ fn projectiles(package: &[u8], module: &Rel) -> Result<Vec<SceneProjectile>> {
             let mut projectile = battle_projectiles::scene_record(row, reset_scale)?;
             // Native response state can call into unprepared per-instance state.
             if projectile.motion.response.is_some() && row[0x14] != 0 {
-                projectile.unsupported_reason =
+                projectile.bindings.unsupported_reason =
                     Some("projectile response requires unsupported instance state".into());
             }
             let mut hit_errors = BTreeMap::new();
             let hits = rules
-                .chunks_exact(28)
+                .as_chunks::<28>()
+                .0
+                .iter()
                 .enumerate()
                 .map(
                     |(index, rule)| match battle_projectiles::scene_hit(rule, row[19]) {
@@ -227,57 +207,12 @@ fn effects(
             }];
         }
     }
-    let mut used = BTreeMap::<u8, BTreeSet<u8>>::new();
-    for event in programs.iter().flatten() {
-        if let EffectOperation::Spawn {
-            particle,
-            palette,
-            birth,
-            ..
-        } = &event.operation
-        {
-            let selectors = used.entry(*particle).or_default();
-            selectors.extend(palette);
-            for range in [birth.palette, birth.alpha_palette].into_iter().flatten() {
-                selectors.extend(
-                    range.min.round().clamp(0., 255.) as u8
-                        ..=range.max.round().clamp(0., 255.) as u8,
-                );
-            }
-        }
-    }
     let mut strides = BTreeSet::new();
     let mut requested = BTreeSet::new();
-    for (actor, mut selectors) in used {
-        let declaration = native.simple_particle(actor)?;
-        let Declaration::Particle {
-            visual, template, ..
-        } = &declaration
-        else {
-            // Model particles reference the scene's separately converted GPL.
-            ensure!(
-                matches!(declaration, Declaration::ModelParticle { .. }),
-                "skill effect needs a specialized declaration"
-            );
-            continue;
-        };
-        match visual.texture {
-            ParticleTexture::Atlas { slot: 6, .. } => {
-                let stride = native.actor(actor)?[6];
-                strides.insert(stride);
-                selectors.extend(template.state.palettes);
-                if let Some(UvAnimation::Frames { frames, .. }) = &template.uv_animation {
-                    for frame in frames {
-                        if let UvChange::Palette { index } = frame.change {
-                            selectors.insert(index);
-                        }
-                    }
-                }
-                requested.extend(selectors.into_iter().map(|selector| (stride, selector)));
-            }
-            ParticleTexture::Untextured => {}
-            _ => anyhow::bail!("skill effect uses a non-scene texture atlas"),
-        }
+    for ((slot, stride), selectors) in native.palette_requests(&programs)? {
+        ensure!(slot == 6, "skill effect uses a non-scene texture atlas");
+        strides.insert(stride);
+        requested.extend(selectors.into_iter().map(|selector| (stride, selector)));
     }
     let tpl = battle_scene_package::member(package, 8)?.context("skill atlas is absent")?;
     let (textures, sets, images) =
@@ -313,40 +248,32 @@ fn cutin(
     let Some(tpl) = battle_scene_package::member(package, 0x104)? else {
         return Ok(None);
     };
-    ensure!(
-        dol::u32(tpl, 0)? == 0x0020_af30 && dol::u32(tpl, 4)? == 1,
-        "unsupported skill cut-in"
-    );
-    let descriptor = dol::u32(tpl, dol::u32(tpl, 8)? as usize)? as usize;
-    let (image, _) = world_texture::tpl_texture(tpl, 0)?;
-    let path = format!("{owner}/cutin/palette-0.ktx2");
-    files.push((path.clone(), image));
-    Ok(Some(Texture {
-        images: vec![UiTexture {
-            path,
-            width: u32::from(dol::u16(tpl, descriptor + 2)?),
-            height: u32::from(dol::u16(tpl, descriptor)?),
-        }],
-        sampler: world_texture::sampler(tpl, descriptor)?,
-    }))
+    let (texture, image) = battle_scene_package::cutin(tpl, owner, "skill")?;
+    files.push(image);
+    Ok(Some(texture))
 }
 
 fn weapon(
     package: &[u8],
+    id: u16,
     owner: &str,
     files: &mut Vec<(String, Vec<u8>)>,
 ) -> Result<Option<WeaponDefinition>> {
     let Some(source) = battle_scene_package::member(package, 0x108)? else {
         return Ok(None);
     };
-    let (weapon, media) =
-        battle_equipment::convert_package(source, &format!("{owner}/weapon"), None, None)?;
+    let (weapon, media) = battle_equipment::convert_package(
+        source,
+        &format!("{owner}/weapon"),
+        None,
+        (crate::battle_trails::Family::Skill, id),
+    )?;
     files.extend(media);
     Ok(Some(weapon))
 }
 
 /// Cook one selected native stored skill package to its editable scene and media.
-pub fn cook_battle_skill_package(root: &Path, library: &Path, id: u16) -> Result<()> {
+pub fn cook(root: &Path, library: &Path, id: u16) -> Result<()> {
     let name = BattleSkillId::try_from(id)?
         .resource_name()
         .context("battle skill has no readable name")?;
@@ -358,9 +285,10 @@ pub fn cook_battle_skill_package(root: &Path, library: &Path, id: u16) -> Result
     let parameters = battle_scene_package::member(&package, 0x100)?
         .context("skill parameter block is absent")?;
     let scene: Scene<WeaponDefinition> = Scene {
-        effects: format!("{owner}/effects.json"),
+        effects: Some(format!("{owner}/effects.jsonc")),
+        unison: None,
         cutin: cutin(&package, &owner, &mut files)?,
-        weapon: weapon(&package, &owner, &mut files)?,
+        weapon: weapon(&package, id, &owner, &mut files)?,
         projectiles: projectiles(&package, &module)?,
         actions: Default::default(),
         actions_error: None,
@@ -378,16 +306,12 @@ pub fn cook_battle_skill_package(root: &Path, library: &Path, id: u16) -> Result
         );
     }
     files.push((
-        format!("{owner}/scene.json"),
+        format!("{owner}/scene.jsonc"),
         resonance_asset_writer::json::encode(&scene)?,
     ));
     files.push((
-        format!("{owner}/effects.json"),
+        format!("{owner}/effects.jsonc"),
         resonance_asset_writer::json::encode(&effects)?,
     ));
-    for (path, bytes) in files {
-        let output = library.join(path);
-        crate::output::write(&output, &bytes)?;
-    }
-    Ok(())
+    battle_scene_package::publish_package(root, library, &owner, files)
 }

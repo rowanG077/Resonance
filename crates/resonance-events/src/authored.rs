@@ -2,17 +2,18 @@
 use crate::{
     GameWorld, ResourceLibrary,
     dialogue::{ResolvedMessage, TextToken},
-    operation::{OperationScope, Wait},
+    native::{EventCommand, NativeHost},
+    operation::Wait,
 };
 use std::collections::{BTreeMap, BTreeSet};
-use symphonia_script::{
-    Program,
-    authored::{MessagePart, NativeDeclaration, TextReferenceKind, Type},
-};
-use symphonia_script_vm::{Host, NativeBindings, NativeResult};
+use symphonia_script::authored::{MessagePart, NativeDeclaration, TextReferenceKind, Type};
+use symphonia_script_vm::{Host, NativeBindings, NativeResult, NativeValue};
 mod actors;
 mod exploration;
+mod media;
 mod memory;
+mod portraits;
+mod skits;
 
 const fn variant(
     name: &'static str,
@@ -27,7 +28,7 @@ const RETAINED_TASK_LIMIT: usize = 256;
 #[derive(Clone)]
 struct Child {
     parent: i32,
-    result: Option<Vec<i32>>,
+    result: Option<Vec<NativeValue>>,
 }
 
 /// Ownership/results only: execution remains in EventRuntime's existing slot loop.
@@ -54,7 +55,7 @@ impl Tasks {
         );
         Ok(())
     }
-    pub fn join(&mut self, parent: i32, handle: i32) -> Result<Option<Vec<i32>>, String> {
+    pub fn join(&mut self, parent: i32, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
         let child = self
             .children
             .get(&handle)
@@ -73,7 +74,7 @@ impl Tasks {
             .filter_map(|(&handle, child)| (child.parent == parent).then_some(handle))
             .collect()
     }
-    pub fn finish(&mut self, handle: i32, result: Vec<i32>) {
+    pub fn finish(&mut self, handle: i32, result: Vec<NativeValue>) {
         self.released.remove(&handle);
         if let Some(child) = self.children.get_mut(&handle) {
             child.result = Some(result);
@@ -104,14 +105,10 @@ impl Tasks {
     }
 }
 
-pub(crate) struct Spawn {
-    pub handle: i32,
-    pub target: SpawnTarget,
-}
 pub(crate) enum SpawnTarget {
     Task {
         entry: u32,
-        arguments: Vec<i32>,
+        arguments: Vec<NativeValue>,
     },
     Callback {
         entry: u32,
@@ -122,30 +119,52 @@ pub(crate) enum SpawnTarget {
 }
 
 pub fn native_declarations() -> Vec<NativeDeclaration> {
-    FieldHost::AUTHORED_NATIVES.declarations().collect()
+    NativeHost::AUTHORED_NATIVES.declarations().collect()
 }
 
-pub(crate) struct FieldHost<'a> {
-    pub world: &'a mut GameWorld,
-    pub resources: &'a ResourceLibrary,
-    pub program: &'a Program,
-    pub scenario: &'a Program,
-    pub wait: &'a mut Option<Wait>,
-    pub operations: &'a mut OperationScope,
-    pub handle: i32,
-    pub tasks: &'a mut Tasks,
-    pub spawns: &'a mut Vec<Spawn>,
-    pub next_handle: &'a mut i32,
-    pub free_slots: usize,
-}
-
-impl Host for FieldHost<'_> {
-    fn load_state(&self, name: &str) -> Result<Option<i32>, String> {
-        Ok(self.world.script_state.get(name).copied())
+impl NativeHost<'_> {
+    pub(super) fn key<T: resonance_content::resources::Resource>(
+        &self,
+        value: &NativeValue,
+    ) -> Result<resonance_content::resources::Key<T>, String> {
+        if !matches!(value, NativeValue::Asset(_)) {
+            return Err("authored resource argument requires a full key".into());
+        }
+        self.resources.key(value)
     }
-    fn store_state(&mut self, name: &str, value: i32) -> Result<(), String> {
+}
+
+impl Host for NativeHost<'_> {
+    const NATIVES: NativeBindings<Self> = Self::SCENARIO_NATIVES;
+
+    fn load_state(&self, name: &str) -> Result<Option<NativeValue>, String> {
+        Ok(self.world.script_state.get(name).cloned())
+    }
+    fn store_state(&mut self, name: &str, value: NativeValue) -> Result<(), String> {
         self.world.script_state.insert(name.into(), value);
         Ok(())
+    }
+    fn resolve_asset(
+        &self,
+        declaration: &symphonia_script::authored::AssetDeclaration,
+    ) -> Result<symphonia_script::authored::AssetReference, String> {
+        self.resources
+            .namespace()?
+            .asset_reference(&declaration.kind, &declaration.path)
+            .map_err(|e| e.to_string())
+    }
+    fn validate_asset(
+        &self,
+        reference: &symphonia_script::authored::AssetReference,
+        kind: &str,
+    ) -> Result<(), String> {
+        self.resources
+            .namespace()?
+            .validate_asset_type(kind, reference)
+            .map_err(|e| e.to_string())
+    }
+    fn native_asset_resolver(&self) -> Option<&dyn symphonia_script_vm::NativeAssetResolver> {
+        Some(self.resources)
     }
     const AUTHORED_NATIVES: NativeBindings<Self> = {
         let bindings = NativeBindings::<Self>::new()
@@ -195,50 +214,70 @@ impl Host for FieldHost<'_> {
                     Ok(NativeResult::Continue(None))
                 },
             )
-            .function(
+            .function_values(
+                "game::party::add_member",
+                &[Type::Asset("game::characters::Character")],
+                Some(Type::Bool),
+                false,
+                |host, args, _| {
+                    let key = host.key::<resonance_content::characters::Entry>(&args[0])?;
+                    let data = host
+                        .resources
+                        .session_data
+                        .as_ref()
+                        .ok_or("party definitions are missing")?;
+                    let added = host
+                        .world
+                        .party
+                        .as_mut()
+                        .ok_or("party is not initialized")?
+                        .add_member(data, &key)?;
+                    Ok(NativeResult::Continue(Some(i32::from(added))))
+                },
+            )
+            .function_values(
                 "game::field::notice",
                 &[Type::Message],
                 None,
                 true,
                 |host, args, _| host.notice(args, 0),
             )
-            .function(
+            .function_values(
                 "game::text::character",
-                &[Type::I32],
+                &[Type::Asset("game::characters::Character")],
                 Some(Type::TextReference {
                     name: "game::text::Character",
                     kind: TextReferenceKind::Character,
                 }),
                 false,
                 |host, args, _| {
-                    let id = if args[0] == crate::CONTROLLED_ACTOR {
-                        host.world.controlled_actor
-                    } else {
-                        args[0]
-                    };
+                    let id = &args[0];
                     host.text_reference(TextReferenceKind::Character, id)?;
-                    Ok(NativeResult::Continue(Some(id)))
+                    Ok(NativeResult::Resource(id.clone()))
                 },
             )
-            .function(
+            .function_values(
                 "game::text::item",
-                &[Type::I32],
+                &[Type::Asset("game::items::Item")],
                 Some(Type::TextReference {
                     name: "game::text::Item",
                     kind: TextReferenceKind::Item,
                 }),
                 false,
                 |host, args, _| {
-                    host.text_reference(TextReferenceKind::Item, args[0])?;
-                    Ok(NativeResult::Continue(Some(args[0])))
+                    host.text_reference(TextReferenceKind::Item, &args[0])?;
+                    Ok(NativeResult::Resource(args[0].clone()))
                 },
             );
         let bindings = exploration::register(bindings);
         let bindings = actors::register(bindings);
-        memory::register(bindings)
+        let bindings = memory::register(bindings);
+        let bindings = media::register(bindings);
+        let bindings = skits::register(bindings);
+        portraits::register(bindings)
     };
 
-    fn spawn(&mut self, function: u16, arguments: &[i32]) -> Result<i32, String> {
+    fn spawn_values(&mut self, function: u16, arguments: &[NativeValue]) -> Result<i32, String> {
         let function = self
             .program
             .authored()
@@ -246,37 +285,28 @@ impl Host for FieldHost<'_> {
             .filter(|function| function.is_task)
             .ok_or("spawn target is not a task")?;
         let entry = function.entry;
-        let handle = self.reserve_child()?;
-        self.spawns.push(Spawn {
-            handle,
-            target: SpawnTarget::Task {
-                entry,
-                arguments: arguments.to_vec(),
-            },
-        });
-        Ok(handle)
+        self.queue_child(SpawnTarget::Task {
+            entry,
+            arguments: arguments.to_vec(),
+        })
     }
 
-    fn join(&mut self, handle: i32) -> Result<Option<Vec<i32>>, String> {
+    fn join_values(&mut self, handle: i32) -> Result<Option<Vec<NativeValue>>, String> {
         self.tasks.join(self.handle, handle)
     }
 }
 
-impl FieldHost<'_> {
-    fn reserve_slot(&mut self) -> Result<i32, String> {
-        if self.free_slots == 0 {
-            return Err("event pool exhausted (32 instances)".into());
-        }
+impl NativeHost<'_> {
+    fn queue_child(&mut self, target: SpawnTarget) -> Result<i32, String> {
+        let slot = self.reserve_slot()?;
         let handle = *self.next_handle;
-        let next = handle.checked_add(1).ok_or("event handle overflow")?;
-        *self.next_handle = next;
-        self.free_slots -= 1;
-        Ok(handle)
-    }
-
-    fn reserve_child(&mut self) -> Result<i32, String> {
-        let handle = self.reserve_slot()?;
+        *self.next_handle = handle.checked_add(1).ok_or("event handle overflow")?;
         self.tasks.register(self.handle, handle)?;
+        self.events.push(EventCommand::Child {
+            slot,
+            handle,
+            target,
+        });
         Ok(handle)
     }
 
@@ -290,21 +320,17 @@ impl FieldHost<'_> {
             return Ok(NativeResult::Continue(None));
         };
         let completion = self.operations.begin()?;
-        let handle = self.reserve_child()?;
-        self.spawns.push(Spawn {
-            handle,
-            target: SpawnTarget::Callback {
-                entry,
-                key,
-                event_actor,
-                completion: completion.clone(),
-            },
-        });
+        self.queue_child(SpawnTarget::Callback {
+            entry,
+            key,
+            event_actor,
+            completion: completion.clone(),
+        })?;
         *self.wait = Some(Wait::Complete(completion));
         Ok(NativeResult::Suspend)
     }
 
-    fn notice(&mut self, arguments: &[i32], flags: u16) -> Result<NativeResult, String> {
+    fn notice(&mut self, arguments: &[NativeValue], flags: u16) -> Result<NativeResult, String> {
         let text = self.message(arguments)?;
         let operation = self.world.show_notice(
             ResolvedMessage {
@@ -317,29 +343,39 @@ impl FieldHost<'_> {
         Ok(NativeResult::Suspend)
     }
 
-    fn text_reference(&self, kind: TextReferenceKind, value: i32) -> Result<String, String> {
+    fn text_reference(
+        &self,
+        kind: TextReferenceKind,
+        value: &NativeValue,
+    ) -> Result<String, String> {
         match kind {
-            TextReferenceKind::Character => self
-                .resources
-                .names(self.world.party.as_ref())
-                .remove(&value)
-                .ok_or_else(|| format!("character name {value} is unavailable")),
-            TextReferenceKind::Item => self
-                .resources
-                .text
-                .items
-                .get(&u16::try_from(value).map_err(|_| "invalid item text ID")?)
-                .cloned()
-                .ok_or_else(|| format!("item name {value} is unavailable")),
+            TextReferenceKind::Character => {
+                let key = self.key::<resonance_content::characters::Entry>(value)?;
+                self.resources
+                    .names(self.world)
+                    .characters
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| format!("character name {key} is unavailable"))
+            }
+            TextReferenceKind::Item => {
+                let key = self.key::<resonance_content::items::Entry>(value)?;
+                self.resources
+                    .text
+                    .items
+                    .get(&key)
+                    .cloned()
+                    .ok_or_else(|| format!("item name {key} is unavailable"))
+            }
         }
     }
 
-    fn message(&self, arguments: &[i32]) -> Result<String, String> {
+    fn message(&self, arguments: &[NativeValue]) -> Result<String, String> {
         let module = self
             .program
             .authored()
             .ok_or("expected an authored program")?;
-        let id = u32::try_from(arguments[0]).map_err(|_| "invalid message ID")?;
+        let id = u32::try_from(arguments[0].as_scalar()?).map_err(|_| "invalid message ID")?;
         let text = module
             .texts
             .get(id as usize)
@@ -352,8 +388,8 @@ impl FieldHost<'_> {
             .iter()
             .zip(&arguments[1..])
             .map(|(parameter, value)| match parameter.ty {
-                Type::I32 => Ok(value.to_string()),
-                Type::TextReference { kind, .. } => self.text_reference(kind, *value),
+                Type::I32 => Ok(value.as_scalar()?.to_string()),
+                Type::TextReference { kind, .. } => self.text_reference(kind, value),
                 _ => Err("unsupported message substitution type".into()),
             })
             .collect::<Result<Vec<_>, String>>()?;

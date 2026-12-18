@@ -19,7 +19,7 @@ from effect_fixture import prepare
 from state import State, digest, inspect
 from strategy_buffs import DISC_SHA256
 from strategy_combos import arrange, write
-from technique_content import native_learning
+from named_content import Snapshot
 
 
 def cases(character, suite="characters"):
@@ -210,8 +210,8 @@ def run(args):
     out.mkdir(parents=True, exist_ok=False)
     source = State(args.state)
     observed = inspect(source)
-    catalogue = args.assets / "game/techniques.json"
-    learning = native_learning(read_json(catalogue))[args.character - 1]
+    content = Snapshot(args.assets)
+    learning = content.source_learning(source)[args.character]
     entry = out / "entry.s01"
     commands = [(0x24, [args.character]), (0x24, [4])]
     if args.character == 2:
@@ -256,7 +256,7 @@ def run(args):
         for word in (0, 4):
             locations[f"{pointer} {at:x} {offset + word:x}"] = f"owner_{name}_{word}"
     report = dict(complete=False, cases=[], character=args.character, source_sha256=source.sha256,
-        techniques_sha256=resolved_content.digest(catalogue), scope="Character-specific first autonomous admission and combo stage; not exact RNG, timing or audiovisual parity.")
+        techniques_inputs=content.dependency_hashes(), scope="Character-specific first autonomous admission and combo stage; not exact RNG, timing or audiovisual parity.")
     worker = None
     try:
         worker = BattleFixture(args.disc, movie, entry, out / "worker", fixture["marker_address"], locations,

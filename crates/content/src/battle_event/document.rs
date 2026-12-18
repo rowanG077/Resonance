@@ -1,29 +1,49 @@
 //! Event-owned scripts and actor bindings, captured before combat is suspended.
 use super::*;
-use crate::{
-    diagnostics::Diagnostics,
-    library::Snapshot,
-    preparation::{ASSET_LIMIT, JSON_LIMIT},
-};
+use crate::{diagnostics::Diagnostics, library::Snapshot, preparation::ASSET_LIMIT};
 use anyhow::{Result, ensure};
 
-pub const MAPPINGS: &str = "battle/events/mappings.json";
+pub const MAPPINGS: &str = "bindings/battle-events.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub script: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blink: Option<crate::effect::BlinkCycle>,
     pub audio: crate::battle_audio::Selection,
     pub actors: BTreeMap<u32, String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub type Key = crate::resources::Key<Definition>;
+
+impl crate::resources::Resource for Definition {
+    const FAMILY: &'static str = "battle_event";
+    const ROOT: &'static str = "battle/events";
+    const ENTRY: &'static str = "event.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.script.ends_with(".sym"),
+            "battle event requires SymphoniaScript source"
+        );
+        for path in std::iter::once(&self.script).chain(self.actors.values()) {
+            crate::library::validate_path(path)?;
+        }
+        Ok(())
+    }
+
+    fn validate_links(&self, owner: &Key, library: &crate::library::Library) -> Result<()> {
+        self.audio
+            .validate_links(library, &owner.entry_path(), "$[\"audio\"]")
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Actor {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character: Option<crate::characters::Key>,
     pub source: ActorSource,
     #[serde(
         default,
@@ -35,14 +55,14 @@ pub struct Actor {
     pub appearance: Option<crate::AppearanceTextures>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActorSource {
     Party {
-        path: String,
+        path: crate::battle_model::document::PartyKey,
     },
     Model {
-        path: String,
+        path: crate::model_preview::Key,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body_parts: Option<usize>,
     },
@@ -50,39 +70,74 @@ pub enum ActorSource {
 
 pub fn capture(
     snapshot: &mut Snapshot,
-    id: u16,
+    key: &Key,
     diagnostics: &Diagnostics,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Scene> {
     ensure!(!cancelled(), "battle event preparation cancelled");
-    let path = snapshot.resolve(MAPPINGS, u32::from(id), Some("event.json"))?;
-    let definition: Definition = snapshot.json(&path, JSON_LIMIT)?;
-    snapshot.read(&definition.script, ASSET_LIMIT)?;
-    if let Some(path) = &definition.messages {
-        snapshot.read(path, JSON_LIMIT)?;
+    let mut definition = snapshot.capture_resource(key)?;
+    let scenario = crate::scenario::capture_prepared(snapshot, &definition.script, cancelled)?;
+    let audio = &mut definition.audio;
+    for asset in scenario.program.assets() {
+        match asset.kind.as_str() {
+            // A named Sound can be an effect or a recording. The voices set accepts
+            // both, while streams requires recorded speech.
+            "sound" => {
+                audio
+                    .voices
+                    .insert(crate::sound::Key::new(asset.path.clone())?);
+            }
+            "music" => {
+                audio
+                    .music
+                    .insert(crate::music::Key::new(asset.path.clone())?);
+            }
+            _ => {}
+        }
     }
-    let settings: crate::field::settings::Settings =
-        snapshot.json(crate::field::settings::PATH, JSON_LIMIT)?;
-    let blink = definition.blink.unwrap_or(settings.blink);
+    // Keep explicit selections for inputs computed at runtime.
+    let ids =
+        symphonia_script::scenario::calls::audio_selectors(&scenario.program, &scenario.analysis)?;
+    let bindings = crate::field_audio::document::Bindings::capture(snapshot)?;
+    audio.sounds.extend(
+        ids.effects
+            .into_iter()
+            .filter_map(|id| bindings.sounds.find(id).cloned()),
+    );
+    audio.streams.extend(
+        ids.voices
+            .into_iter()
+            .filter_map(|id| bindings.voices.find(id).cloned()),
+    );
+    audio.music.extend(
+        ids.music
+            .into_iter()
+            .filter_map(|id| bindings.music.find(id).cloned()),
+    );
+    let settings =
+        snapshot.document::<crate::field::settings::Settings>(crate::field::settings::PATH)?;
+    let blink = definition.blink.unwrap_or_else(|| settings.blink.clone());
     blink.validate()?;
     let mut actors = BTreeMap::new();
+    let mut party_actors = BTreeMap::new();
     for (resource, path) in definition.actors {
         ensure!(!cancelled(), "battle event preparation cancelled");
-        let actor: Actor = snapshot.json(&path, JSON_LIMIT)?;
+        let actor = snapshot.document::<Actor>(&path)?.clone();
+        if let Some(character) = &actor.character {
+            party_actors.insert(i32::try_from(resource)?, character.clone());
+        }
         let mut parts = match &actor.source {
             ActorSource::Party { path } => {
-                let mut party: crate::battle_model::document::PartyDefinition =
-                    snapshot.json(path, JSON_LIMIT)?;
+                let mut party = snapshot.capture_resource(path)?;
                 party.take_model_parts()?
             }
             ActorSource::Model { path, body_parts } => {
-                let parts: Vec<_> = crate::model_preview::document::read(path, |resource| {
-                    snapshot.read(resource, JSON_LIMIT)
-                })?
-                .parts
-                .into_iter()
-                .map(|part| part.scene)
-                .collect();
+                let parts: Vec<_> = snapshot
+                    .capture_resource(path)?
+                    .parts
+                    .into_iter()
+                    .map(|part| part.scene)
+                    .collect();
                 let count = body_parts.unwrap_or(parts.len());
                 ensure!(
                     count > 0 && count <= parts.len(),
@@ -124,11 +179,12 @@ pub fn capture(
     }
     ensure!(!cancelled(), "battle event preparation cancelled");
     Ok(Scene {
-        joint_mappings: snapshot.json(crate::field::document::JOINT_MAPPINGS, JSON_LIMIT)?,
+        joint_mappings: snapshot.document_arc(crate::field::document::JOINT_MAPPINGS)?,
         script: definition.script,
-        messages: definition.messages,
+        program: std::sync::Arc::new(scenario.program),
         blink: Some(blink),
         audio: definition.audio,
         actors,
+        party_actors,
     })
 }

@@ -6,20 +6,20 @@ use crate::{
     preparation::{ASSET_LIMIT, JSON_LIMIT},
 };
 use anyhow::Context;
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, btree_map::Entry},
+    sync::Arc,
+};
 
-pub const PATH: &str = "world/world.json";
-pub const MAPPINGS: &str = "world/mappings.json";
-pub const ACTORS: &str = "world/actors/mappings.json";
-pub const MARKERS: &str = "world/markers/mappings.json";
-pub const CINEMATICS: &str = "world/cinematics/mappings.json";
+pub const PATH: &str = "world/world.jsonc";
+pub const ACTORS: &str = "bindings/world-actors.jsonc";
+pub const MARKERS: &str = "bindings/world-markers.jsonc";
+pub const LOCATIONS: &str = "bindings/world-locations.jsonc";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Definition {
     pub script: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     #[serde(
         default,
         skip_serializing_if = "crate::field_audio::document::Definition::is_empty"
@@ -27,23 +27,21 @@ pub struct Definition {
     pub audio: crate::field_audio::document::Definition,
     pub movement: String,
     pub encounters: String,
-    pub landmarks: String,
-    pub continents: String,
-    pub actors: String,
-    pub markers: String,
-    pub cinematics: String,
+    pub continents: BTreeMap<World, String>,
     pub dust: [String; 4],
-    pub skies: [String; 2],
+    pub skies: [ModelKey; 2],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rheairds_item: Option<crate::items::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Continent {
     /// Row-major positions retain their native travel/collision identity.
     pub terrain: Vec<Tile>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Tile {
     pub column: u8,
@@ -53,29 +51,69 @@ pub struct Tile {
     pub alternate: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Terrain {
     pub collision: String,
     pub parts: Vec<crate::ScenePart>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Model {
     pub parts: Vec<crate::ScenePart>,
+    /// A selected body may declare a separate seated flight pose and rig.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rider: Option<ModelKey>,
+    #[serde(default, skip_serializing_if = "MarkerPresentation::is_plain")]
+    pub marker_presentation: MarkerPresentation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Presentation {
-    pub world: World,
-    pub presentation: CinematicPresentation,
-    pub camera: String,
-    pub actors: BTreeMap<u8, String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub dialogue: Vec<CinematicDialogue>,
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum MarkerPresentation {
+    #[default]
+    Plain,
+    Portal,
+    FieldPoint,
 }
+impl MarkerPresentation {
+    fn is_plain(&self) -> bool {
+        *self == Self::Plain
+    }
+}
+
+pub type ModelKey = crate::resources::Key<Model>;
+
+impl crate::resources::Resource for Model {
+    const FAMILY: &'static str = "world_model";
+    const ROOT: &'static str = "world/models";
+    const ENTRY: &'static str = "model.jsonc";
+
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            !self.parts.is_empty(),
+            "world model needs at least one GLB part"
+        );
+        for part in &self.parts {
+            part.validate_definition(|_| true)?;
+        }
+        Ok(())
+    }
+}
+
+pub mod cinematics;
+pub use cinematics::Presentation;
 
 impl Continent {
     pub fn validate(&self, path: &str) -> Result<()> {
@@ -98,24 +136,36 @@ impl Continent {
 
 impl Definition {
     pub fn validate(&self) -> Result<()> {
-        for path in [
-            &self.script,
-            &self.movement,
-            &self.encounters,
-            &self.landmarks,
-            &self.continents,
-            &self.actors,
-            &self.markers,
-            &self.cinematics,
-        ]
-        .into_iter()
-        .chain(&self.messages)
-        .chain(&self.dust)
-        .chain(&self.skies)
+        ensure!(
+            self.continents.len() == 2
+                && self.continents.contains_key(&World::Sylvarant)
+                && self.continents.contains_key(&World::TetheAlla),
+            "both world continents are required"
+        );
+        for path in [&self.script, &self.movement, &self.encounters]
+            .into_iter()
+            .chain(&self.dust)
+            .chain(self.continents.values())
         {
             crate::library::validate_path(path)?;
         }
         Ok(())
+    }
+}
+
+impl crate::resources::Resource for Definition {
+    const FAMILY: &'static str = "world";
+    const ROOT: &'static str = "world";
+    const ENTRY: &'static str = "world.jsonc";
+    fn validate(&self) -> Result<()> {
+        self.validate()
+    }
+    fn validate_links(
+        &self,
+        owner: &crate::resources::Key<Self>,
+        library: &crate::library::Library,
+    ) -> Result<()> {
+        self.audio.validate_links(library, &owner.entry_path())
     }
 }
 
@@ -128,21 +178,16 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<(Definition, Package)> {
     ensure!(!cancelled(), "world preparation cancelled");
-    let definition: Definition = snapshot.json(PATH, JSON_LIMIT)?;
-    definition.validate()?;
+    let definition =
+        snapshot.capture_resource(&crate::resources::Key::<Definition>::new("world")?)?;
+    crate::scenario::capture_inputs(snapshot, &definition.script, cancelled)?;
     let mut worlds: [Vec<TerrainTile>; 2] = Default::default();
-    let continents = entries(snapshot, &definition.continents)?;
-    ensure!(
-        continents == [0, 1],
-        "world mappings must contain continents 0 and 1"
-    );
-    for id in continents {
-        ensure!(!cancelled(), "world preparation cancelled");
-        let path = snapshot.resolve(&definition.continents, id, Some("world.json"))?;
-        let continent: Continent = snapshot.json(&path, JSON_LIMIT)?;
-        continent.validate(&path)?;
-        for tile in continent.terrain {
-            worlds[id as usize].push(TerrainTile {
+    for (&world, path) in &definition.continents {
+        let continent = snapshot.selected_json::<Continent>(path, JSON_LIMIT)?;
+        continent.validate(path)?;
+        for tile in &continent.terrain {
+            ensure!(!cancelled(), "world preparation cancelled");
+            worlds[world.index()].push(TerrainTile {
                 column: tile.column,
                 row: tile.row,
                 base: terrain(snapshot, &tile.base, cancelled)?,
@@ -154,98 +199,96 @@ pub fn capture(
             });
         }
     }
-    let mut actors = BTreeMap::new();
-    for id in entries(snapshot, &definition.actors)? {
-        let path = snapshot.resolve(&definition.actors, id, Some("model.json"))?;
-        actors.insert(
-            u16::try_from(id).context("world actor ID exceeds its native range")?,
-            model(snapshot, &path, cancelled)?,
-        );
-    }
-    let mut cinematics = BTreeMap::new();
-    for id in entries(snapshot, &definition.cinematics)? {
-        let path = snapshot.resolve(&definition.cinematics, id, Some("cinematic.json"))?;
-        let presentation: Presentation = snapshot.json(&path, JSON_LIMIT)?;
-        let actors = presentation
-            .actors
+    let landmarks = Landmarks::from_catalogue(&snapshot.capture_catalogue::<Landmark>(cancelled)?)?;
+    let native_actors = snapshot
+        .document::<crate::resources::NativeBindings<Model>>(ACTORS)?
+        .clone();
+    let native_markers = snapshot
+        .document::<crate::resources::NativeBindings<Model>>(MARKERS)?
+        .clone();
+    let mut models = BTreeMap::new();
+    capture_models(
+        snapshot,
+        &mut models,
+        native_actors
             .iter()
-            .map(|(&id, path)| Ok((id, model(snapshot, path, cancelled)?)))
-            .collect::<Result<_>>()?;
-        cinematics.insert(
-            u16::try_from(id).context("world cinematic ID exceeds its native range")?,
-            Cinematic {
-                world: presentation.world,
-                presentation: presentation.presentation,
-                actors,
-                camera: crate::camera_motion::CameraMotion::decode(
-                    &snapshot.read(&presentation.camera, ASSET_LIMIT)?,
-                )?,
-                dialogue: presentation.dialogue,
-            },
-        );
-    }
-    let skies = [
-        model(snapshot, &definition.skies[0], cancelled)?,
-        model(snapshot, &definition.skies[1], cancelled)?,
-    ];
-    for path in definition
-        .dust
-        .iter()
-        .chain([&definition.script])
-        .chain(&definition.messages)
-    {
-        ensure!(!cancelled(), "world preparation cancelled");
+            .chain(native_markers.iter())
+            .map(|(_, key)| key)
+            .chain(&definition.skies)
+            .chain(landmarks.worlds.iter().flatten().filter_map(
+                |location| match &location.marker {
+                    Marker::Model(key) => Some(key),
+                    _ => None,
+                },
+            )),
+        cancelled,
+    )?;
+    for path in &definition.dust {
         snapshot
             .read(path, ASSET_LIMIT)
             .with_context(|| format!("{PATH} refers to {path}"))?;
     }
     let package = Package {
         script: definition.script.clone(),
-        messages: definition.messages.clone(),
-        movement: snapshot.json(&definition.movement, JSON_LIMIT)?,
-        encounters: snapshot.json(&definition.encounters, JSON_LIMIT)?,
-        landmarks: snapshot.json(&definition.landmarks, JSON_LIMIT)?,
+        movement: Arc::unwrap_or_clone(snapshot.selected_json(&definition.movement, JSON_LIMIT)?),
+        encounters: Arc::unwrap_or_clone(
+            snapshot.selected_json(&definition.encounters, JSON_LIMIT)?,
+        ),
+        landmarks,
         worlds,
         visuals: Visuals {
             dust: definition.dust.clone(),
-            actors,
-            markers: capture_markers(snapshot, &definition.markers, cancelled)?,
-            skies,
-            cinematics,
+            models,
+            native_actors,
+            skies: definition.skies.clone(),
+            cinematics: BTreeMap::new(),
         },
+        rheairds_item: definition.rheairds_item.clone(),
     };
-    // Every semantic reference was read above; there is no inventory to consult.
     package.validate_content(|_| true)?;
     ensure!(!cancelled(), "world preparation cancelled");
     Ok((definition, package))
 }
 
-pub fn capture_markers(
-    snapshot: &mut Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<[BTreeMap<u8, Vec<crate::ScenePart>>; 2]> {
-    let mut worlds: [BTreeMap<u8, Vec<crate::ScenePart>>; 2] = Default::default();
-    for id in entries(snapshot, path)? {
-        // As with location IDs, the upper byte identifies the world. This keeps
-        // ordinary per-ID mod overrides and lets both worlds share one owner.
-        let world = worlds
-            .get_mut((id / 256) as usize)
-            .context("unknown marker world")?;
-        let marker = (id % 256) as u8;
-        ensure!(marker != 0, "world marker zero is reserved");
-        let owner = snapshot.resolve(path, id, Some("model.json"))?;
-        world.insert(marker, model(snapshot, &owner, cancelled)?);
+/// Capture selected owners through the same namespace and model preparation path.
+pub fn model_closure<'a>(
+    library: &crate::library::Library,
+    keys: impl IntoIterator<Item = &'a ModelKey>,
+) -> Result<std::collections::BTreeSet<ModelKey>> {
+    let mut pending: Vec<_> = keys.into_iter().cloned().collect();
+    let mut selected = std::collections::BTreeSet::new();
+    while let Some(key) = pending.pop() {
+        if selected.insert(key.clone())
+            && let Some(rider) = &library.catalogue::<Model>()?.get(&key)?.rider
+        {
+            pending.push(rider.clone());
+        }
     }
-    Ok(worlds)
+    Ok(selected)
+}
+pub fn capture_models<'a>(
+    snapshot: &mut Snapshot,
+    models: &mut BTreeMap<ModelKey, Vec<crate::ScenePart>>,
+    keys: impl IntoIterator<Item = &'a ModelKey>,
+    cancelled: &impl Fn() -> bool,
+) -> Result<()> {
+    for key in model_closure(snapshot.library(), keys)? {
+        if let Entry::Vacant(slot) = models.entry(key) {
+            let parts = model(snapshot, slot.key(), cancelled)?;
+            slot.insert(parts);
+        }
+    }
+    Ok(())
 }
 
-pub(super) fn entries(snapshot: &mut Snapshot, mapping: &str) -> Result<Vec<u32>> {
-    Ok(snapshot
-        .mappings(mapping)?
-        .iter()
-        .map(|(id, _)| id)
-        .collect())
+fn model(
+    snapshot: &mut Snapshot,
+    key: &ModelKey,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Vec<crate::ScenePart>> {
+    ensure!(!cancelled(), "world model preparation cancelled");
+    let definition = snapshot.capture_resource(key)?;
+    prepare_parts(snapshot, definition.parts, &key.entry_path(), cancelled)
 }
 
 fn terrain(
@@ -254,23 +297,13 @@ fn terrain(
     cancelled: &impl Fn() -> bool,
 ) -> Result<TileResources> {
     ensure!(!cancelled(), "world terrain preparation cancelled");
-    let terrain: Terrain = snapshot.json(path, JSON_LIMIT)?;
+    let terrain = Arc::unwrap_or_clone(snapshot.selected_json::<Terrain>(path, JSON_LIMIT)?);
     let ground = super::collision_mesh::decode(&snapshot.read(&terrain.collision, ASSET_LIMIT)?)
         .with_context(|| format!("{path} collision {}", terrain.collision))?;
     Ok(TileResources {
         ground,
         parts: prepare_parts(snapshot, terrain.parts, path, cancelled)?,
     })
-}
-
-fn model(
-    snapshot: &mut Snapshot,
-    path: &str,
-    cancelled: &impl Fn() -> bool,
-) -> Result<Vec<crate::ScenePart>> {
-    ensure!(!cancelled(), "world model preparation cancelled");
-    let model: Model = snapshot.json(path, JSON_LIMIT)?;
-    prepare_parts(snapshot, model.parts, path, cancelled)
 }
 
 fn prepare_parts(
@@ -289,13 +322,13 @@ fn prepare_parts(
                 .read(resource, ASSET_LIMIT)
                 .with_context(|| format!("{path} refers to {resource}"))?;
         }
-        for clip in &mut part.clips {
-            ensure!(!cancelled(), "world motion preparation cancelled");
-            let motion = clip
-                .decode_motion(&snapshot.read(&clip.motion, ASSET_LIMIT)?, &part.bone_names)
-                .with_context(|| format!("{path} motion {}", clip.motion))?;
-            clip.duration_seconds = motion.duration_frames / crate::animation::FRAME_HZ;
-        }
+        part.prepare_motions(
+            |motion| {
+                ensure!(!cancelled(), "world motion preparation cancelled");
+                snapshot.read(motion, ASSET_LIMIT)
+            },
+            &format!("{path} motion"),
+        )?;
     }
     Ok(parts)
 }
@@ -307,57 +340,87 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; loads only the named world markers"]
     fn named_world_marker_mods_share_owners_and_override_one_machine_id() -> Result<()> {
-        use crate::library::Library;
+        use crate::{library::Library, resources::NativeBindings};
         use std::{fs, path::Path};
+        fn markers(snapshot: &mut Snapshot) -> Result<BTreeMap<u32, Vec<crate::ScenePart>>> {
+            let bindings: NativeBindings<Model> = snapshot.json(MARKERS, JSON_LIMIT)?;
+            assert_eq!(bindings.target(16)?, bindings.target(272)?);
+            let mut models = BTreeMap::new();
+            capture_models(
+                snapshot,
+                &mut models,
+                bindings.iter().map(|(_, key)| key),
+                &|| false,
+            )?;
+            Ok(bindings
+                .iter()
+                .map(|(id, key)| (id, models[key].clone()))
+                .collect())
+        }
         let root =
             std::env::var_os("RESONANCE_TEST_ASSETS").context("set RESONANCE_TEST_ASSETS")?;
         let root = Path::new(&root);
         let modifications = tempfile::tempdir()?;
         let library = Library::open_paths(root, &[modifications.path().to_owned()])?;
         let mut retained = library.snapshot();
-        let before = capture_markers(&mut retained, MARKERS, &|| false)?;
-        assert_eq!(before.each_ref().map(BTreeMap::len), [17, 10]);
-        let path = "world/markers/stone-guidepost/model.json";
-        let mut model: Model = serde_json::from_slice(&fs::read(root.join(path))?)?;
+        let before = markers(&mut retained)?;
+        assert_eq!(before.keys().filter(|&&id| id < 256).count(), 17);
+        assert_eq!(before.keys().filter(|&&id| id >= 256).count(), 10);
+        let key = ModelKey::new("world/models/markers/stone-guidepost")?;
+        let mut model: Model = retained.capture_resource(&key)?;
         model.parts[0].translation = [10., 20., 30.];
-        fs::create_dir_all(modifications.path().join(path).parent().unwrap())?;
-        fs::write(modifications.path().join(path), serde_json::to_vec(&model)?)?;
-        let shared = capture_markers(
-            &mut Library::open_paths(root, &[modifications.path().to_owned()])?.snapshot(),
-            MARKERS,
-            &|| false,
-        )?;
-        assert_eq!(shared[0][&16][0].translation, [10., 20., 30.]);
-        assert_eq!(shared[1][&16][0].translation, [10., 20., 30.]);
+        let path = modifications.path().join(key.entry_path());
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&model)?)?;
+        let mut shared_view =
+            Library::open_paths(root, &[modifications.path().to_owned()])?.snapshot();
+        let shared = markers(&mut shared_view)?;
+        assert_eq!(shared[&16][0].translation, [10., 20., 30.]);
+        assert_eq!(shared[&272][0].translation, [10., 20., 30.]);
         model.parts[0].translation = [40., 50., 60.];
-        let separate = modifications
-            .path()
-            .join("world/markers/my-guidepost/model.json");
-        fs::create_dir_all(separate.parent().unwrap())?;
-        fs::write(separate, serde_json::to_vec(&model)?)?;
-        // One owner rebinds one machine ID; the other markers are inherited.
-        let owner = modifications.path().join("world/markers/mappings/272.json");
-        fs::create_dir_all(owner.parent().unwrap())?;
-        fs::write(owner, br#""my-guidepost""#)?;
-        let changed = capture_markers(
-            &mut Library::open_paths(root, &[modifications.path().to_owned()])?.snapshot(),
-            MARKERS,
+        let separate = ModelKey::new("world/models/markers/my-guidepost")?;
+        let path = modifications.path().join(separate.entry_path());
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&model)?)?;
+        let bindings: NativeBindings<Model> = shared_view.json(MARKERS, JSON_LIMIT)?;
+        let changed_bindings = NativeBindings::new(bindings.iter().map(|(id, key)| {
+            (
+                id,
+                if id == 272 {
+                    separate.clone()
+                } else {
+                    key.clone()
+                },
+            )
+        }))?;
+        let path = modifications.path().join(MARKERS);
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, serde_json::to_vec(&changed_bindings)?)?;
+        let mut changed_view =
+            Library::open_paths(root, &[modifications.path().to_owned()])?.snapshot();
+        let mut models = BTreeMap::new();
+        capture_models(
+            &mut changed_view,
+            &mut models,
+            changed_bindings.iter().map(|(_, key)| key),
             &|| false,
         )?;
-        assert_eq!(changed[0][&16][0].translation, [10., 20., 30.]);
-        assert_eq!(changed[1][&16][0].translation, [40., 50., 60.]);
-        for world in 0..2 {
-            for (&id, original) in &before[world] {
-                if id != 16 {
-                    assert_eq!(
-                        serde_json::to_value(original)?,
-                        serde_json::to_value(&changed[world][&id])?
-                    );
-                }
+        let changed: BTreeMap<_, _> = changed_bindings
+            .iter()
+            .map(|(id, key)| (id, models[key].clone()))
+            .collect();
+        assert_eq!(changed[&16][0].translation, [10., 20., 30.]);
+        assert_eq!(changed[&272][0].translation, [40., 50., 60.]);
+        for (&id, original) in &before {
+            if id != 16 && id != 272 {
+                assert_eq!(
+                    serde_json::to_value(original)?,
+                    serde_json::to_value(&changed[&id])?
+                );
             }
         }
         assert_eq!(
-            serde_json::to_value(capture_markers(&mut retained, MARKERS, &|| false)?)?,
+            serde_json::to_value(markers(&mut retained)?)?,
             serde_json::to_value(before)?
         );
         Ok(())

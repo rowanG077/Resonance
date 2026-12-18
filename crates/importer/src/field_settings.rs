@@ -1,5 +1,5 @@
 //! Shared field effects from the executable's small sprite tables and native TPLs.
-use crate::{compression, dol, menu_sprites, text};
+use crate::{compression, dol, menu_sprites, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     effect::{
@@ -44,9 +44,7 @@ fn source(extracted: &Path, exe: &[u8], address: u32) -> Result<Vec<u8>> {
 
 fn image(tpl: &[u8], index: usize) -> Result<Vec<u8>> {
     let (width, height, rgba) = menu_sprites::decode_image(tpl, index)?;
-    Ok(resonance_asset_writer::gpu::encode_rgba8(
-        width, height, &rgba,
-    )?)
+    resonance_asset_writer::gpu::encode_rgba8(width, height, &rgba)
 }
 
 fn toon_image(tpl: &[u8]) -> Result<Vec<u8>> {
@@ -87,16 +85,16 @@ fn float(exe: &[u8], address: u32) -> Result<f32> {
 fn palette(exe: &[u8]) -> Result<Vec<[u8; 4]>> {
     Ok(
         dol::slice(exe, 0x8020_A240, effect::FIELD_PALETTE_COLORS * 4)?
-            .chunks_exact(4)
-            .map(|row| row.try_into().unwrap())
-            .collect(),
+            .as_chunks::<4>()
+            .0
+            .to_vec(),
     )
 }
 
 fn frames(exe: &[u8], address: u32, size: usize, limit: u8) -> Result<Vec<u8>> {
     let table = dol::slice(exe, address, size)?;
     let mut result = Vec::new();
-    for row in table.chunks_exact(4) {
+    for row in table.as_chunks::<4>().0 {
         if row[0] == 0xFD {
             break;
         }
@@ -168,7 +166,7 @@ fn sprite(exe: &[u8], id: u16) -> Result<SpriteRecipe> {
     };
     let mut frames = Vec::new();
     let mut repeat = false;
-    for row in rows[4..].chunks_exact(4) {
+    for row in rows[4..].as_chunks::<4>().0 {
         let duration = i16::from_be_bytes([row[2], row[3]]);
         if !frames.is_empty() && matches!(duration, -1 | 0) {
             repeat = duration == -1;
@@ -288,7 +286,7 @@ fn environment() -> Result<EnvironmentDefaults> {
     }))?)
 }
 
-pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
+pub fn cook(root: &Path, library: &Path) -> Result<()> {
     let extracted = &root.join("disc1");
     let exe = fs::read(extracted.join("sys/main.dol"))?;
     let effects = source(extracted, &exe, 0x8017a568)?;
@@ -306,11 +304,11 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
         ("lightning-and-flames", 7),
         ("flashback-mask", 8),
     ] {
-        crate::output::write(&library.join(&path(role)), &image(&effects, index)?)?;
+        output::write(&library.join(path(role)), &image(&effects, index)?)?;
     }
-    crate::output::write(&library.join(&path("status")), &image(&status, 0)?)?;
-    crate::output::write(&library.join(&path("dust")), &image(&sand, 0)?)?;
-    crate::output::write(&library.join(&path("toon-ramp")), &toon_image(&toon)?)?;
+    output::write(&library.join(path("status")), &image(&status, 0)?)?;
+    output::write(&library.join(path("dust")), &image(&sand, 0)?)?;
+    output::write(&library.join(path("toon-ramp")), &toon_image(&toon)?)?;
     let palette = palette(&exe)?;
     let mut sprites = BTreeMap::new();
     for id in effect::sprite::all() {
@@ -319,7 +317,7 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
     let field_effects = FieldEffects {
         emote_texture: path("emotes"),
         status_texture: path("status"),
-        flashback_mask: Some(path("flashback-mask")),
+        flashback_mask: path("flashback-mask"),
         sprites,
         palette: palette.clone(),
         refraction: RefractionRecipe {
@@ -369,5 +367,5 @@ pub fn cook_field_settings(root: &Path, library: &Path) -> Result<()> {
         save_point: save_point(&exe)?,
         environment: environment()?,
     };
-    crate::output::json(&library.join("fields/settings.json"), &settings)
+    output::json(&library.join("fields/settings.jsonc"), &settings)
 }

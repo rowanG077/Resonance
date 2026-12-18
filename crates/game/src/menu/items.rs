@@ -1,5 +1,8 @@
 use super::*;
-use resonance_content::menu_data::{ItemAttention, ItemUse, ItemView, RENAME_GEM};
+use resonance_content::menu_data::{ItemAttention, ItemUse, ItemView};
+use symphonia_constants::InventoryTab;
+use symphonia_constants::ItemCategory;
+use symphonia_constants::ServiceCue;
 mod transform;
 
 pub const VISIBLE_ITEMS: usize = 18;
@@ -82,7 +85,7 @@ impl Default for Inventory {
             page_fade: 0,
             page_closing: false,
             destination: None,
-            category: 1,
+            category: InventoryTab::Items.index(),
             row: 0,
             first: 0,
             scroll: 0,
@@ -268,8 +271,8 @@ impl Menu {
         let needs: Vec<_> = party
             .formation
             .iter()
-            .map(|&id| {
-                let member = &party.members[usize::from(id - 1)];
+            .map(|key| {
+                let member = party.member(key).expect("validated formation member");
                 let stats = member.stats(data);
                 ItemNeeds {
                     hp: [i64::from(member.hp), i64::from(stats.hp)],
@@ -282,14 +285,16 @@ impl Menu {
             .collect();
         self.inventory_items()
             .into_iter()
-            .map(|id| ItemRow {
-                id,
-                count: party.items[&id],
-                recent: party.recent_items.contains(&id),
-                urgent: data.items[usize::from(id)].field_usable
-                    && needs
-                        .iter()
-                        .any(|need| need.urgent(data.items[usize::from(id)].attention)),
+            .map(|id| {
+                let key = data.item_ui_key(id).expect("inventory UI handle");
+                let item = &data.items[key];
+                ItemRow {
+                    id,
+                    count: party.items[key],
+                    recent: party.recent_items.contains(key),
+                    urgent: item.field_usable
+                        && needs.iter().any(|need| need.urgent(item.attention)),
+                }
             })
             .collect()
     }
@@ -302,27 +307,34 @@ impl Menu {
         let source: Vec<_> = if self.inventory.category == 0 && !transforming {
             party.recent_items.clone()
         } else {
-            party.items.keys().copied().collect()
+            party.items.keys().cloned().collect()
         };
         let mut items = source
             .into_iter()
-            .filter(|id| {
-                if !party.items.contains_key(id) {
+            .filter(|key| {
+                if !party.items.contains_key(key) {
                     return false;
                 }
-                let item = &data.items[usize::from(*id)];
+                let item = &data.items[key];
                 if transforming {
-                    return item.transforms_to != 0;
+                    item.transforms_to.is_some()
+                } else {
+                    self.inventory.category == 0
+                        || item.inventory_category() == Some(self.inventory.category)
                 }
-                self.inventory.category == 0
-                    || item.inventory_category() == Some(self.inventory.category)
+            })
+            .map(|key| {
+                data.item_ui_handle(&key)
+                    .expect("validated inventory catalogue")
             })
             .collect::<Vec<_>>();
         if transforming {
             items.sort_by_key(|&id| {
+                let item = data.item_ui(id).expect("item UI handle");
                 (
-                    data.items[usize::from(id)].category,
-                    data.item_text(id).ok().map(|text| text.name.as_str()),
+                    item.category,
+                    data.item_ui_text(id).ok().map(|text| text.name.as_str()),
+                    item.sort_priority(),
                 )
             });
         } else {
@@ -338,11 +350,11 @@ impl Menu {
         let data = &self.resources.as_ref().unwrap().data;
         let has_figurines = !self.party().figurines.is_empty();
         items.sort_by_key(|&id| {
-            let item = &data.items[usize::from(id)];
-            let priority = match category {
-                1 => !item.field_usable,
-                8 => {
-                    !(id == RENAME_GEM
+            let item = &data.item_ui(id).expect("item UI handle");
+            let priority = match InventoryTab::ALL.get(category) {
+                Some(InventoryTab::Items) => !item.field_usable,
+                Some(InventoryTab::KeyItems) => {
+                    !(item.view == Some(ItemView::NameEditor)
                         || match item.view {
                             Some(ItemView::FigurineBook) => has_figurines,
                             Some(_) => true,
@@ -353,13 +365,18 @@ impl Menu {
             };
             (
                 priority,
-                if category == 8 { 0 } else { item.category },
-                data.item_text(id).ok().map(|text| text.name.as_str()),
+                if category == InventoryTab::KeyItems.index() {
+                    ItemCategory::Unclassified
+                } else {
+                    item.category
+                },
+                data.item_ui_text(id).ok().map(|text| text.name.as_str()),
+                item.sort_priority(),
             )
         });
     }
 
-    pub(super) fn step_items(&mut self, input: Input) -> Option<i16> {
+    pub(super) fn step_items(&mut self, input: Input) -> Option<ServiceCue> {
         self.inventory.scroll = (self.inventory.scroll + self.inventory.scroll.signum()) % 5;
         if self.inventory.scroll != 0
             || (matches!(self.inventory.focus, Focus::Target | Focus::Transform(_))
@@ -369,7 +386,7 @@ impl Menu {
         }
         if input == Some(MenuAction::Details) {
             self.item_statistics = !self.item_statistics;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         use MenuAction::*;
         let [left, right, up, down, page_up, page_down] =
@@ -390,11 +407,15 @@ impl Menu {
                         .unwrap()
                         .progress_mut()
                         .party
-                        .change_item(&resources.session, id, -1)
-                        .map(|changed| changed.then_some(2));
+                        .change_item(
+                            &resources.session,
+                            resources.data.item_ui_key(id).expect("item UI handle"),
+                            -1,
+                        )
+                        .map(|changed| changed.then_some(ServiceCue::Confirm));
                     return self.item_result(result);
                 }
-                return Some(2);
+                return Some(ServiceCue::Confirm);
             }
             return None;
         }
@@ -412,7 +433,7 @@ impl Menu {
                     self.inventory.clamp(self.inventory_items().len());
                 }
             }
-            return Some(3);
+            return Some(ServiceCue::Cancel);
         }
         if self.inventory.focus == Focus::List && (matches!(input, Some(PreviousTab | NextTab)))
             || self.inventory.focus == Focus::Categories && (left || right)
@@ -425,7 +446,7 @@ impl Menu {
             self.inventory.category = (self.inventory.category + if previous { 8 } else { 1 }) % 9;
             self.inventory.row = 0;
             self.inventory.first = 0;
-            return Some(1);
+            return Some(ServiceCue::Navigate);
         }
         match self.inventory.focus {
             Focus::Categories => {
@@ -433,7 +454,7 @@ impl Menu {
                     self.inventory.focus = Focus::List;
                     self.inventory.row = 0;
                     self.inventory.first = 0;
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::Target => {
@@ -456,66 +477,68 @@ impl Menu {
                 }
                 if input == Some(Confirm) {
                     let id = selected?;
-                    let target = usize::from(party.formation[self.inventory.target] - 1);
-                    if id == RENAME_GEM {
+                    let target = party
+                        .member_index(&party.formation[self.inventory.target])
+                        .ok()?;
+                    let key = resources.data.item_ui_key(id)?.clone();
+                    if resources.data.items[&key].view == Some(ItemView::NameEditor) {
                         return Some(if self.open_rename(rename::Origin::Items, target) {
-                            2
+                            ServiceCue::Confirm
                         } else {
-                            4
+                            ServiceCue::Error
                         });
                     }
-                    let result = if let Some(kind) =
-                        resources.session.items[usize::from(id)].equipment_kind
-                    {
-                        let slot = party.members[target].preferred_equipment_slot(kind)?;
+                    let result = if let Some(kind) = resources.session.items[&key].equipment_kind {
+                        let slot = party.members[target].preferred_equipment_slot(kind);
                         if party.members[target].knocked_out() {
-                            return Some(4);
+                            return Some(ServiceCue::Error);
                         }
-                        let equipped = party.members[target].equipment[slot] == id;
+                        let equipped = party.members[target].equipment[slot].as_ref() == Some(&key);
                         party
-                            .equip_slot(&resources.session, target, slot, id)
-                            .map(|changed| (changed || equipped).then_some(2))
+                            .equip_slot(&resources.session, target, slot, Some(&key))
+                            .map(|changed| (changed || equipped).then_some(ServiceCue::Confirm))
+                            .map_err(|error| error.to_string())
                     } else {
-                        party.use_item(&resources.session, &resources.data, id, target)
+                        party.use_item(&resources.session, &resources.data, &key, target)
                     };
-                    if !party.items.contains_key(&id) {
+                    if !party.items.contains_key(&key) {
                         self.inventory.target_closing = true;
                     }
                     return self.item_result(if self.inventory.target_all {
-                        result.map(|cue| cue.map(|_| 2))
+                        result.map(|cue| cue.map(|_| ServiceCue::Confirm))
                     } else {
                         result
                     });
                 }
-                return (old != self.inventory.target).then_some(1);
+                return (old != self.inventory.target).then_some(ServiceCue::Navigate);
             }
             Focus::Discard(yes) => {
                 if up || down {
                     self.inventory.focus = Focus::Discard(!yes);
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if input == Some(Confirm) {
                     self.inventory.focus = Focus::List;
                     if !yes {
-                        return Some(2);
+                        return Some(ServiceCue::Confirm);
                     }
                     let id = selected?;
                     let message = match (|| -> anyhow::Result<String> {
                         Ok(resources
                             .data
                             .label("discarded")?
-                            .replace("%s", &resources.data.item_text(id)?.name))
+                            .replace("%s", &resources.data.item_ui_text(id)?.name))
                     })() {
                         Ok(text) => text,
                         Err(error) => {
                             self.report_failure("Item description unavailable", error);
-                            return Some(4);
+                            return Some(ServiceCue::Error);
                         }
                     };
                     // Keep the item row visible until the player acknowledges it.
                     self.inventory.pending_discard = Some(id);
                     self.inventory.notice = Some(message);
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
             }
             Focus::List | Focus::Transform(_) => {
@@ -524,16 +547,16 @@ impl Menu {
                 if page_up && first != 0 {
                     self.inventory.first = first.saturating_sub(VISIBLE_ITEMS);
                     self.inventory.row -= first - self.inventory.first;
-                    return Some(38);
+                    return Some(ServiceCue::Page);
                 }
                 if page_down && first + VISIBLE_ITEMS < items.len() {
                     self.inventory.first += VISIBLE_ITEMS;
                     self.inventory.row = (old + VISIBLE_ITEMS).min(items.len() - 1);
-                    return Some(38);
+                    return Some(ServiceCue::Page);
                 }
                 if up && old < 2 && self.inventory.focus == Focus::List {
                     self.inventory.focus = Focus::Categories;
-                    return Some(1);
+                    return Some(ServiceCue::Navigate);
                 }
                 if left {
                     self.inventory.row = old.saturating_sub(1);
@@ -552,11 +575,13 @@ impl Menu {
                     (self.inventory.first as isize - first as isize).signum() as i8;
                 let selected = items.get(self.inventory.row).copied();
                 if input == Some(Alternate) && self.inventory.focus == Focus::List {
-                    if selected.is_some_and(|id| resources.data.items[usize::from(id)].price != 0) {
+                    if selected.is_some_and(|id| {
+                        resources.data.item_ui(id).expect("item UI handle").price != 0
+                    }) {
                         self.inventory.focus = Focus::Discard(false);
-                        return Some(2);
+                        return Some(ServiceCue::Confirm);
                     }
-                    return Some(4);
+                    return Some(ServiceCue::Error);
                 }
                 if input == Some(Confirm)
                     && let Some(id) = selected
@@ -564,12 +589,15 @@ impl Menu {
                     if matches!(self.inventory.focus, Focus::Transform(_)) {
                         return Some(self.preview_transformation(id));
                     }
-                    let definition = &resources.data.items[usize::from(id)];
-                    if let Some(view) = definition.view {
+                    let key = resources.data.item_ui_key(id)?;
+                    let definition = &resources.data.items[key];
+                    if let Some(view) = definition.view.filter(|view| *view != ItemView::NameEditor)
+                    {
                         if view == ItemView::FigurineBook && self.party().figurines.is_empty() {
-                            return Some(4);
+                            return Some(ServiceCue::Error);
                         }
                         let destination = match view {
+                            ItemView::NameEditor => unreachable!("name editor selects a target"),
                             ItemView::CollectorsBook => Page::Collection,
                             ItemView::MonsterList => Page::Monsters,
                             ItemView::FigurineBook => Page::Figurines,
@@ -579,23 +607,30 @@ impl Menu {
                                 Page::WorldMap
                             }
                         };
-                        return Some(if self.close_items(destination) { 2 } else { 4 });
+                        return Some(if self.close_items(destination) {
+                            ServiceCue::Confirm
+                        } else {
+                            ServiceCue::Error
+                        });
                     }
                     match definition.field_use {
                         Some(ItemUse::Recover { party: true, .. }) => {
-                            if !self.party().can_use_group_item(&resources.data, id) {
-                                return Some(4);
+                            if !self.party().can_use_group_item(
+                                &resources.data,
+                                resources.data.item_ui_key(id)?,
+                            ) {
+                                return Some(ServiceCue::Error);
                             }
                             if let Err(error) = resources.data.item_group_prompt() {
                                 self.report_failure("Item prompt unavailable", error);
-                                return Some(4);
+                                return Some(ServiceCue::Error);
                             }
                             self.inventory.focus = Focus::Target;
                         }
                         Some(ItemUse::Transform) => {
                             if let Err(error) = resources.data.item_bottle_count() {
                                 self.report_failure("Item prompt unavailable", error);
-                                return Some(4);
+                                return Some(ServiceCue::Error);
                             }
                             return Some(self.open_transformation(id));
                         }
@@ -608,7 +643,7 @@ impl Menu {
                                 Ok(text) => text.to_owned(),
                                 Err(error) => {
                                     self.report_failure("Item notice unavailable", error);
-                                    return Some(4);
+                                    return Some(ServiceCue::Error);
                                 }
                             };
                             let target = self.member_index();
@@ -618,26 +653,29 @@ impl Menu {
                                 .unwrap()
                                 .progress_mut()
                                 .party
-                                .use_item(&resources.session, &resources.data, id, target);
+                                .use_item(
+                                    &resources.session,
+                                    &resources.data,
+                                    resources.data.item_ui_key(id)?,
+                                    target,
+                                );
                             if matches!(result, Ok(Some(_))) {
                                 self.inventory.notice = Some(notice);
                             }
                             return self.item_result(result);
                         }
                         Some(_) => self.inventory.focus = Focus::Target,
-                        None if resources.session.items[usize::from(id)]
-                            .equipment_kind
-                            .is_some() =>
-                        {
+                        None if resources.session.items[key].equipment_kind.is_some() => {
                             self.inventory.focus = Focus::Target
                         }
-                        None if id == RENAME_GEM => self.inventory.focus = Focus::Target,
-                        None => return Some(4),
+                        None if definition.view == Some(ItemView::NameEditor) => {
+                            self.inventory.focus = Focus::Target
+                        }
+                        None => return Some(ServiceCue::Error),
                     }
                     if self.inventory.focus == Focus::Target {
-                        self.inventory.target_equipment = resources.session.items[usize::from(id)]
-                            .equipment_kind
-                            .is_some();
+                        self.inventory.target_equipment =
+                            resources.session.items[key].equipment_kind.is_some();
                         self.inventory.target_all = matches!(
                             definition.field_use,
                             Some(ItemUse::Recover { party: true, .. })
@@ -649,15 +687,15 @@ impl Menu {
                         }
                         self.inventory.target_preview = self.inventory.target;
                     }
-                    return Some(2);
+                    return Some(ServiceCue::Confirm);
                 }
-                return (old != self.inventory.row).then_some(1);
+                return (old != self.inventory.row).then_some(ServiceCue::Navigate);
             }
         }
         None
     }
 
-    fn item_result(&mut self, result: Result<Option<i16>, String>) -> Option<i16> {
+    fn item_result(&mut self, result: Result<Option<ServiceCue>, String>) -> Option<ServiceCue> {
         match result {
             Ok(Some(cue)) => {
                 self.party_changed = true;
@@ -670,10 +708,10 @@ impl Menu {
                 }
                 Some(cue)
             }
-            Ok(None) => Some(4),
+            Ok(None) => Some(ServiceCue::Error),
             Err(error) => {
                 self.notice = Some(error);
-                Some(4)
+                Some(ServiceCue::Error)
             }
         }
     }

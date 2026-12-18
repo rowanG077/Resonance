@@ -3,6 +3,7 @@ use super::item_tests::{
     PreparedFixture, command_visit as visit, edge, enter_battle, escape,
     prepared_fixture_with_story, step,
 };
+use super::test_support::{native_handle, native_key};
 use super::*;
 use crate::battle::command;
 use crate::menu::{
@@ -12,15 +13,17 @@ use crate::menu::{
 use resonance_battle::{ActionRequest, Activity, BattleFrame, BattleInput, item::Release};
 
 fn fixture(story: i32) -> Result<PreparedFixture> {
-    prepared_fixture_with_story(&[3, 1], 2, &[(3, 66), (1, 1)], story, |party, _, _| {
+    prepared_fixture_with_story(&[3, 1], 2, &[(3, 66), (1, 1)], story, |party, data, _| {
         party.members[0].level = 1;
         party.members[2].level = 2;
-        party.members[0].shortcuts = [1, 0, 0, 0];
-        party.members[0].unison_arte = Some(1);
-        party.members[2].shortcuts = [66, 0, 0, 0];
-        party.members[2].unison_arte = Some(66);
-        party.members[0].technique_uses.insert(1, 17);
-        party.members[2].technique_uses.insert(66, 49);
+        let first = native_key(data, 1)?;
+        let fire_ball = native_key(data, 66)?;
+        party.members[0].shortcuts = [Some(first.clone()), None, None, None];
+        party.members[0].unison_arte = Some(first.clone());
+        party.members[2].shortcuts = [Some(fire_ball.clone()), None, None, None];
+        party.members[2].unison_arte = Some(fire_ball.clone());
+        party.members[0].technique_uses.insert(first, 17);
+        party.members[2].technique_uses.insert(fire_ball, 49);
         Ok(())
     })
 }
@@ -122,7 +125,7 @@ fn unison_locked_row_stays_locked_and_unlocked_entry_refreshes_party() -> Result
 fn empty_unison_choices_are_disabled_and_cancel_keeps_battle_running() -> Result<()> {
     let mut f = prepared_fixture_with_story(&[1], 2, &[], UNLOCK_STORY, |party, _, _| {
         party.members[0].techniques.clear();
-        party.members[0].shortcuts = [0; 4];
+        party.members[0].shortcuts = std::array::from_fn(|_| None);
         Ok(())
     })?;
     ready(&mut f)?;
@@ -145,12 +148,17 @@ fn unison_loadout_is_saved_independently_without_reloading_held_cast_or_item() -
     for casting in [false, true] {
         let mut f = fixture(UNLOCK_STORY)?;
         ready(&mut f)?;
+        let fire_ball: ArteKey = native_key(&f.candidate.session, 66)?;
+        let prepared_fire_ball =
+            resonance_battle::TechniqueId(native_handle::<ArteEntry>(&f.candidate.session, 66)?);
+        let item: ItemKey = native_key(&f.candidate.session, 1)?;
+        let item_handle = f.candidate.menus.item_ui_handle(&item)?;
         let actor = f.candidate.setup.actors[0].0;
         if casting {
             let target = f.battle.target(actor).context("missing Fire Ball target")?;
             let action = f
                 .battle
-                .prepared_technique(actor, resonance_battle::TechniqueId(66))
+                .prepared_technique(actor, prepared_fire_ball)
                 .unwrap()
                 .action;
             f.candidate.world_update(
@@ -172,7 +180,7 @@ fn unison_loadout_is_saved_independently_without_reloading_held_cast_or_item() -
         f.battle.queue_item(Release {
             user: actor,
             target: actor,
-            item: 1,
+            item: item_handle,
         })?;
         if !casting {
             step(&mut f.candidate, &mut f.battle)?;
@@ -187,16 +195,25 @@ fn unison_loadout_is_saved_independently_without_reloading_held_cast_or_item() -
         let pending = f.battle.pending_item();
         shared(&mut f, Some(MenuAction::Alternate))?;
         assert_eq!(f.candidate.party.members[2].unison_arte, None);
-        assert_eq!(f.candidate.party.members[2].shortcuts, [66, 0, 0, 0]);
+        assert_eq!(
+            f.candidate.party.members[2].shortcuts,
+            [Some(fire_ball.clone()), None, None, None]
+        );
         assert_eq!(f.battle.unison_arte(actor), None);
         assign(&mut f)?;
-        assert_eq!(f.candidate.party.members[2].unison_arte, Some(66));
-        assert_eq!(f.candidate.party.members[2].shortcuts, [66, 0, 0, 0]);
         assert_eq!(
-            f.battle.unison_arte(actor),
-            Some(resonance_battle::TechniqueId(66))
+            f.candidate.party.members[2].unison_arte,
+            Some(fire_ball.clone())
         );
-        assert_eq!(f.field.members[2].shortcuts, [66, 0, 0, 0]);
+        assert_eq!(
+            f.candidate.party.members[2].shortcuts,
+            [Some(fire_ball.clone()), None, None, None]
+        );
+        assert_eq!(f.battle.unison_arte(actor), Some(prepared_fire_ball));
+        assert_eq!(
+            f.field.members[2].shortcuts,
+            [Some(fire_ball.clone()), None, None, None]
+        );
         assert_eq!(f.battle.snapshot().actors, held.actors);
         assert_eq!(f.battle.snapshot().actions, held.actions);
         assert_eq!(f.battle.pending_item(), pending);
@@ -215,14 +232,17 @@ fn unison_loadout_is_saved_independently_without_reloading_held_cast_or_item() -
             }
         }
         assert!(f.battle.pending_item().is_none());
-        assert_eq!(f.candidate.items().counts[&1], 1);
+        assert_eq!(f.candidate.items().party.items[&item], 1);
         assert_eq!(f.battle.ledger().items[actor.index()], 1);
         let outcome = escape(&mut f.candidate, &mut f.battle)?;
         let completed = f.candidate.finish(&f.battle, &outcome)?;
         let saved = serde_json::to_vec(&completed.party)?;
         let reloaded: Party = serde_json::from_slice(&saved)?;
-        assert_eq!(reloaded.members[2].unison_arte, Some(66));
-        assert_eq!(reloaded.members[2].shortcuts, [66, 0, 0, 0]);
+        assert_eq!(reloaded.members[2].unison_arte, Some(fire_ball.clone()));
+        assert_eq!(
+            reloaded.members[2].shortcuts,
+            [Some(fire_ball.clone()), None, None, None]
+        );
     }
     Ok(())
 }
@@ -237,10 +257,13 @@ fn a_solo_character_can_save_a_loadout_for_a_later_full_party() -> Result<()> {
     ready(&mut f)?;
     open(&mut f)?;
     assign(&mut f)?;
-    assert_eq!(f.candidate.party.members[0].unison_arte, Some(1));
+    assert_eq!(
+        f.candidate.party.members[0].unison_arte,
+        Some(native_key(&f.candidate.session, 1)?)
+    );
     assert_eq!(
         f.candidate.snapshot_party(&f.battle)?.members[0].unison_arte,
-        Some(1)
+        Some(native_key(&f.candidate.session, 1)?)
     );
     close(&mut f)?;
     Ok(())

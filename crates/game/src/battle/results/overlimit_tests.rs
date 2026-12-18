@@ -52,7 +52,7 @@ fn construct_rewards_keeps_partial_charge_and_clears_full_or_active_overlimit() 
             OverLimit::active(17)?,
         ],
     )?;
-    let (actor, character) = candidate.setup.actors[0];
+    let (actor, character) = candidate.setup.actors[0].clone();
     candidate.selection = Some(Selection {
         actor,
         character,
@@ -61,7 +61,7 @@ fn construct_rewards_keeps_partial_charge_and_clears_full_or_active_overlimit() 
         voice: None,
     });
     candidate.construct_rewards(&mut battle)?;
-    for (&(id, character), (live, saved)) in
+    for ((id, character), (live, saved)) in
         candidate
             .setup
             .actors
@@ -70,7 +70,14 @@ fn construct_rewards_keeps_partial_charge_and_clears_full_or_active_overlimit() 
     {
         assert_eq!(battle.actors()[id.index()].overlimit.charge(), live);
         assert!(!battle.actors()[id.index()].overlimit.is_active());
-        assert_eq!(candidate.party.members[character.index()].overlimit, saved);
+        assert_eq!(
+            candidate
+                .party
+                .member(character)
+                .context("result member is missing")?
+                .overlimit,
+            saved
+        );
     }
     let before = serde_json::to_value(&candidate.party)?;
     let random = battle.random_state();

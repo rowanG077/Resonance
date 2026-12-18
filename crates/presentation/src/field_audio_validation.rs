@@ -29,6 +29,11 @@ impl Playback {
     }
 
     #[cfg(test)]
+    pub(crate) fn assets(&self) -> Arc<Assets> {
+        self.control.assets.clone()
+    }
+
+    #[cfg(test)]
     pub(crate) fn enter(&mut self, assets: Arc<Assets>, field: &mut FieldSession) -> Result<()> {
         self.control.leave_field()?;
         self.control.enter_field(assets)?;
@@ -50,7 +55,10 @@ impl Playback {
                 },
             ])?;
         }
-        self.control.movie(field.events.world.blocked_by_movie())?;
+        self.control
+            .movie(field.events.world.movie.as_ref().is_some_and(|movie| {
+                movie.operation.is_pending() && movie.operation.progress().ready
+            }))?;
         for command in std::mem::take(&mut field.events.world.audio_commands) {
             self.commands
                 .push((field.events.tick(), self.frames.frame, command.clone()));
@@ -99,12 +107,22 @@ impl Playback {
         self.frames.music = None;
         self.frames.sounds.clear();
 
-        let voice_frames = self.frames.voice.as_ref().map_or(0, |voice| {
-            let length = (voice.clip.sample_count() as u64 / voice.clip.channels as u64
-                * u64::from(RATE))
-            .div_ceil(u64::from(voice.clip.rate));
-            length.saturating_sub(voice.frame) + 1
-        });
+        // A synthesized source has no declared PCM duration; scene retirement
+        // stops that source, then drains the same submitted block/release tail.
+        let voice_frames = self
+            .frames
+            .voice
+            .as_ref()
+            .and_then(|voice| voice.remaining_frames())
+            .unwrap_or(0);
+        if self
+            .frames
+            .voice
+            .as_ref()
+            .is_some_and(|voice| voice.remaining_frames().is_none())
+        {
+            self.frames.stop_voice()?;
+        }
         // Dropping a score drains its submitted block and native release.
         let score_frames = block + u64::from(resonance_audio::RELEASE_FRAMES);
         let retirement = self.frames.frame + voice_frames.max(score_frames);
@@ -144,12 +162,12 @@ impl Playback {
     }
 
     #[cfg(test)]
-    pub(crate) fn battle_state(&self) -> Result<(bool, Option<i16>)> {
+    pub(crate) fn battle_state(&self) -> Result<(bool, Option<resonance_content::music::Key>)> {
         self.control.acknowledge_frames(self.frames.frame);
         self.control.check()?;
         Ok((
             self.frames.battle.is_some(),
-            self.frames.music.as_ref().map(|music| music.id),
+            self.frames.music.as_ref().map(|music| music.key.clone()),
         ))
     }
 }
@@ -157,7 +175,7 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use resonance_content::{diagnostics::Diagnostics, field_audio::MusicReverbs};
+    use resonance_content::diagnostics::Diagnostics;
     use resonance_events::AudioCommand;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -177,16 +195,13 @@ mod tests {
         let mut assets = Assets::silent(Diagnostics::new(true));
         assets.voice_gains.fill(1.);
         let length = RATE as usize * 12;
-        assets.voices.insert(
+        super::super::test_insert_voice(
+            &mut assets,
             7,
             Arc::new(super::super::test_clip(vec![12000; length], RATE, 1)),
         );
-        assets.recordings.insert(0, super::super::test_music());
-        assets.sounds.insert(1, super::super::test_score());
-        assets.music_reverbs = Some(MusicReverbs {
-            presets: assets.reverbs.to_vec(),
-            selectors: vec![0],
-        });
+        super::super::test_insert_music(&mut assets, 0, super::super::test_music(), None);
+        super::super::test_insert_sound(&mut assets, 1, super::super::test_score());
         let mut playback = playback(assets);
         // Admit at a non-block boundary: queued playback must reach the mixer.
         playback.frame()?;

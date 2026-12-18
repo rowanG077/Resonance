@@ -61,6 +61,11 @@ pub(crate) struct Hold {
 }
 
 impl Battle {
+    pub(crate) fn grant_overlimit(&mut self, actor: ActorId, cues: &mut Vec<Cue>) {
+        self.actors[actor.index()].overlimit.charge = MAX_CHARGE;
+        self.advance_overlimit(actor.index(), cues);
+    }
+
     pub fn timed_hold_remaining(&self) -> Option<u16> {
         self.timed_hold.map(|hold| hold.remaining)
     }

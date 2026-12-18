@@ -1,76 +1,23 @@
 //! Final field entry point, assembled from its native script and cooked resources.
-use crate::{audio_speech, field_core};
+use crate::{audio_speech, field_core, scripts::Scenario};
 use anyhow::{Context, Result, ensure};
-use resonance_content::{
-    field::document::Definition,
-    field_audio::{ServiceCue, document as audio},
-    library::MOVIES,
-};
+use resonance_content::{field::document::Definition, field_audio::document as audio};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     path::Path,
 };
-use symphonia_script::{NativeCall, Program, message, scenario};
-
-fn arguments(
-    program: &Program,
-    analysis: &scenario::Analysis,
-    call: NativeCall,
-    arity: usize,
-    position: usize,
-) -> Result<BTreeSet<i32>> {
-    let values = scenario::calls::analyzed_arguments(program, analysis, call, arity)?;
-    values
-        .into_values()
-        .map(|args| args[position].with_context(|| format!("dynamic {call:?} resource ID")))
-        .collect()
-}
-
-fn positive_ids(values: impl IntoIterator<Item = i32>) -> Result<BTreeSet<u32>> {
-    values
-        .into_iter()
-        .filter(|id| *id >= 0)
-        .map(|id| u32::try_from(id).map_err(Into::into))
-        .collect()
-}
-
-fn mapped(library: &Path, mapping: &str, ids: &BTreeSet<u32>) -> Result<()> {
-    if ids.is_empty() {
-        return Ok(());
-    }
-    let entries: std::collections::BTreeMap<u32, serde_json::Value> =
-        crate::authoring::read_json(library, mapping)?;
-    for id in ids {
-        let entry = entries
-            .get(id)
-            .with_context(|| format!("{mapping} lacks field resource {id}"))?;
-        if let Some(path) = entry.as_str() {
-            let asset = library
-                .join(mapping)
-                .parent()
-                .context("mapping has no parent")?
-                .join(path);
-            ensure!(
-                asset.is_file(),
-                "field resource {id} lacks {}",
-                asset.display()
-            );
-        }
-    }
-    Ok(())
-}
+use symphonia_script::NativeCall;
 
 /// Publish a field only after its script, scene, collision and actors are present.
-pub fn cook_field_definition(extracted: &Path, library: &Path, id: u32) -> Result<()> {
+pub fn cook(extracted: &Path, library: &Path, id: u32) -> Result<()> {
     ensure!(
         (id as usize) < field_core::FIELD_COUNT,
         "invalid field ID {id}"
     );
     let root = format!("fields/{}", field_core::field_name(id as usize));
-    let script = format!("{root}/scripts/scenario.ssb");
-    let scene = format!("{root}/scene.json");
-    let actors = format!("{root}/actors.json");
+    let script = format!("{root}/scenario.sym");
+    let scene = format!("{root}/scene.jsonc");
+    let actors = format!("{root}/actors.jsonc");
     let collision = format!("{root}/collision.glb");
     for path in [&script, &scene, &actors] {
         ensure!(
@@ -79,76 +26,18 @@ pub fn cook_field_definition(extracted: &Path, library: &Path, id: u32) -> Resul
         );
     }
     ensure!(
-        crate::authoring::document_exists(library, "fields/settings.json"),
+        crate::authoring::document_exists(library, "fields/settings.jsonc"),
         "field {id} lacks shared field settings"
     );
-    let bytes = fs::read(library.join(&script))?;
-    let program = Program::decode(&bytes)?;
-    let analysis = scenario::analyze(&bytes)?;
-    let messages = message::parse(
-        bytes
-            .get(scenario::parse_header(&bytes)?.auxiliary_offset()..)
-            .context("field message table exceeds script")?,
+    let (_, archive) = field_core::read(extracted, id)?;
+    let bytes = crate::field_gameplay::prepare(
+        id as usize,
+        field_core::optional_section(&archive, 6)?.context("native field scenario is absent")?,
     )?;
-    let messages_path = format!("{root}/messages.json");
-    if !messages.is_empty() {
-        ensure!(
-            crate::authoring::document_exists(library, &messages_path),
-            "field {id} lacks {messages_path}"
-        );
-    }
-    let music = positive_ids(arguments(
-        &program,
-        &analysis,
-        NativeCall::AudioCommand,
-        1,
-        0,
-    )?)?;
-    let mut effects: BTreeSet<u32> = ServiceCue::ALL.iter().map(|cue| *cue as u32).collect();
-    effects.extend(resonance_content::field_audio::FOOTSTEP_EFFECTS);
-    for (call, arity, position) in [
-        (NativeCall::PlaySoundSimple, 2, 0),
-        (NativeCall::PlaySound, 4, 0),
-        (NativeCall::PlayActorSound, 4, 1),
-        (NativeCall::SetActorAmbientSound, 4, 1),
-    ] {
-        effects.extend(positive_ids(arguments(
-            &program, &analysis, call, arity, position,
-        )?)?);
-    }
-    let mut voices = positive_ids(arguments(&program, &analysis, NativeCall::PlayVoice, 1, 0)?)?;
-    voices.retain(|voice| voice >> 16 != 0);
-    for text in &messages {
-        for token in &text.tokens {
-            if let message::Token::Control {
-                opcode: 9,
-                expression,
-            } = token
-            {
-                let voice = expression
-                    .constant()
-                    .context("dynamic field message voice")?;
-                if voice >= 0 {
-                    voices.insert(u32::try_from(voice)?);
-                }
-            }
-        }
-    }
-    let movies = positive_ids(arguments(
-        &program,
-        &analysis,
-        NativeCall::PlayMovieBlocking,
-        1,
-        0,
-    )?)?;
-    mapped(library, audio::MUSIC, &music)?;
-    mapped(library, audio::EFFECTS, &effects)?;
-    if !movies.is_empty() {
-        mapped(library, MOVIES, &movies)?;
-    }
-    if !voices.is_empty() {
-        mapped(library, audio::SPEECH, &voices)?;
-    }
+    let scenario = Scenario::read(&bytes).with_context(|| format!("field {id} scenario"))?;
+    let audio = scenario.audio()?;
+    let voices = audio.voices;
+    let movies = scenario.ids(NativeCall::PlayMovieBlocking, 0)?;
     let rates = if voices.is_empty() {
         BTreeMap::new()
     } else {
@@ -161,22 +50,46 @@ pub fn cook_field_definition(extracted: &Path, library: &Path, id: u32) -> Resul
             .or_default()
             .insert(voice);
     }
+    let collision_data = field_core::collision(&archive)?;
     let definition = Definition {
+        entry: None,
         script,
-        messages: (!messages.is_empty()).then_some(messages_path),
         scene,
-        collision: library.join(&collision).is_file().then_some(collision),
+        collision: collision_data
+            .ground
+            .iter()
+            .chain(&collision_data.regions)
+            .any(|group| !group.triangles.is_empty())
+            .then_some(collision),
         actors,
         audio: audio::Definition {
-            music,
-            effects,
+            music: crate::authoring::native_keys(library, audio::MUSIC, audio.music)?,
+            effects: crate::authoring::native_keys(library, audio::EFFECTS, audio.effects)?,
             speech: speech
                 .into_iter()
-                .map(|(sample_rate, ids)| audio::Speech { ids, sample_rate })
-                .collect(),
+                .map(|(sample_rate, ids)| {
+                    Ok(audio::Speech {
+                        ids: crate::authoring::native_keys(library, audio::SPEECH, ids)?,
+                        sample_rate,
+                    })
+                })
+                .collect::<Result<_>>()?,
             ..Default::default()
         },
-        movies,
+        movies: crate::authoring::native_keys(library, "bindings/movies.jsonc", movies)?,
+        battle_music: (id == 0x20c)
+            .then(|| crate::authoring::native_key(library, audio::MUSIC, 92))
+            .transpose()?,
+        ring_scenery: match id {
+            412..=415 => resonance_content::field::RingScenery::Bomb,
+            492..=498 => resonance_content::field::RingScenery::Bubble,
+            511..=518 => resonance_content::field::RingScenery::Sunlight,
+            _ => resonance_content::field::RingScenery::None,
+        },
     };
-    crate::output::json(&library.join(format!("{root}/field.json")), &definition)
+    crate::output::resource(
+        library,
+        &resonance_content::field::document::Key::new(root)?,
+        &definition,
+    )
 }

@@ -1,0 +1,14 @@
+--- a/fields/ossa-trail-0350/scenario.sym
++++ b/fields/ossa-trail-0350/scenario.sym
+@@ -32,2 +32,3 @@
+ pub task entry() {
++    result = native::set_character_costume("characters/lloyd", "costumes/lloyd/traveller");
+     native::audio_command(command: music::MusicId::Rovers);
+@@ -168,1 +169,7 @@
++    if (native::select_party_member(scenario::PartySelection::Query) == characters::CharacterId::Lloyd) {
++        native::set_transition_mode(mode: scenario::TransitionMode::FadeFromBlack, duration: 10);
++        native::configure_actor_animation("characters/lloyd", "animations/traveller/greeting", scenario::AnimationSlot::Idle, 4, scenario::AnimationFlag::Once);
++        native::yield_command(scenario::WaitCondition::ActorAnimation, "characters/lloyd");
++        native::configure_actor_animation("characters/lloyd", scenario::AnimationSource::Automatic, scenario::AnimationSlot::Default, 4, scenario::AnimationFlag::Default);
++    }
+     native::return_field_control(action_id: 0);

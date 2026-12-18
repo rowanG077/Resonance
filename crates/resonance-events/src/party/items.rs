@@ -1,12 +1,24 @@
 //! Atomic inventory operations shared by item and equipment menus.
-use super::{Party, stats::recover};
+use super::{ItemKey, Party, stats::recover};
+use anyhow::{Context, bail};
 use resonance_content::{
     menu_data::{ItemUse, MenuData},
     session::SessionData,
 };
+use symphonia_constants::EquipmentClass;
+use symphonia_constants::EquipmentSlot;
+use symphonia_constants::ServiceCue;
 
-pub(super) const RECOVERY_CUE: i16 = resonance_content::field_audio::ServiceCue::Recovery as i16;
-pub(super) const REMEDY_CUE: i16 = resonance_content::field_audio::ServiceCue::Remedy as i16;
+#[derive(Debug)]
+pub struct EquipmentInventoryFull;
+
+impl std::fmt::Display for EquipmentInventoryFull {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("There is no room in the inventory for the equipped item.")
+    }
+}
+
+impl std::error::Error for EquipmentInventoryFull {}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct EncounterModifier {
@@ -41,21 +53,28 @@ impl super::Member {
 
     /// Items choose the empty accessory slot first; the Equip page chooses
     /// either accessory explicitly.
-    pub fn preferred_equipment_slot(&self, kind: u8) -> Option<usize> {
+    pub fn preferred_equipment_slot(&self, kind: EquipmentClass) -> usize {
         match kind {
-            0..=2 => Some(usize::from(kind)),
-            3 => Some(5),
-            4 => Some(if self.equipment[3] == 0 { 3 } else { 4 }),
-            _ => None,
+            EquipmentClass::Weapon => EquipmentSlot::Weapon.index(),
+            EquipmentClass::Body => EquipmentSlot::Body.index(),
+            EquipmentClass::Head => EquipmentSlot::Head.index(),
+            EquipmentClass::Arm => EquipmentSlot::Arm.index(),
+            EquipmentClass::Accessory => {
+                if self.equipment[EquipmentSlot::Accessory1.index()].is_none() {
+                    EquipmentSlot::Accessory1.index()
+                } else {
+                    EquipmentSlot::Accessory2.index()
+                }
+            }
         }
     }
 }
 
 impl Party {
     pub(super) fn contains_member(&self, member: usize) -> bool {
-        self.formation
-            .iter()
-            .any(|&id| usize::from(id - 1) == member)
+        self.members
+            .get(member)
+            .is_some_and(|member| self.formation.contains(&member.character))
     }
 
     /// Improve weapon and armor by their attack/defense values. Accessories
@@ -66,31 +85,50 @@ impl Party {
         menus: &MenuData,
         member: usize,
         thrust: bool,
-    ) -> Result<bool, String> {
+    ) -> anyhow::Result<bool> {
         if self
             .members
             .get(member)
-            .ok_or("unknown party member")?
+            .context("unknown party member")?
             .knocked_out()
         {
             return Ok(false);
         }
         let mut next = self.clone();
         let mut changed = false;
-        for slot in [0, 1, 2, 5] {
-            let stat = if slot == 0 { usize::from(thrust) } else { 2 };
-            let current = next.members[member].equipment[slot];
-            let mut best = current;
-            for &id in next.items.keys() {
-                let item = &data.items[usize::from(id)];
-                if item.fits_slot(member, slot)
-                    && menus.items[usize::from(id)].equipment_stats[stat]
-                        > menus.items[usize::from(best)].equipment_stats[stat]
-                {
-                    best = id;
-                }
+        for selected in [
+            EquipmentSlot::Weapon,
+            EquipmentSlot::Body,
+            EquipmentSlot::Head,
+            EquipmentSlot::Arm,
+        ] {
+            let slot = selected.index();
+            let stat = if selected == EquipmentSlot::Weapon {
+                usize::from(thrust)
+            } else {
+                2
+            };
+            let wearer = &next.members[member];
+            let equipped = wearer.equipment[slot]
+                .as_ref()
+                .map_or(0, |key| menus.items[key].equipment_stats[stat]);
+            let upgrade = next
+                .items
+                .keys()
+                .filter(|key| {
+                    data.items[*key].fits_slot(&wearer.character, slot)
+                        && menus.items[*key].equipment_stats[stat] > equipped
+                })
+                .min_by_key(|key| {
+                    (
+                        std::cmp::Reverse(menus.items[*key].equipment_stats[stat]),
+                        menus.items[*key].sort_priority(),
+                    )
+                })
+                .cloned();
+            if let Some(key) = upgrade {
+                changed |= next.equip_slot(data, member, slot, Some(&key))?;
             }
-            changed |= next.equip_slot(data, member, slot, best)?;
         }
         if changed {
             *self = next;
@@ -103,58 +141,48 @@ impl Party {
         data: &SessionData,
         member: usize,
         slot: usize,
-        id: u16,
-    ) -> Result<bool, String> {
-        let old = *self
-            .members
-            .get(member)
-            .and_then(|m| m.equipment.get(slot))
-            .ok_or("unknown equipment slot")?;
-        if old == id {
+        id: Option<&ItemKey>,
+    ) -> anyhow::Result<bool> {
+        let target = self.members.get(member).context("unknown party member")?;
+        let old = target
+            .equipment
+            .get(slot)
+            .context("unknown equipment slot")?
+            .clone();
+        if old.as_ref() == id {
             return Ok(false);
         }
-        if id != 0 {
-            let item = data.items.get(usize::from(id)).ok_or("unknown item")?;
-            if !item.fits_slot(member, slot) || self.items.get(&id).copied().unwrap_or(0) == 0 {
+        if let Some(id) = id {
+            let item = data.items.get(id).context("unknown item")?;
+            if !item.fits_slot(&target.character, slot)
+                || self.items.get(id).copied().unwrap_or(0) == 0
+            {
                 return Ok(false);
             }
         }
-        // Validate the currently equipped ID before touching inventory. Saved
-        // party validation normally catches this, but script/native callers
-        // can reach the setter before a checkpoint is validated. Returning a
-        // regular transaction error keeps a bad old item from becoming an
-        // indexing panic or a partially applied swap.
-        let old_item = (old != 0)
-            .then(|| data.items.get(usize::from(old)))
-            .flatten();
-        if old != 0 && old_item.is_none() {
-            return Err("unknown equipped item".into());
+        if let Some(old) = &old {
+            let item = data.items.get(old).context("unknown equipped item")?;
+            if self.items.get(old).copied().unwrap_or(0) >= self.item_limit(item) {
+                bail!(EquipmentInventoryFull);
+            }
         }
-        if old != 0
-            && self.items.get(&old).copied().unwrap_or(0)
-                >= self.item_limit(old_item.expect("nonzero old item was validated"))
-        {
-            return Err("There is no room in the inventory for the equipped item.".into());
-        }
-        // Stage the inventory and derived vitals on a private copy. The
-        // public Party is published only after both inventory legs succeed;
-        // this preserves the field/menu transaction boundary if a future
-        // inventory rule rejects either leg.
         let mut next = self.clone();
-        if id != 0 && !next.change_item(data, id, -1)? {
-            return Err("equipped item is no longer in the inventory".into());
+        if let Some(id) = id
+            && !next.change_item(data, id, -1).map_err(anyhow::Error::msg)?
+        {
+            bail!("equipped item is no longer in the inventory");
         }
-        if old != 0 && !next.change_item(data, old, 1)? {
-            return Err("equipped item cannot be returned to the inventory".into());
+        if let Some(old) = &old
+            && !next.change_item(data, old, 1).map_err(anyhow::Error::msg)?
+        {
+            bail!("equipped item cannot be returned to the inventory");
         }
         let character = &mut next.members[member];
-        character.equipment[slot] = id;
+        character.equipment[slot] = id.cloned();
         if let Some(rules) = &character.rules {
-            for &item in character.equipment.iter().filter(|&&item| item != 0) {
-                if rules.data.items.get(usize::from(item)).is_none() {
-                    return Err(format!(
-                        "equipment properties were not prepared for item {item}"
-                    ));
+            for item in character.equipment.iter().flatten() {
+                if !rules.items.contains_key(item) {
+                    bail!("equipment properties were not prepared for item {item}");
                 }
             }
         }
@@ -163,23 +191,23 @@ impl Party {
         Ok(true)
     }
 
-    pub fn can_use_group_item(&self, menus: &MenuData, id: u16) -> bool {
+    pub fn can_use_group_item(&self, menus: &MenuData, id: &ItemKey) -> bool {
         let Some(ItemUse::Recover {
             hp,
             tp,
             party: true,
-        }) = menus
-            .items
-            .get(usize::from(id))
-            .and_then(|item| item.field_use)
+        }) = menus.items.get(id).and_then(|item| item.field_use)
         else {
             return false;
         };
         // Eligibility counts missing vitals even on knocked-out members; applying
         // recovery skips them. Lloyd's condition gates the group action itself.
-        !self.members[0].knocked_out()
-            && self.formation.iter().any(|&id| {
-                let member = &self.members[usize::from(id - 1)];
+        menus
+            .group_item_gate
+            .as_ref()
+            .is_none_or(|key| self.member(key).is_some_and(|member| !member.knocked_out()))
+            && self.formation.iter().any(|id| {
+                let member = self.member(id).expect("validated formation");
                 let stats = member.stats(menus);
                 hp != 0 && member.hp != stats.hp || tp != 0 && member.tp != stats.tp
             })
@@ -189,24 +217,17 @@ impl Party {
         &mut self,
         data: &SessionData,
         menus: &MenuData,
-        id: u16,
+        id: &ItemKey,
         member: usize,
-    ) -> Result<Option<i16>, String> {
+    ) -> Result<Option<ServiceCue>, String> {
         if !self.contains_member(member) {
             return Err("item target is not in the party".into());
         }
-        if self.items.get(&id).copied().unwrap_or(0) == 0 {
+        if self.items.get(id).copied().unwrap_or(0) == 0 {
             return Ok(None);
         }
-        data.items
-            .get(usize::from(id))
-            .ok_or("unknown inventory item")?;
-        let Some(action) = menus
-            .items
-            .get(usize::from(id))
-            .ok_or("unknown item")?
-            .field_use
-        else {
+        data.items.get(id).ok_or("unknown inventory item")?;
+        let Some(action) = menus.items.get(id).ok_or("unknown item")?.field_use else {
             return Ok(None);
         };
         let group = matches!(action, ItemUse::Recover { party: true, .. });
@@ -217,19 +238,19 @@ impl Party {
             ItemUse::Recover { party: true, .. } => self
                 .formation
                 .iter()
-                .map(|id| usize::from(*id - 1))
+                .map(|id| self.member_index(id).expect("validated formation"))
                 .collect(),
             _ => vec![member],
         };
         let mut changed = group;
-        let mut cue = RECOVERY_CUE;
+        let mut cue = ServiceCue::Recovery;
         if let ItemUse::EncounterRate { rate } = action {
             self.encounter_modifier = Some(EncounterModifier {
                 rate,
                 remaining: EncounterModifier::DURATION,
             });
             changed = true;
-            cue = REMEDY_CUE;
+            cue = ServiceCue::Remedy;
         }
         for index in targets {
             let member = &mut self.members[index];
@@ -243,12 +264,12 @@ impl Party {
                 ItemUse::Revive if member.revive(30) => {
                     recover(&mut member.tp, stats.tp, 15);
                     changed = true;
-                    cue = REMEDY_CUE;
+                    cue = ServiceCue::Remedy;
                 }
                 ItemUse::Cure if member.has_curable_ailment() => {
                     member.ailments = Default::default();
                     changed = true;
-                    cue = REMEDY_CUE;
+                    cue = ServiceCue::Remedy;
                 }
                 ItemUse::Herb {
                     stat,
@@ -286,23 +307,23 @@ impl Party {
         &mut self,
         data: &SessionData,
         menus: &MenuData,
-        bottle: u16,
-        id: u16,
+        bottle: &ItemKey,
+        id: &ItemKey,
     ) -> Result<bool, String> {
         let target = menus
             .items
-            .get(usize::from(id))
+            .get(id)
             .ok_or("unknown item")?
-            .transforms_to;
+            .transforms_to
+            .as_ref();
+        let Some(target) = target else {
+            return Ok(false);
+        };
         if !matches!(
-            menus
-                .items
-                .get(usize::from(bottle))
-                .and_then(|i| i.field_use),
+            menus.items.get(bottle).and_then(|i| i.field_use),
             Some(ItemUse::Transform)
-        ) || self.items.get(&bottle).copied().unwrap_or(0) == 0
-            || self.items.get(&id).copied().unwrap_or(0) == 0
-            || target == 0
+        ) || self.items.get(bottle).copied().unwrap_or(0) == 0
+            || self.items.get(id).copied().unwrap_or(0) == 0
         {
             return Ok(false);
         }
@@ -310,13 +331,9 @@ impl Party {
             return Ok(false);
         }
         for item in [bottle, id, target] {
-            data.items
-                .get(usize::from(item))
-                .ok_or("unknown inventory item")?;
+            data.items.get(item).ok_or("unknown inventory item")?;
         }
-        if self.items.get(&target).copied().unwrap_or(0)
-            >= self.item_limit(&data.items[usize::from(target)])
-        {
+        if self.items.get(target).copied().unwrap_or(0) >= self.item_limit(&data.items[target]) {
             return Ok(false);
         }
         self.change_item(data, bottle, -1)?;

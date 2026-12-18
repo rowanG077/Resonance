@@ -1,6 +1,7 @@
 //! Scene completion and visible speakers, independent of dialogue wording.
 use super::enter;
 use super::fixtures::*;
+use super::{native, native_field};
 use anyhow::Result;
 
 #[test]
@@ -11,7 +12,7 @@ fn balcony_conversation_finishes_and_returns_to_the_house() -> Result<()> {
     assert_eq!(field.story_progress()?, 504_000);
     assert_eq!(
         field.events.world.field_transition.as_ref().unwrap().map,
-        375
+        native_field(375)?
     );
     assert!(field.events.world.movie.is_none());
     Ok(())
@@ -27,7 +28,7 @@ fn genis_attacks_the_guards_and_the_party_escapes() -> Result<()> {
     assert_eq!(field.story_progress()?, 306_000);
     assert_eq!(
         field.events.world.field_transition.as_ref().unwrap().map,
-        192
+        native_field(192)?
     );
     Ok(())
 }
@@ -41,6 +42,7 @@ fn iselia_scenes_keep_one_lloyd_and_visible_speakers() -> Result<()> {
         (193, 20_307_000, 20_308_000),
     ] {
         let mut field = enter(ISELIA_RANCH, map, Some(story))?;
+        let lloyd = native::<resonance_content::characters::Entry>(1)?;
         let mut heard_kratos = false;
         let mut full_party = false;
         let battles = field.replay(|f| {
@@ -49,7 +51,9 @@ fn iselia_scenes_keep_one_lloyd_and_visible_speakers() -> Result<()> {
             assert!(
                 actors
                     .values()
-                    .filter(|a| a.resource == 1 && a.visible && !a.appearance.model_hidden)
+                    .filter(|a| a.character.as_ref() == Some(&lloyd)
+                        && a.visible
+                        && !a.appearance.model_hidden)
                     .count()
                     <= 1,
                 "duplicate Lloyd in map {map}"

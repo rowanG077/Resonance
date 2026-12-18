@@ -191,7 +191,6 @@ pub(super) fn menu_image(server: &AssetServer, path: String, repeat: bool) -> Ha
     server
         .load_builder()
         .with_settings(move |settings: &mut ImageLoaderSettings| {
-            settings.is_srgb = false;
             let wrap = if repeat {
                 ImageAddressMode::Repeat
             } else {
@@ -258,7 +257,17 @@ struct MenuMaterial {
     material: Handle<Surface>,
 }
 
+pub(super) struct MenuAssets<'a> {
+    pub server: &'a AssetServer,
+    pub materials: &'a mut Assets<Surface>,
+    pub font: (&'a Handle<Surface>, [u32; 2]),
+    pub cursor: &'a resonance_content::font::UiTexture,
+    pub inputs: crate::input_icons::Prepared,
+    pub resident: &'a super::resident::Resident,
+}
+
 pub(super) struct MenuArtwork {
+    library: resonance_content::library::Library,
     resolution: super::super::Resolution,
     spec: MenuArt,
     draws: MenuDraws,
@@ -274,7 +283,7 @@ pub(super) struct MenuArtwork {
     resident: std::sync::Weak<std::sync::Mutex<super::resident::Inventory>>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) enum BattlePage<'a> {
     Items(
         &'a resonance_game::battle::command::ListFrame,
@@ -287,7 +296,7 @@ pub(super) enum BattlePage<'a> {
 }
 
 impl BattlePage<'_> {
-    fn viewport(self) -> (Page, (usize, i8)) {
+    fn viewport(&self) -> (Page, (usize, i8)) {
         match self {
             Self::Items(list, _) => (Page::Items, (list.first, list.scroll)),
             Self::Strategy(p) => (Page::Strategy, (p.state.first, p.state.scroll)),
@@ -491,6 +500,7 @@ impl MenuArtwork {
 
     pub(super) fn fresh(&self, experience: std::sync::Arc<[u32]>) -> Self {
         Self {
+            library: self.library.clone(),
             resolution: Default::default(),
             spec: self.spec.clone(),
             draws: Default::default(),
@@ -596,20 +606,23 @@ impl MenuArtwork {
 
     pub fn load(
         read: impl Fn(&str) -> Result<Vec<u8>>,
+        library: &resonance_content::library::Library,
         experience: std::sync::Arc<[u32]>,
-        server: &AssetServer,
-        materials: &mut Assets<Surface>,
-        font: (&Handle<Surface>, [u32; 2]),
-        cursor: &resonance_content::font::UiTexture,
         diagnostics: &resonance_content::diagnostics::Diagnostics,
-        inputs: crate::input_icons::Prepared,
-        resident: &super::resident::Resident,
+        MenuAssets {
+            server,
+            materials,
+            font,
+            cursor,
+            inputs,
+            resident,
+        }: MenuAssets<'_>,
     ) -> Result<Self> {
         if let Some(common) = &resident.0.lock().unwrap().menu {
             return Ok(common.fresh(experience));
         }
-        let mut spec = MenuArt::decode(&read("ui/menu.json")?, diagnostics)?;
-        spec.prepare_resources(&read);
+        let mut spec = MenuArt::selected(read("ui/menu.jsonc")?, library, diagnostics)?;
+        spec.prepare_resources(&read, library)?;
         spec.validate_structure()?;
         let mut samplers = BTreeMap::new();
         let mut sampler = |repeat: [bool; 2]| {
@@ -723,6 +736,7 @@ impl MenuArtwork {
             },
         );
         let menu = Self {
+            library: library.clone(),
             resolution: Default::default(),
             spec,
             draws: MenuDraws::default(),
@@ -922,6 +936,7 @@ impl MenuArtwork {
         let [left, top, right, bottom] = self.resolution.ui_rect();
         let y_scale = SCENE_HEIGHT as f32 / HEIGHT as f32;
         Ok(Drawing {
+            library: &self.library,
             screen: [left, top * y_scale, right, bottom * y_scale],
             spec: &self.spec,
             font,
@@ -1093,13 +1108,14 @@ impl MenuArtwork {
         let (kind, position) = page.viewport();
         self.set_page(Some(ActivePage::Menu(kind)));
         let future = future.filter(|(p, _)| p.viewport().0 == kind);
-        let scroll = future.map_or_default(|(next, alpha)| {
-            ListScroll::between(position, next.viewport().1, alpha)
+        let interpolating = future.is_some();
+        let scroll = future.as_ref().map_or_default(|(next, alpha)| {
+            ListScroll::between(position, next.viewport().1, *alpha)
         });
         let sample = |page: BattlePage, tick, trail| -> Result<_> {
             let mut draw = self.begin_drawing(font, dialogue, Some(preferences), tick)?;
             draw.trail = trail;
-            draw.interpolating = future.is_some();
+            draw.interpolating = interpolating;
             draw.scroll.primary = scroll;
             match page {
                 BattlePage::Items(list, data) => draw.battle_items(list, data)?,
@@ -1236,7 +1252,7 @@ impl MenuArtwork {
         if let Some((party, flags)) = stat_source {
             draw.stats = resonance_game::menu::stats::Projection::new(
                 flags.contains(&0x3fa),
-                party.battles.kills,
+                &party.battles.kills,
             );
         }
 
@@ -1584,6 +1600,7 @@ type PageDrawing = (
 );
 
 struct Drawing<'a> {
+    library: &'a resonance_content::library::Library,
     screen: [f32; 4],
     spec: &'a MenuArt,
     font: &'a BitmapFont,
@@ -1596,7 +1613,7 @@ struct Drawing<'a> {
     prompt_device: crate::input_icons::PromptDevice,
     experience: &'a [u32],
     tick: u32,
-    stats: resonance_game::menu::stats::Projection,
+    stats: resonance_game::menu::stats::Projection<'a>,
     plane: usize,
     opacity: u8,
     offset: [f32; 2],
@@ -2220,6 +2237,13 @@ impl Drawing<'_> {
         self.plane -= 1;
         result
     }
+    fn item_sprite(&self, category: symphonia_constants::ItemCategory) -> Result<Option<[u32; 4]>> {
+        category
+            .index()
+            .checked_sub(1)
+            .map(|index| self.spec.sprite(Sprite::Items, index))
+            .transpose()
+    }
     fn sprite(&mut self, rect: [u32; 4], [x, y]: [f32; 2]) {
         self.sprite_color(rect, [x, y], [1.; 4]);
     }
@@ -2230,9 +2254,15 @@ impl Drawing<'_> {
         rect: [f32; 4],
         color: [f32; 4],
     ) -> Result<()> {
-        let sprite = self.spec.sprite(group, index)?;
-        let texture = MaterialKey::Texture(self.spec.sprite_texture(group, index));
-        self.quad_role(DrawRole::Content, texture, rect, glyph_uv(sprite), color);
+        if let Some((sprite, texture)) = self.spec.sprite_with_texture(group, index)? {
+            self.quad_role(
+                DrawRole::Content,
+                MaterialKey::Texture(texture),
+                rect,
+                glyph_uv(sprite),
+                color,
+            );
+        }
         Ok(())
     }
     fn sprite_rect(&mut self, sprite: [u32; 4], rect: [f32; 4], color: [f32; 4]) {
@@ -2243,18 +2273,17 @@ impl Drawing<'_> {
     }
     fn portrait(
         &mut self,
-        member: usize,
         status: &resonance_events::party::Member,
         [x, y]: [f32; 2],
     ) -> Result<()> {
         let knockout = status.knocked_out();
         let petrified = status.ailments.petrified && !knockout;
         let poisoned = status.ailments.poison.has_mild() || status.ailments.poison.has_severe();
-        let rect = if petrified {
-            self.spec.sprite(Sprite::PetrifiedPortraits, member)?
-        } else {
-            self.spec.sprite(Sprite::Portraits, member)?
-        };
+        let role = self
+            .library
+            .catalogue::<resonance_content::characters::Entry>()?
+            .get(&status.character)?
+            .native_role;
         let half = 128. / 255.;
         let tint = if knockout {
             [half, half, half, 1.]
@@ -2263,7 +2292,14 @@ impl Drawing<'_> {
         } else {
             [1.; 4]
         };
-        self.sprite_color(rect, [x, y], tint);
+        if let Some(role) = role {
+            let group = if petrified {
+                Sprite::PetrifiedPortraits
+            } else {
+                Sprite::Portraits
+            };
+            self.sprite_color(self.spec.sprite(group, role.index())?, [x, y], tint);
+        }
         if knockout || petrified {
             return Ok(());
         }
@@ -2671,6 +2707,16 @@ impl Drawing<'_> {
                 if bank == menu.bank { WHITE } else { DISABLED },
             )?;
         }
+        if menu.slots.is_empty() {
+            self.frame([120., 60., 500., 306.])?;
+            let message = if menu.busy {
+                "Please wait..."
+            } else {
+                "Cannot read slots. Confirm to retry."
+            };
+            self.text(message, [160., 201.], 20., WHITE)?;
+            return Ok([336. + menu.bank as f32 * 144., 30.]);
+        }
         let filled = !menu.busy
             && menu.focus == SlotFocus::List
             && matches!(menu.slots[menu.index()], Slot::Saved { .. });
@@ -2926,17 +2972,27 @@ impl Drawing<'_> {
         compact: bool,
         first: usize,
         statistics: Option<&resonance_content::menu_data::MenuData>,
-        preview_vitals: Option<&std::collections::BTreeMap<u8, [u16; 2]>>,
+        preview_vitals: Option<
+            &std::collections::BTreeMap<resonance_content::characters::Key, [u16; 2]>,
+        >,
     ) -> Result<()> {
         let visible = if compact {
             party.formation.len()
         } else {
             resonance_game::menu::VISIBLE_PARTY
         };
-        for (index, &id) in party.formation.iter().enumerate().skip(first).take(visible) {
-            let member = &party.members[usize::from(id - 1)];
+        for (index, id) in party.formation.iter().enumerate().skip(first).take(visible) {
+            let member = party
+                .member(id)
+                .context("formation character is absent from party")?;
+            let characters = self
+                .library
+                .catalogue::<resonance_content::characters::Entry>()?;
+            let character_index = characters.resolve(id)?;
+            let dual_weapon = characters.get(id)?.native_role
+                == Some(resonance_content::overworld::PartyCharacter::Lloyd);
             let [max_hp, max_tp] = match preview_vitals {
-                Some(vitals) => *vitals.get(&id).context("missing saved member vitals")?,
+                Some(vitals) => *vitals.get(id).context("missing saved member vitals")?,
                 None => member.maximum_vitals(),
             };
             let name = member
@@ -2946,7 +3002,7 @@ impl Drawing<'_> {
                     self.spec
                         .sprites
                         .names
-                        .get(usize::from(id - 1))
+                        .get(character_index)
                         .map(String::as_str)
                 })
                 .context("missing menu party name")?;
@@ -2967,16 +3023,12 @@ impl Drawing<'_> {
                 self.party_color(index)
             };
             self.colored_frame([x, y, w, h], false, color)?;
-            self.portrait(
-                usize::from(id - 1),
-                member,
-                [x + 16., y + if compact { 3. } else { 5. }],
-            )?;
+            self.portrait(member, [x + 16., y + if compact { 3. } else { 5. }])?;
             self.number(
                 index as u32 + 1,
                 [x + 16., y + if compact { 21. } else { 27. }],
                 [16., 24.],
-                if id == party.field_leader {
+                if Some(id) == party.field_leader.as_ref() {
                     2
                 } else if index < 4 {
                     WHITE
@@ -2984,7 +3036,7 @@ impl Drawing<'_> {
                     DISABLED
                 },
             )?;
-            if id == party.field_leader {
+            if Some(id) == party.field_leader.as_ref() {
                 self.sprite(
                     self.spec.sprite(Sprite::Leader, 0)?,
                     [x, y - if compact { 2. } else { 0. }],
@@ -3024,11 +3076,11 @@ impl Drawing<'_> {
                         &data.status_text()?.technical_type
                     };
                     self.text(technique_type, [x + 80., y + 26.], 16., WHITE)?;
-                    let stats = self.stats.member(data, member, usize::from(id - 1));
+                    let stats = self.stats.member(data, member);
                     for (row, columns) in [
                         [
                             (
-                                if id == 1 {
+                                if dual_weapon {
                                     "party_slash"
                                 } else {
                                     "party_attack"
@@ -3047,7 +3099,7 @@ impl Drawing<'_> {
                     .enumerate()
                     {
                         for (col, (label, value)) in columns.into_iter().enumerate() {
-                            if label == "party_thrust" && id != 1 {
+                            if label == "party_thrust" && !dual_weapon {
                                 continue;
                             }
                             let y = y + 2. + row as f32 * 24.;
@@ -3124,12 +3176,12 @@ impl Drawing<'_> {
             .presentation
             .labels;
         if let Some(origin) = menu.swap_character {
-            let id = party.formation[origin];
+            let id = &party.formation[origin];
             self.number(
                 origin as u32 + 1,
                 [32., 34.],
                 [16., 24.],
-                if id == party.field_leader {
+                if Some(id) == party.field_leader.as_ref() {
                     2
                 } else if origin < 4 {
                     WHITE
@@ -3138,8 +3190,9 @@ impl Drawing<'_> {
                 },
             )?;
             self.portrait(
-                usize::from(id - 1),
-                &party.members[usize::from(id - 1)],
+                party
+                    .member(id)
+                    .context("swap character is absent from party")?,
                 [32., 14.],
             )?;
             self.text(

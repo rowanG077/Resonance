@@ -8,9 +8,6 @@ use resonance_battle::{PreparedSpell, SpellOrigin, SpellProjectile};
 use resonance_content::{battle_effect::ModelAnimation, battle_scene::Scene, prepared::Files};
 use std::sync::Arc;
 
-pub const CORRINE: u16 = 139;
-pub const HEART: u16 = 245;
-pub const SCENE: u16 = 282;
 const APPEAR_TICK: u16 = 11;
 // Corrine and Heart initialize the same independent scene timer. Projectile
 // appearance, flight and departure do not determine when that scene retires.
@@ -18,6 +15,7 @@ const ACTIVE_SCENE_TICKS: u16 = 210;
 
 pub(super) fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     scene: &Scene,
     bank: &EffectResource,
     common: &EffectResource,
@@ -33,7 +31,7 @@ pub(super) fn prepare(
         files,
         &source.projectile,
         rule,
-        &recoil::Parameters::load(files)?,
+        recoil,
         bank,
         &[(0, common), (1, techniques), (2, bank), (6, bank)],
     )?;

@@ -3,7 +3,7 @@
 use crate::sample::Sample;
 use anyhow::{Result, ensure};
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize, symphonia_script::AssetSchema)]
 pub struct Coefficients(#[serde(with = "crate::package::coefficients")] pub [[[i16; 4]; 128]; 4]);
 
 impl Coefficients {
@@ -17,9 +17,9 @@ impl Coefficients {
             .iter_mut()
             .flatten()
             .flatten()
-            .zip(bytes.chunks_exact(2))
+            .zip(bytes.as_chunks::<2>().0)
         {
-            *value = i16::from_be_bytes(bytes.try_into()?);
+            *value = i16::from_be_bytes(*bytes);
         }
         Ok(Self(tables))
     }

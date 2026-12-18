@@ -4,41 +4,26 @@ use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct CinematicPresentation {
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields, bound(deserialize = "A: Deserialize<'de>"))]
+#[derive(symphonia_script::TryMap)]
+pub struct CinematicPresentation<A = crate::sound::Key> {
     pub fade: CinematicFade,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub initial_audio: Vec<CinematicAudio>,
+    pub initial_audio: Vec<CinematicAudio<A>>,
     /// Stable source order is retained for simultaneous events, including duplicates.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub audio: Vec<CinematicAudioEvent>,
+    pub audio: Vec<CinematicAudioEvent<A>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub end_audio: Vec<CinematicAudio>,
-    #[serde(
-        default,
-        serialize_with = "actor_overrides",
-        skip_serializing_if = "no_actor_overrides"
-    )]
+    pub end_audio: Vec<CinematicAudio<A>>,
+    #[serde(default, skip_serializing_if = "no_actor_overrides")]
     pub actors: BTreeMap<u8, CinematicActor>,
 }
 
 fn no_actor_overrides(actors: &BTreeMap<u8, CinematicActor>) -> bool {
     actors.values().all(CinematicActor::is_empty)
 }
-fn actor_overrides<S: serde::Serializer>(
-    actors: &BTreeMap<u8, CinematicActor>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeMap;
-    let mut map = serializer.serialize_map(None)?;
-    for (id, actor) in actors.iter().filter(|(_, actor)| !actor.is_empty()) {
-        map.serialize_entry(id, actor)?;
-    }
-    map.end()
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CinematicFade {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -50,7 +35,7 @@ pub struct CinematicFade {
     pub flashes: Vec<CinematicFlash>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CinematicFlash {
     pub start: u32,
@@ -106,20 +91,22 @@ impl CinematicFade {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CinematicAudioEvent {
+#[derive(symphonia_script::TryMap)]
+pub struct CinematicAudioEvent<A = crate::sound::Key> {
     pub tick: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub before_dialogue: bool,
-    pub action: CinematicAudio,
+    pub action: CinematicAudio<A>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum CinematicAudio {
+#[derive(symphonia_script::TryMap)]
+pub enum CinematicAudio<A = crate::sound::Key> {
     Sound {
-        id: i16,
+        sound: A,
         pan: u8,
         volume: u8,
         slot: Option<u8>,
@@ -134,43 +121,42 @@ pub enum CinematicAudio {
     },
 }
 
-impl CinematicAudio {
-    pub fn sound(&self) -> Option<i16> {
-        match *self {
-            Self::Sound { id, .. } => Some(id),
+impl<A> CinematicAudio<A> {
+    pub fn sound(&self) -> Option<&A> {
+        match self {
+            Self::Sound { sound, .. } => Some(sound),
             _ => None,
         }
     }
 
     fn validate(&self) -> Result<()> {
-        match *self {
+        match self {
             Self::Sound {
-                id,
                 pan,
                 volume,
                 slot,
                 repeat,
+                ..
             } => {
                 ensure!(
-                    id >= 0
-                        && pan <= 127
-                        && volume <= 127
+                    *pan <= 127
+                        && *volume <= 127
                         && slot.is_none_or(|s| s <= 15)
-                        && (!repeat || slot.is_some()),
+                        && (!*repeat || slot.is_some()),
                     "invalid cinematic sound"
                 );
             }
             Self::Volume { slot, volume } => ensure!(
-                slot <= 15 && volume <= 127,
+                *slot <= 15 && *volume <= 127,
                 "invalid cinematic sound volume"
             ),
-            Self::Stop { slot } => ensure!(slot <= 15, "invalid cinematic sound stop"),
+            Self::Stop { slot } => ensure!(*slot <= 15, "invalid cinematic sound stop"),
         }
         Ok(())
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct CinematicActor {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -199,7 +185,7 @@ impl CinematicActor {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CinematicClock {
     Scene,
@@ -207,7 +193,7 @@ pub enum CinematicClock {
     Presentation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CinematicUv {
     pub clock: CinematicClock,
@@ -225,14 +211,14 @@ impl CinematicUv {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CinematicBlend {
     Alpha,
     Additive,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct CinematicOpacity {
     pub begin: u32,
@@ -252,7 +238,7 @@ impl CinematicOpacity {
     }
 }
 
-impl CinematicPresentation {
+impl<A> CinematicPresentation<A> {
     pub fn actor(&self, id: u8) -> &CinematicActor {
         static DEFAULT: CinematicActor = CinematicActor {
             background: false,
@@ -265,19 +251,15 @@ impl CinematicPresentation {
         self.actors.get(&id).unwrap_or(&DEFAULT)
     }
 
-    pub fn actions(&self) -> impl Iterator<Item = &CinematicAudio> {
+    pub fn actions(&self) -> impl Iterator<Item = &CinematicAudio<A>> {
         self.initial_audio
             .iter()
             .chain(self.audio.iter().map(|event| &event.action))
             .chain(&self.end_audio)
     }
 
-    pub fn validate(&self, actors: &BTreeMap<u8, Vec<ScenePart>>) -> Result<()> {
+    pub fn validate_tracks(&self) -> Result<()> {
         self.fade.validate()?;
-        ensure!(
-            self.actors.keys().all(|id| actors.contains_key(id)),
-            "cinematic settings refer to an absent actor"
-        );
         ensure!(
             self.audio.len() <= 4096
                 && self.initial_audio.len() <= 32
@@ -300,6 +282,15 @@ impl CinematicPresentation {
         for action in self.actions() {
             action.validate()?;
         }
+        Ok(())
+    }
+
+    pub fn validate(&self, actors: &BTreeMap<u8, Vec<ScenePart>>) -> Result<()> {
+        self.validate_tracks()?;
+        ensure!(
+            self.actors.keys().all(|id| actors.contains_key(id)),
+            "cinematic settings refer to an absent actor"
+        );
         for (&id, track) in &self.actors {
             if let Some(opacity) = track.opacity {
                 ensure!(
@@ -320,13 +311,6 @@ impl CinematicPresentation {
                     "invalid or duplicate cinematic UV binding"
                 );
             }
-        }
-        Ok(())
-    }
-
-    pub fn validate_sound_selection(&self, contains: impl Fn(i16) -> bool) -> Result<()> {
-        for id in self.actions().filter_map(CinematicAudio::sound) {
-            ensure!(contains(id), "cinematic sound {id} is not prepared");
         }
         Ok(())
     }
@@ -418,11 +402,11 @@ mod tests {
 
     #[test]
     fn audio_validation_retains_duplicates_but_rejects_ambiguous_order_and_slots() -> Result<()> {
-        let event = CinematicAudioEvent {
+        let event: CinematicAudioEvent<u16> = CinematicAudioEvent {
             tick: 50,
             before_dialogue: false,
             action: CinematicAudio::Sound {
-                id: 282,
+                sound: 282,
                 pan: 64,
                 volume: 127,
                 slot: None,
@@ -446,6 +430,7 @@ mod tests {
             presentation
                 .actions()
                 .filter_map(CinematicAudio::sound)
+                .copied()
                 .collect::<Vec<_>>(),
             [282, 282]
         );
@@ -456,7 +441,7 @@ mod tests {
         assert!(presentation.validate(&BTreeMap::new()).is_err());
         presentation.audio[1].tick = 50;
         presentation.initial_audio.push(CinematicAudio::Sound {
-            id: 1,
+            sound: 1,
             pan: 64,
             volume: 127,
             slot: None,

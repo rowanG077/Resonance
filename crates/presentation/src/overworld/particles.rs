@@ -41,7 +41,7 @@ struct Particle {
 }
 #[derive(Clone)]
 struct Gait {
-    actor: u16,
+    actor: Model,
     slot: u16,
     elapsed: f32,
     phase: Option<bool>,
@@ -56,13 +56,16 @@ pub(super) struct Particles {
 }
 impl Particles {
     /// Rendering samples the same gait clock as sounds and footprints.
-    pub(super) fn gait_elapsed(&self, actor: u16, slot: u16) -> Option<f32> {
+    pub(super) fn gait_elapsed(&self, actor: &Model, slot: u16) -> Option<f32> {
         self.gait
             .as_ref()
-            .filter(|gait| gait.actor == actor && gait.slot == slot)
+            .filter(|gait| &gait.actor == actor && gait.slot == slot)
             .map(|gait| gait.elapsed)
     }
 
+    pub(super) fn reset_gait(&mut self) {
+        self.gait = None;
+    }
     fn random(&mut self, range: u32) -> u32 {
         self.random = self.random.wrapping_mul(1664525).wrapping_add(1013904223);
         (self.random >> 8) % range
@@ -81,10 +84,10 @@ impl Particles {
             life: if matches!(kind, Kind::Snow) { 100 } else { 60 },
         });
     }
-    pub(super) fn step(
+    pub(super) fn step<'a>(
         &mut self,
         session: &mut game::Session,
-        models: &BTreeMap<Model, Vec<ScenePart>>,
+        parts: &impl Fn(&Model) -> &'a [ScenePart],
     ) -> Result<()> {
         for p in &mut self.live {
             p.life -= 1;
@@ -110,13 +113,20 @@ impl Particles {
             let party = session.events.world.party.as_ref().unwrap();
             if session.travel.speed().abs() > 0.01 && session.player_has_control() {
                 let actor = if state.mount == Mount::Noishe {
-                    202
+                    Model::Actor(super::NOISHE)
                 } else {
-                    u16::from(party.field_leader)
+                    Model::Character(
+                        party
+                            .field_leader
+                            .as_ref()
+                            .context("world requires a leader")?
+                            .clone(),
+                        false,
+                    )
                 };
                 let slot =
                     locomotion_slot(session.travel.displayed_mount(), session.travel.speed());
-                let clip = models[&Model::Actor(actor)]
+                let clip = parts(&actor)
                     .iter()
                     .flat_map(|p| &p.clips)
                     .find(|c| c.resource_slot == slot)
@@ -129,7 +139,7 @@ impl Particles {
                     }
                     gait => {
                         *gait = Some(Gait {
-                            actor,
+                            actor: actor.clone(),
                             slot,
                             elapsed: 0.,
                             phase: None,
@@ -279,7 +289,6 @@ impl Artwork {
                     server
                         .load_builder()
                         .with_guard(loads.ticket())
-                        .with_settings(|s: &mut bevy::image::ImageLoaderSettings| s.is_srgb = false)
                         .load(p.clone())
                 })
                 .collect(),
@@ -542,6 +551,7 @@ fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
             package.world.resources.session_data.as_ref().unwrap(),
             Default::default(),
         )?),
+        event_flags: [symphonia_constants::StoryFlag::LongRangeIseliaRegionUnlocked.raw()].into(),
         ..Default::default()
     };
     persistent
@@ -574,14 +584,14 @@ fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
             Arc::new(scene.package.definition.movement.clone()),
         )?;
         let actor = if mount == Mount::Noishe {
-            202
+            Model::Actor(super::NOISHE)
         } else {
-            scene.leader()
+            Model::Character(scene.leader().clone(), false)
         };
         scene.session.events.world.audio_commands.clear();
         let movement = &scene.package.definition.movement;
         let maximum = movement.stick_maximum
-            / if mount.long_range() {
+            / if game::travel::uses_long_range(mount) {
                 movement.mounted_stick_divisor
             } else {
                 movement.foot_stick_divisor
@@ -596,7 +606,7 @@ fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
         ] {
             scene.step(game::Input::default())?;
             scene.session.events.world.audio_commands.clear();
-            let duration = scene.models[&Model::Actor(actor)]
+            let duration = scene.package.definition.visuals.models[&scene.selected_models[&actor]]
                 .iter()
                 .flat_map(|part| &part.clips)
                 .find(|clip| clip.resource_slot == slot)
@@ -613,7 +623,9 @@ fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
                     },
                     ..Default::default()
                 })?;
-                let clock = scene.effects.particles.gait_elapsed(actor, slot).unwrap();
+                let clock = scene.effects.particles.gait_elapsed(&actor, slot).with_context(|| {
+                    format!("missing gait {slot} for {mount:?} at pressure {pressure}, tick {elapsed}")
+                })?;
                 let expected = (elapsed as f32 * rate).rem_euclid(duration);
                 let error = (clock - expected).abs();
                 assert!(
@@ -652,14 +664,14 @@ fn world_movement_emits_footsteps_and_stops_when_idle() -> Result<()> {
                 if index > 0 {
                     expected += gait_rate(slot, pressure * maximum);
                 }
-                let clock = scene.effects.particles.gait_elapsed(actor, slot).unwrap();
+                let clock = scene.effects.particles.gait_elapsed(&actor, slot).unwrap();
                 assert!((clock - expected).abs() < 0.001, "pressure={pressure}");
             }
         }
         scene.session.events.world.audio_commands.clear();
         for _ in 0..60 {
             scene.step(game::Input::default())?;
-            assert_eq!(scene.effects.particles.gait_elapsed(actor, 2), None);
+            assert_eq!(scene.effects.particles.gait_elapsed(&actor, 2), None);
             assert!(!std::mem::take(&mut scene.session.events.world.audio_commands).iter().any(|command|
                 matches!(command, resonance_events::AudioCommand::Sound { id, slot: None, .. }
                     if resonance_content::field_audio::FOOTSTEP_EFFECTS.contains(&(*id as u32)))));

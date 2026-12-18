@@ -23,7 +23,7 @@ pub(crate) fn state(mount: Mount) -> State {
         alternate_perspective: false,
         map_display: Default::default(),
         mount,
-        altitude: if mount.airborne() { 300. } else { 0. },
+        altitude: if is_airborne(mount) { 300. } else { 0. },
     }
 }
 pub(crate) fn terrain(surface: TerrainSurface) -> collision::Terrain {
@@ -194,7 +194,7 @@ fn perspective_zoom_keeps_the_enemy_horizon_on_foot_and_noishe() -> Result<()> {
             assert_eq!(
                 travel.camera_distance(),
                 travel.parameters.camera_distances.for_view(!perspective)
-                    [usize::from(mount.long_range())]
+                    [usize::from(uses_long_range(mount))]
             );
         }
     }
@@ -311,16 +311,10 @@ fn world_views_cycle_fade_and_survive_restore_for_every_mount() -> Result<()> {
         assert_eq!(travel.state.position, position);
         let checkpoint = travel.checkpoint()?;
         let encoded = serde_json::to_value(&checkpoint)?;
-        let restored = Travel::new(serde_json::from_value(encoded.clone())?, parameters())?;
+        let restored = Travel::new(serde_json::from_value(encoded)?, parameters())?;
         assert_eq!(restored.state(), &checkpoint);
         assert_eq!(restored.map_opacity(), [0, 255]);
         assert_eq!(restored.camera_distance(), travel.camera_distance());
-        let mut legacy = encoded;
-        legacy.as_object_mut().unwrap().remove("map_display");
-        assert_eq!(
-            serde_json::from_value::<State>(legacy)?.map_display,
-            MapDisplay::Small
-        );
         for display in [MapDisplay::Hidden, MapDisplay::Small] {
             travel.step(
                 Input {
@@ -467,7 +461,11 @@ fn noishe_dismounts_after_crossing_only_when_the_destination_region_is_locked() 
     let terrain = terrain(TerrainSurface::Grassland);
     for world in [World::Sylvarant, World::TetheAlla] {
         let mut tables = crate::overworld::tests::tables();
-        tables.area_grids[world.index()][1][1] = 3;
+        match world {
+            World::Sylvarant => &mut tables.sylvarant,
+            World::TetheAlla => &mut tables.tethe_alla,
+        }
+        .grid[1][1] = 3;
         let rules = Rules::new(tables)?;
         let mut state = state(Mount::Noishe);
         state.world = world;
@@ -770,12 +768,10 @@ fn flight_inertia_is_separate_from_direct_motion_and_turning_caps_speed() -> Res
 #[test]
 fn ship_transfers_at_boarding_completion_and_disembarks_only_at_paired_docks() -> Result<()> {
     let mut data = crate::overworld::tests::tables();
-    for pair in &mut data.travel_points {
-        pair[0].map_x = 3200;
-        pair[0].map_z = 3200;
-        pair[0].height = 120.;
-        pair[1].map_x = 3800;
-        pair[1].map_z = 3200;
+    for dock in &mut data.docks {
+        dock.land.position = [3200, 3200];
+        dock.land.height = 120.;
+        dock.sea.position = [3800, 3200];
     }
     let rules = Rules::new(data)?;
     let mut travel = Travel::new(state(Mount::Foot), parameters())?;

@@ -1,0 +1,51 @@
+{
+  "templates": {
+    "glint": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 9, "fade_from": 2, "fade": [0, 0, 0, 35],
+        "state": {
+          "offset": [0, 0, 0],
+          "colors": [[255, 235, 174, 240], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [64, 64, 0], "velocity": [-3, -3, 0]}},
+          "uv": [1, 321, 190, 190]
+        }
+      },
+      "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
+    },
+    "chip": {
+      "kind": "model_particle",
+      "binding": {"slot": 0},
+      "template": {
+        "lifetime": 15, "fade_from": 6, "fade": [0, 0, 0, 29],
+        "state": {
+          "colors": [[50, 79, 98, 232], [0, 0, 0, 0]],
+          "geometry": {"Size": {"value": [0.25, 0.25, 0.21]}},
+          "angles": [-90, 0, 0],
+          "angular_velocity": [9, 7, 5],
+          "acceleration": [0, -0.36, 0]
+        }
+      },
+      "visual": {"blend": "alpha", "cull_back": true}
+    }
+  },
+  "programs": [[
+    {"kind": "spawn", "particle": "glint"},
+    {"kind": "spawn", "particle": "chip", "birth": {"velocity": [6, 3, -2], "angles": [41, 53, 73]}},
+    {"kind": "spawn", "particle": "chip", "birth": {"velocity": [-6, -1, 2], "angles": [82, 106, 146]}},
+    {"kind": "spawn", "particle": "chip", "at": 1, "birth": {"velocity": [-4, 5, -2], "angles": [123, 159, 219]}},
+    {"kind": "spawn", "particle": "chip", "at": 1, "birth": {"velocity": [4, -2, 2], "angles": [164, 212, 292]}},
+    {"kind": "spawn", "particle": "chip", "at": 2, "birth": {"velocity": [2, 6, -2], "angles": [205, 265, 365]}}
+  ]],
+  "artwork": {
+    "models": {
+      "0": {"layers": [{"mesh": "battle/effects/martel-chamber/glass-choir/shard.glb", "materials": [{"meshes": [0]}]}]}
+    },
+    "textures": {
+      "bank-0": [{
+        "images": [{ "image": "battle/effects/martel-chamber/shatter-chime/shards.ktx2", "size": [512, 512] }],
+        "sampler": { "wrap": ["clamp", "clamp"] }
+      }]
+    }
+  }
+}

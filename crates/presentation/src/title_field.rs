@@ -57,7 +57,7 @@ fn capture(
     boot: bool,
     hour: u8,
     diagnostics: Diagnostics,
-    cancelled: impl Fn() -> bool,
+    cancelled: impl Fn() -> bool + Sync,
 ) -> anyhow::Result<Prepared> {
     use anyhow::{Context as ContextExt, ensure};
     use resonance_content::{
@@ -68,23 +68,41 @@ fn capture(
     let mut snapshot = library.snapshot();
     let (definition, boot) = resonance_content::startup::capture(&mut snapshot, boot, &cancelled)?;
     let map = if (7..19).contains(&hour) {
-        definition.day_field
+        &definition.day_field
     } else {
-        definition.night_field
+        &definition.night_field
     };
-    let (_, mut assets) = document::capture_scene(&mut snapshot, map, &cancelled)?;
-    preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-    let audio = super::audio::PlaybackAssets::capture(
-        &mut snapshot,
-        &definition,
-        diagnostics.clone(),
-        &cancelled,
-    )?;
+    let field = document::Definition::read(&mut snapshot, map)?;
+    let capture = snapshot.concurrent();
+    let (mut assets, audio, program) = std::thread::scope(|scope| -> anyhow::Result<_> {
+        let mut scripts = capture.view();
+        let script = &field.script;
+        let cancelled = &cancelled;
+        let worker = scope.spawn(move || {
+            resonance_content::scenario::capture_program(&mut scripts, script, cancelled)
+        });
+        let mut scene = capture.view();
+        let assets = field.capture_scene(&mut scene, map, cancelled, None, &mut |_, _| Ok(()))?;
+        preparation::ui(&mut scene, &diagnostics, cancelled)?;
+        let audio = super::audio::PlaybackAssets::capture(
+            &mut scene,
+            &definition,
+            diagnostics.clone(),
+            cancelled,
+        )?;
+        let program = worker
+            .join()
+            .map_err(|_| anyhow::anyhow!("title script preparation panicked"))??;
+        Ok((assets, audio, program))
+    })?;
+    let mut snapshot = capture.finish()?;
+    let references = program
+        .assets()
+        .iter()
+        .map(|asset| library.asset_reference(&asset.kind, &asset.path))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    document::script::capture(&mut snapshot, &mut assets, &references, &cancelled)?;
     let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-    // The title has no playable party. Its script creates the embedded field actors.
-    assets
-        .actors
-        .retain(|actor| resonance_content::field::LOCAL_MODEL_RESOURCES.contains(&actor.resource));
     ensure!(
         !assets.texture_animations.is_empty(),
         "title field {map} is missing native UV controllers"
@@ -98,10 +116,7 @@ fn capture(
         .get(&ORB_SPRITE)
         .context("missing title glow sprite")?
         .clone();
-    let events =
-        resonance_game::title_events::start(&files.read(&assets.script)?, &assets, |path| {
-            files.read(path)
-        })?;
+    let events = resonance_game::title_events::start(program, &assets, &files)?;
     ensure!(!cancelled(), "title preparation cancelled");
     Ok(Prepared {
         scene: Scene { assets, glow },

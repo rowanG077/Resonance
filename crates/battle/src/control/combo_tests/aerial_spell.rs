@@ -32,6 +32,7 @@ fn prepared_fixture(mode: Control, enabled: bool) -> PreparedBattle {
     let cast = &mut prepared.resources.actions.entries[8];
     let cast = Arc::make_mut(cast);
     cast.execution = crate::ActionExecution::Casting(Arc::new(crate::CastingDefinition {
+        release_voice: Some(crate::Sound::Cue(0)),
         armor: None,
         incantation_lead: None,
         chant: vec![],
@@ -80,11 +81,13 @@ fn queue_spell(battle: &mut Battle) -> Result<()> {
 
 #[test]
 fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result<()> {
-    for mode in [Control::Manual, Control::SemiAuto] {
+    for (mode, pending) in [(Control::Manual, false), (Control::SemiAuto, true)] {
         let mut battle = fixture(mode, true);
         let parent = aerial_normal(&mut battle)?;
         queue_spell(&mut battle)?;
         let before_tp = battle.actors[0].tp;
+        battle.runtime[0].free_arte_pending = pending;
+        battle.actors[0].equipment.free_arte_chance = 100;
 
         battle.actors[0].attack_power = 70;
         if mode == Control::SemiAuto {
@@ -96,7 +99,8 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
             battle.technique_uses(ActorId(0), TechniqueId(213)),
             Some(50)
         );
-        assert_eq!(battle.actors[0].tp, before_tp - 7);
+        assert_eq!(battle.actors[0].tp, before_tp - if pending { 0 } else { 7 });
+        assert_eq!(battle.free_arte_pending(ActorId(0)), !pending);
         assert_eq!(battle.actors[0].attack_power, 100);
         assert_eq!(battle.actors[0].casting_state.power_percent, 100);
         assert_eq!(battle.actors[0].stored_spell, Some(crate::ActionKey(8)));
@@ -104,6 +108,9 @@ fn secondary_release_keeps_aerial_parent_and_counts_without_learning() -> Result
 
         assert!(frame.cues.iter().any(|cue| matches!(cue,
             Cue::Released { parent: Some(owner), slot: crate::SpellSlot::Secondary, .. }
+                if *owner == parent)));
+        assert!(frame.cues.iter().any(|cue| matches!(cue,
+            Cue::Voice { action: Some(owner), sound: crate::Sound::Cue(0), .. }
                 if *owner == parent)));
         assert!(!frame.cues.iter().any(|cue| matches!(cue,
             Cue::Completed { action } if *action == parent)));

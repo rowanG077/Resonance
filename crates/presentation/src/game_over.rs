@@ -5,6 +5,7 @@ use anyhow::{Result, ensure};
 use bevy::{camera::visibility::RenderLayers, prelude::*};
 use resonance_game::game_over::{Cue, Destination, Screen};
 use std::sync::atomic::Ordering;
+use symphonia_constants::EffectId;
 
 #[derive(Resource)]
 pub(super) struct Active {
@@ -111,7 +112,14 @@ fn advance(world: &mut World) {
                 if cue == Cue::Confirm {
                     audio.music(None, 0)?;
                 }
-                audio.system_cue(if cue == Cue::Navigate { 1 } else { 2 })
+                audio.system_cue(
+                    if cue == Cue::Navigate {
+                        EffectId::Navigate
+                    } else {
+                        EffectId::Confirm
+                    }
+                    .raw(),
+                )
             })();
             if !audio_result(world, result) {
                 world.insert_resource(active);
@@ -201,6 +209,7 @@ pub(super) fn loaded(world: &mut World) {
         .store(false, Ordering::Release);
 }
 fn discard_field(world: &mut World) {
+    crate::overworld::warm::Candidate::abort(world);
     if let Some(mut session) = world.remove_resource::<new_game::Session>() {
         session.events_mut().cancel();
     }
@@ -269,6 +278,7 @@ pub(super) fn return_to_title(world: &mut World) -> Result<()> {
         ..Default::default()
     }));
     world.insert_resource(super::TitleActive);
+    super::scene::resume_title(world);
     world.resource_mut::<super::timing::Ready>().0 = false;
     let projection =
         super::title_field::projection(world.resource::<super::display::Display>().0.aspect());

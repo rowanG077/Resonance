@@ -1,0 +1,40 @@
+// Actor 5000 in the temple block room uses this same engraved cube.
+pub task block() {
+    native::spawn_actor(80, 0, 5520, 480, 0, "models/field/props/seal-door", scenario::ActorBehavior::Stationary, 0);
+    result = native::set_actor_property(80, scenario::ActorProperty::DisableGrounding, 1);
+    result = native::set_actor_property(80, scenario::ActorProperty::DisableCollision, 1);
+    result = native::set_actor_property(80, scenario::ActorProperty::ModelCollision, 1);
+    result = native::set_actor_property(80, scenario::ActorProperty::DisableInteraction, 1);
+    result = native::set_actor_property(80, scenario::ActorProperty::CullingFlag1, 1);
+    result = native::set_actor_property(80, scenario::ActorProperty::DisableDepthWrite, 1);
+    result = native::set_actor_property(80, scenario::ActorProperty::Opacity, 165);
+    result = native::set_actor_property(80, scenario::ActorProperty::TintRed, 27);
+    result = native::set_actor_property(80, scenario::ActorProperty::TintGreen, 82);
+    result = native::set_actor_property(80, scenario::ActorProperty::TintBlue, 250);
+    return;
+}
+
+pub task enable_block() {
+    native::create_confirmed_circle_trigger(603, 5, 0, 0, 0, 5370, 480, 154, 100);
+    return;
+}
+
+pub task orb() {
+    native::spawn_actor(82, 0, 5520, 555, 0, "models/field/martel-chamber/orb", scenario::ActorBehavior::Stationary, 0);
+    result = native::set_actor_property(82, scenario::ActorProperty::DisableGrounding, 1);
+    result = native::set_actor_property(82, scenario::ActorProperty::DisableCollision, 1);
+    result = native::set_actor_property(82, scenario::ActorProperty::DisableInteraction, 1);
+    result = native::set_actor_property(82, scenario::ActorProperty::DisableShadow, 1);
+    result = native::set_actor_property(82, scenario::ActorProperty::Unlit, 1);
+    result = native::set_actor_property(82, scenario::ActorProperty::ScaleX, 30);
+    result = native::set_actor_property(82, scenario::ActorProperty::ScaleY, 30);
+    result = native::set_actor_property(82, scenario::ActorProperty::ScaleZ, 30);
+    return;
+}
+
+pub task awaken() {
+    native::disable_mapped_input();
+    call challenge;
+    native::enable_mapped_input();
+    end;
+}

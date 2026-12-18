@@ -1,0 +1,46 @@
+{
+  "templates": {
+    "ray": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 14,
+        "fade_from": 4,
+        "fade": [0, 0, 0, 22],
+        "state": {
+          "offset": [0, 61, 0],
+          "colors": [[98, 231, 221, 216], [0, 0, 0, 0]],
+          "geometry": { "Size": { "value": [10, 58, 0], "velocity": [-0.6, 6, 0] } },
+          "uv": [1, 101, 125, 39]
+        }
+      },
+      "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
+    },
+    "halo": {
+      "kind": "particle",
+      "template": {
+        "lifetime": 13,
+        "fade": [0, 0, 0, 15],
+        "state": {
+          "offset": [0, 61, 0],
+          "colors": [[255, 195, 86, 190], [0, 0, 0, 0]],
+          "geometry": { "Size": { "value": [32, 32, 0], "velocity": [5, 5, 0] } },
+          "uv": [1, 1, 62, 62]
+        }
+      },
+      "visual": { "blend": "additive", "texture": { "kind": "atlas", "slot": "bank-0" } }
+    }
+  },
+  "programs": [[
+    { "kind": "spawn", "particle": "ray", "birth": { "angles": [0, 0, 42] } },
+    { "kind": "spawn", "particle": "ray", "at": 3, "birth": { "angles": [0, 0, -42] } },
+    { "kind": "spawn", "particle": "halo", "at": 6 }
+  ]],
+  "artwork": {
+    "textures": {
+      "bank-0": [{
+        "images": [{ "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2", "size": [512, 512] }],
+        "sampler": { "wrap": ["clamp", "clamp"] }
+      }]
+    }
+  }
+}

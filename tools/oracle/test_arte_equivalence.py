@@ -14,12 +14,12 @@ import single_action_fixture
 
 
 class ArteTraceTests(unittest.TestCase):
-    def test_effect_banks_discovers_virtual_documents_and_skips_missing_banks(self):
+    def test_effect_banks_discovers_current_documents_and_skips_missing_banks(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "library"
             root.mkdir()
-            bridge.write(root / "content.json", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
-            entry = "battle/effects/common/effects.json"
+            bridge.write(root / "content.jsonc", dict(version=CONTENT_VERSION, game="tales-of-symphonia"))
+            entry = "battle/effects/common/effects.jsonc"
             raw = bytearray(b"ef1\0" + bytes(24))
             raw[4] = 1
             struct.pack_into(">6H", raw, 8, 20, 22, 20, 20, 20, 20)
@@ -28,32 +28,30 @@ class ArteTraceTests(unittest.TestCase):
             missing[5] = 1
             usual = Path(directory) / "usual.dat"
             usual.write_bytes(struct.pack(">5I", 4, 0, 0, 20, 20 + len(raw)) + raw + missing)
-            # Only the Rust assembler process is replaced.
-            with patch("resolved_content.subprocess.run") as run:
-                run.return_value.stdout = json.dumps(dict(documents={entry: dict(programs=[[]])}))
-                banks = bridge.effect_banks(bridge.SimpleNamespace(ram=raw), root, root,
-                                            [], usual, Path(directory) / "proof")
-                run.assert_called_once()
+            (root / entry).parent.mkdir(parents=True)
+            bridge.write(root / entry, dict(programs=[[]]))
+            banks = bridge.effect_banks(bridge.SimpleNamespace(ram=raw), root, root,
+                                        [], usual, Path(directory) / "proof")
             self.assertEqual(set(banks), {0x80000000})
             bank = banks[0x80000000]
             self.assertEqual(bank["metadata"]["programs"], [[]])
-            self.assertEqual(json.loads(Path(bank["evidence"]["files"][entry]["path"]).read_bytes()),
-                             dict(programs=[[]]))
+            selected = json.loads(Path(bank["evidence"]["files"][entry]["path"]).read_bytes())
+            self.assertEqual(selected["programs"], [[]])
+            self.assertEqual(selected["templates"], {})
 
     def test_enemy_item_recovery_uses_named_items_and_omitted_defaults(self):
-        rows = [dict(execution=dict(attack=dict(events=[
-            [1, dict(use_item=dict(item=id))]]))) for id in (1, 3, 4)]
-        catalogue = dict(mappings={"1": "apple-gel", "3": "orange-gel", "4": "empty"},
-            items={"apple-gel": dict(field_use=dict(kind="recover", hp=30)),
-                   "orange-gel": dict(field_use=dict(kind="recover", tp=30)),
-                   "empty": dict(category="unclassified")})
+        executions = [dict(attack=dict(events=[[1,dict(use_item=dict(item=id))]])) for id in (1,3,4)]
         descriptors = [dict(id=f"enemy:1:{row}", context="combat",
             binding=dict(side="enemy", enemy=1, row=row)) for row in range(3)]
-        with patch.object(bridge, "ContentSnapshot") as content, \
-                patch.object(bridge.technique_content, "prepare", return_value=dict(definitions=[])), \
-                patch.object(bridge, "read", side_effect=lambda path: catalogue if path.name == "items.json" else {}):
-            content.return_value.enemy_rules.return_value = dict(actions=dict(rows=rows))
-            content.return_value.unison_placements.return_value = {}
+        with patch.object(bridge, "ContentSnapshot") as content:
+            snapshot = content.return_value
+            snapshot.native_learning.return_value = {}
+            snapshot.unison_placements.return_value = {}
+            snapshot.enemy_rules.return_value = dict(actions=dict(rows=[dict(execution=f"battle/actions/test/{i}") for i in range(3)]))
+            snapshot.enemy_execution.side_effect = executions
+            snapshot.observe.return_value = dict(bindings={"1":"items/apple-gel","3":"items/orange-gel","4":"items/empty"})
+            snapshot.item.side_effect = [dict(field_use=dict(kind="recover",hp=30)),
+                dict(field_use=dict(kind="recover",tp=30)),dict(category="unclassified")]
             cases = bridge.resolve_cases(Path("assets"), descriptors)
         self.assertTrue(cases[0]["healing"])
         self.assertNotIn("restores_tp", cases[0])
@@ -97,10 +95,9 @@ class ArteTraceTests(unittest.TestCase):
     def test_ground_release_prepares_distinct_party_recipients(self):
         ground = dict(events=[[29, dict(ground_projectiles=dict(definitions=[{}, {}]))]])
         self.assertEqual(enemy_artes.distinct_ground_targets([
-            dict(execution=None), dict(execution="leave_arena"),
-            dict(execution=dict(attack=dict(events=[])))]), 1)
+            None, "leave_arena", dict(attack=dict(events=[]))]), 1)
         for execution in [dict(attack=ground), dict(physical=dict(attack=ground))]:
-            self.assertEqual(enemy_artes.distinct_ground_targets([dict(execution=execution)]), 2)
+            self.assertEqual(enemy_artes.distinct_ground_targets([execution]), 2)
 
     def test_enemy_approach_replays_observed_selection_instead_of_initial_target(self):
         setup = dict(owner=2, target=1, requested_target=0,
@@ -138,19 +135,19 @@ class ArteTraceTests(unittest.TestCase):
             self.assertTrue(all(abs(selected - positions[slot][0]) > 20 for slot in (5, 6)))
         self.assertEqual(positions[4], [100, 25, 0])
 
-    def fixture(self):
+    def fixture(self, projectile_count=1):
         owner, target = 0x81000000, 0x81002000
         setup = dict(owner=0, target=1, actors=[dict(actor=0, side=0), dict(actor=1, side=1)],
             source_actor_map=[dict(actor=0, source_slot=0), dict(actor=1, source_slot=4)],
             input={}, initial_battle=dict(combat_tick=0, presentation_tick=0,
                 actors=[dict(slot=0, address=owner), dict(slot=4, address=target)]))
-        # Retained captures used a head-only observer; preserve that schema here.
-        row = {name: 0 for name in bridge.locations(contact_slot=0).values() if not name.endswith("_prev")}
+        locations = bridge.locations(contact_slot=0, projectile_count=projectile_count, particle_count=1,
+                                     program_count=1, alternate_count=1)
+        row = dict.fromkeys(locations.values(), 0)
         row["battle_pool"] = 0x80900000
-        for label, sentinel in (("projectile", 0x75c40), ("program", 0x75ec8), ("particle", 0x763d8)):
-            row[f"{label}_0_address"] = row["battle_pool"] + sentinel
-        row["effect_alternate_head"] = row["battle_pool"] + 0x76660
-        row["alternate_0_address"] = row["battle_pool"] + 0x76660
+        for label, offset in bridge.OBJECT_SENTINELS.items():
+            sentinel = row["battle_pool"] + offset
+            row[f"{label}_0_address"] = row[f"{label}_0_prev"] = sentinel
         row.update(battle_presentation_tick_word=1, battle_combat_tick_word=1,
                    battle_actor_0_hp=100, battle_actor_4_hp=100, actor_0_native=35)
         row["battle_actor_0_action"] = (5 << 24) | (1 << 16)
@@ -171,7 +168,7 @@ class ArteTraceTests(unittest.TestCase):
                   dict(combat_tick=2, presentation_tick=2,
                        programs=[dict(id=7, age=1, owner=0, bank="rain", program=1)])]
         events = [dict(kind="started", owner=0, action=1)]
-        case = dict(definition=dict(execution=dict(spell=265)))
+        case = dict(native_execution=dict(spell=265))
         observe = bridge.support_outcomes.spell_debuffs
         self.assertEqual(observe(case, [row, after], setup, frames, events),
             [dict(kind="condition_changed", owner=0, target=1, action=1,
@@ -452,10 +449,12 @@ class ArteTraceTests(unittest.TestCase):
                 bridge.contact_protection_shift(after, changed, contact, setup, 1)
 
     def test_overflow_and_menu_are_explicit_observation_failures(self):
-        setup, row, _ = self.fixture()
+        setup, row, _ = self.fixture(projectile_count=bridge.PROJECTILES)
         row["battle_menu_flags_word"] = 0x80000000
         for index in range(bridge.PROJECTILES):
             row[f"projectile_{index}_address"] = 0x81200000 + index * 0x300
+            if index:
+                row[f"projectile_{index}_prev"] = row[f"projectile_{index - 1}_address"]
             row[f"projectile_{index}_next"] = 0x81200000 + (index + 1) * 0x300
         result = self.trace(setup, [row])
         self.assertTrue(any("linked list exceeds" in value for value in result["incomplete_observations"]))
@@ -744,7 +743,7 @@ class ArteTraceTests(unittest.TestCase):
                          attachment=dict(kind="actor", actor=actor)) for actor in (0,1)]
         frames = [dict(combat_tick=tick, presentation_tick=tick, programs=programs) for tick in (1,2)]
         events = [dict(kind="started", owner=0), dict(kind="payment", owner=0, amount=25)]
-        banks = {1:dict(source_sha256="seals", entry="battle/effects/techniques/effects.json")}
+        banks = {1:dict(source_sha256="seals", entry="battle/effects/techniques/effects.jsonc")}
         branch, changes = bridge.support_outcomes.seal_branches(
             dict(native=77), [row, after], setup, frames, events, banks)
         self.assertEqual(branch, [])
@@ -861,10 +860,10 @@ class ArteTraceTests(unittest.TestCase):
 
     def test_circular_sentinel_is_not_a_live_particle(self):
         _, row, _ = self.fixture()
-        self.assertEqual(bridge.tracked_list(row, "particle", bridge.PARTICLES), ([], True))
+        self.assertEqual(bridge.tracked_list(row, "particle", 1), ([], True))
         row["particle_0_address"] = 0x81200000
         row["particle_0_next"] = row["battle_pool"] + 0x763d8
-        self.assertEqual(bridge.tracked_list(row, "particle", bridge.PARTICLES), ([(0, 0x81200000)], True))
+        self.assertEqual(bridge.tracked_list(row, "particle", 1), ([(0, 0x81200000)], True))
         head = row["battle_pool"] + 0x763d8
         fixed = dict(battle_pool=row["battle_pool"], particle_head=100, particle_tail=200,
                      particle_0_prev=head, particle_0_next=200, particle_0_10=1 << 24,
@@ -963,7 +962,8 @@ class ArteTraceTests(unittest.TestCase):
                       self.trace(setup,[row])["incomplete_observations"])
 
     def test_current_contact_queue_accepts_equal_rolls_but_not_stale_contexts(self):
-        setup, row, target = self.fixture()
+        setup, row, target = self.fixture(projectile_count=2)
+        del row["projectile_1_address"]
         owner, context = 0x81000000, 0x81001184
         row.update(contact_queue_counts=1 << 16, actor_4_fresh_contact_word=1 << 24,
                    actor_0_contact_target=target, contact_queue_0_0_owner=owner,
@@ -995,7 +995,7 @@ class ArteTraceTests(unittest.TestCase):
             bridge.queued_contact(row, setup, 0, 1)
         row["projectile_0_14"] = 1 << 24
         second = node + 0x300
-        row.update(projectile_0_next=second, projectile_1_address=second, projectile_1_next=sentinel,
+        row.update(projectile_0_next=second, projectile_1_address=second, projectile_1_prev=node, projectile_1_next=sentinel,
                    projectile_1_14=1 << 24, projectile_1_28=owner,
                    projectile_1_16c=0x81080200, projectile_1_170=0x81080300,
                    projectile_1_19c=20, contact_queue_counts=2 << 16,
@@ -1051,6 +1051,7 @@ class ArteTraceTests(unittest.TestCase):
 
         # A new pair of identical-rule body contacts must not discard the
         # changed first slot beside an unchanged persistent projectile.
+        del row["projectile_1_address"]
         row.update(contact_queue_counts=1 << 16, projectile_0_next=sentinel,
                    actor_0_contact_0_rule=0, actor_0_contact_0_template=0,
                    actor_0_contact_0_nominal=0)
@@ -1118,7 +1119,7 @@ class ArteTraceTests(unittest.TestCase):
         for key, value in previous.items():
             if key.startswith("program_0_"):
                 row[key.replace("program_0_", "program_1_", 1)] = value
-        row.update(program_1_14=2 << 24, program_1_278=(3 << 16) | 2)
+        row.update(program_1_prev=fresh, program_1_14=2 << 24, program_1_278=(3 << 16) | 2)
         for index in (1, 2):
             row.update({f"contact_queue_0_{index}_owner": owner,
                         f"contact_queue_0_{index}_context": fresh + 0x28,
@@ -1144,6 +1145,7 @@ class ArteTraceTests(unittest.TestCase):
         for key, value in row.items():
             if key.startswith("program_0_"):
                 prior_live[key.replace("program_0_", "program_1_", 1)] = value
+        prior_live["program_1_prev"] = node
         prior_live["program_1_next"] = previous["program_0_next"]
         self.assertIsNone(bridge.queued_contact(row, setup, 0, 1, prior_live))
 
@@ -1153,7 +1155,7 @@ class ArteTraceTests(unittest.TestCase):
         for key, value in list(row.items()):
             if key.startswith("program_0_"):
                 row[key.replace("program_0_", "program_2_", 1)] = value
-        row.update(program_1_next=third, program_2_address=third,
+        row.update(program_1_next=third, program_2_address=third, program_2_prev=node,
                    program_2_next=previous["program_0_next"],
                    program_2_30=third_binding["template"],
                    contact_queue_0_2_context=third + 0x28)
@@ -1168,10 +1170,13 @@ class ArteTraceTests(unittest.TestCase):
     def test_authored_birth_uv_override_requires_exact_supported_bytes(self):
         raw=bytes(24)
         bank=dict(declarations=[raw],roots=[100],metadata=dict(programs=[[
-            dict(operation=dict(kind="spawn",particle=0,birth=dict(uv=[dict(min=288,max=288),None,None,None],geometry_count=dict(min=4,max=4))))]]))
+            dict(operation=dict(kind="spawn",particle=0,birth=dict(uv=[288,0,None,None],geometry_count=4,phase=0,lifetime=1)))]]))
         live=bytearray(raw);live[8:10]=(288).to_bytes(2,"big");live[18]=4
         self.assertEqual(bridge.declaration_matches(bank,live,100),[0])
 
+        live[10:12] = (1).to_bytes(2,"big")
+        self.assertEqual(bridge.declaration_matches(bank,live,100),[])
+        live[10:12] = bytes(2)
         live[18]=5
         self.assertEqual(bridge.declaration_matches(bank,live,100),[])
         birth = bank["metadata"]["programs"][0][0]["operation"]["birth"]
@@ -1258,7 +1263,7 @@ class ArteTraceTests(unittest.TestCase):
         spawn = bank["metadata"]["programs"][0][0]
         spawn["at"] = 20
         animation = birth.pop("animation")
-        motion = dict(at=20, operation=dict(kind="set_motion", spawn=0, animation=animation))
+        motion = dict(at=20, operation=dict(kind="set_motion", previous_spawn=0, animation=animation))
         bank["metadata"]["programs"][0].append(motion)
         self.assertEqual(bridge.declaration_matches(bank,model[:24],100,
             model_binding=(3 << 24) | 0x100,initialized=True,age=1),[0])
@@ -1598,11 +1603,11 @@ class ArteTraceTests(unittest.TestCase):
         self.assertFalse(any(event["kind"]=="self_cost" for event in trace["events"]))
         missing_hit = "intended attack outcome was not attributed to the requested action"
         self.assertIn(missing_hit, trace["incomplete_observations"])
-        scripted["definition"] = dict(execution=dict(attack=dict(events=[
-            [0, {"pose": {"clip": 30}}], [1, {"defeat": {"rewards": False}}]])))
+        scripted["native_execution"] = dict(attack=dict(events=[
+            [0, {"pose": {"clip": 30}}], [1, {"defeat": {"rewards": False}}]]))
         trace = bridge.normalize(scripted, [bound, dead, hidden], copy.deepcopy(setup), {}, dict(native=35), None)
         self.assertNotIn(missing_hit, trace["incomplete_observations"])
-        scripted["definition"]["execution"]["attack"]["events"].insert(1, [0, {"contact": {}}])
+        scripted["native_execution"]["attack"]["events"].insert(1, [0, {"contact": {}}])
         trace = bridge.normalize(scripted, [bound, dead, hidden], copy.deepcopy(setup), {}, dict(native=35), None)
         self.assertIn(missing_hit, trace["incomplete_observations"])
         reentry = dict(live, battle_actor_0_action=5 << 24)
@@ -1746,6 +1751,7 @@ class ArteTraceTests(unittest.TestCase):
                 simultaneous = dict(running)
                 for index in range(total):
                     simultaneous.update({f"particle_{index}_address":0x81200000+index*0x288,
+                        f"particle_{index}_prev":0x81200000+(index-1)*0x288 if index else live["battle_pool"]+0x763d8,
                         f"particle_{index}_next":0x81200000+(index+1)*0x288 if index+1<total else live["battle_pool"]+0x763d8,
                         f"particle_{index}_10":1<<24, f"particle_{index}_28":4<<24})
                 self.assertEqual(bridge.baseline_tail(simultaneous, bridge.observation_counts(simultaneous),

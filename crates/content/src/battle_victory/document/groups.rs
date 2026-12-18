@@ -1,27 +1,26 @@
 //! Group conditions retain their order and gameplay IDs; participants use the
 //! ordinary character mapping. Random gates name the required sample bits.
 use super::*;
-use crate::library::Mappings;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct NamedGroup {
     pub id: u8,
-    pub character: String,
-    pub voice: Option<crate::battle_voice::Sound>,
-    pub participants: Vec<String>,
+    pub character: crate::characters::Key,
+    pub voice: Option<crate::sound::Key>,
+    pub participants: Vec<crate::characters::Key>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub required_leader: Option<String>,
+    pub required_leader: Option<crate::characters::Key>,
     pub condition: Condition,
     pub selection: NamedSelection,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub enum NamedSelection {
-    Encounter { priority: u8, formations: Vec<u16> },
+pub enum NamedSelection<F = crate::battle_rules::FormationKey> {
+    Encounter { priority: u8, formations: Vec<F> },
     Ordinary { priority: u8, gate: RandomBits },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct RandomBits {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -70,46 +69,13 @@ impl RandomBits {
     }
 }
 impl NamedGroup {
-    pub fn from_group(group: Group, names: &Mappings) -> Result<Self> {
-        let name = |id: u8| -> Result<String> { Ok(names.target(id.into())?.into()) };
-        Ok(Self {
-            id: group.id,
-            character: name(group.character)?,
-            voice: group.voice,
-            participants: group
-                .participants
-                .into_iter()
-                .map(name)
-                .collect::<Result<_>>()?,
-            required_leader: group.required_leader.map(name).transpose()?,
-            condition: group.condition,
-            selection: match group.selection {
-                SelectionRule::Encounter {
-                    priority,
-                    formations,
-                } => NamedSelection::Encounter {
-                    priority,
-                    formations,
-                },
-                SelectionRule::Ordinary { priority, gate } => NamedSelection::Ordinary {
-                    priority,
-                    gate: gate.into(),
-                },
-            },
-        })
-    }
-    pub fn prepare(self, names: &Mappings) -> Result<Group> {
-        let id = |name: String| -> Result<u8> { Ok(u8::try_from(names.id(&name)?)?) };
+    pub fn prepare(self) -> Result<Group> {
         let group = Group {
             id: self.id,
-            character: id(self.character)?,
+            character: self.character,
             voice: self.voice,
-            participants: self
-                .participants
-                .into_iter()
-                .map(id)
-                .collect::<Result<_>>()?,
-            required_leader: self.required_leader.map(id).transpose()?,
+            participants: self.participants,
+            required_leader: self.required_leader,
             condition: self.condition,
             selection: match self.selection {
                 NamedSelection::Encounter {

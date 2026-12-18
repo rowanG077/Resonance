@@ -167,7 +167,7 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
         .map(|session| {
             let field = session.field();
             Ok::<_, anyhow::Error>(serde_json::json!({
-                "map_id":field.map_id, "story":field.story_progress()?,
+                "field":field.field, "story":field.story_progress()?,
                 "tick":field.events.tick(), "effect_tick":field.effect_clock.tick(),
                 "battle_pending":field.events.battle_pending(),
                 "played_ticks":field.play_time.total(), "session_ticks":field.play_time.session(),
@@ -180,7 +180,7 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
             .map(|scene|serde_json::json!({"tick":scene.session.events.tick(),"travel":scene.session.travel.state()})),
         "boot":world.get_resource::<crate::boot::Playback>().filter(|boot|boot.active()).map(|boot| &boot.logos),
         "movie":world.get_resource::<crate::movie::Playback>().filter(|movie| movie.active)
-            .map(|movie| serde_json::json!({"resource":movie.resource,"frame":movie.presented_frame})),
+            .map(|movie| serde_json::json!({"key":movie.key.as_ref().map(|key|key.as_str()),"original":movie.resource,"frame":movie.presented_frame})),
         "battle_entry":world.get_resource::<crate::battle::Owner>()
             .and_then(|battle| battle.entry_diagnostic(world)),
         "game_over":world.get_resource::<crate::game_over::Active>().map(|active|active.diagnostic()),
@@ -199,6 +199,7 @@ pub(crate) fn diagnostic(world: &World) -> Result<serde_json::Value> {
             "preparing":world.contains_resource::<crate::game_over::Returning>()
         })),
         "audio":{
+            "sources":world.get_resource::<new_game::Session>().and_then(|session|session.audio.as_ref()).map(|audio| audio.owners().into_iter().map(|(key, source)| serde_json::json!({"key":key,"owners":source.strong_count()})).collect::<Vec<_>>()),
             "battle_owner":world.contains_resource::<crate::battle_audio::Playback>(),
             "field_source_frame":world.get_resource::<crate::field_audio::Control>().map(|control|control.rendered_frames()),
             "title_owner":world.get_resource::<crate::audio::MenuSounds>().is_some_and(|sounds|sounds.control.is_some()),

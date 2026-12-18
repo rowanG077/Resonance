@@ -30,44 +30,64 @@ fn inclusive_stat_ranges_preserve_fixed_point_steps_and_limits() -> Result<()> {
 #[test]
 fn named_initial_state_preserves_nondefault_values_and_sparse_slots() -> Result<()> {
     let initial: Initial = serde_json::from_value(serde_json::json!({
+        "costume":"costumes/test","title":"titles/test",
         "stats":{"hp":250,"tp":30,"strength":44.1,"accuracy":70.5},
-        "equipment":{"weapon":"blade","accessory2":"ring"},
+        "equipment":{"weapon":"items/blade","accessory2":"items/ring"},
         "level":3,"luck":61,"experience":300,"affinity":42,"overlimit":17,"technique_balance":-9,
-        "techniques":["demon-fang","sonic-thrust"],"shortcuts":{"side":"sonic-thrust","up":"demon-fang"},
-        "cooking":{"sandwich":2,"paella":8},"ex_gems":{"1":{"level":1,"skill":"strong"},"4":{"level":3}},
-        "compound_ex_skills":["l-unison","over-limit"],"recent_compound_ex_skills":["over-limit"]
+        "techniques":["battle/artes/demon-fang","battle/artes/sonic-thrust"],
+        "shortcuts":{"side":"battle/artes/sonic-thrust","up":"battle/artes/demon-fang"},
+        "cooking":{"cooking/recipes/sandwich":2,"cooking/recipes/paella":8},
+        "ex_gems":{"1":{"level":1,"skill":"ex-skills/strong"},"4":{"level":3}},
+        "compound_ex_skills":["ex-skills/l-unison","ex-skills/over-limit"],
+        "recent_compound_ex_skills":["ex-skills/over-limit"]
     }))?;
-    let items =
-        Mappings::new([(0, "empty".into()), (1, "blade".into()), (2, "ring".into())].into())?;
-    let techniques = Mappings::new([(1, "demon-fang".into()), (4, "sonic-thrust".into())].into())?;
-    let recipes = Mappings::new([(0, "sandwich".into()), (23, "paella".into())].into())?;
-    let recipe_ids = recipes.iter().map(|(id, name)| (name, id)).collect();
-    let character = crate::overworld::PartyCharacter::Lloyd;
-    let ex: crate::ex_skills::Document = serde_json::from_value(serde_json::json!({
-        "mappings":{"1":"strong"},"skills":{},"characters":{"lloyd":{"levels":{},"compounds":{"2":"l-unison","5":"over-limit"}}},
-        "gem_items":{"1":"gem1","2":"gem2","3":"gem3","4":"gem4","max":"max"}
-    }))?;
-    let item_ids = items.iter().map(|(id, name)| (name, id)).collect();
-    let tech_ids = techniques.iter().map(|(id, name)| (name, id)).collect();
-    let result = initial.prepare(&item_ids, &tech_ids, &recipe_ids, &ex, character)?;
+    let result = initial.prepare()?;
     assert_eq!(result.base_stats, [250, 30, 441, 0, 0, 0, 705]);
-    assert_eq!(result.equipment, [1, 0, 0, 0, 2, 0]);
-    assert_eq!(result.shortcuts, [0, 1, 0, 4]);
-    assert_eq!(result.ex_gems, [1, 0, 0, 3]);
-    assert_eq!(result.ex_skills, [1, 0, 0, 0]);
-    assert_eq!((result.cooking[0], result.cooking[23]), (2, 8));
-    let rebuilt = Initial::from_parts(&result, &items, &techniques, &recipes, &ex, character)?;
     assert_eq!(
-        serde_json::to_value(&rebuilt)?,
-        serde_json::to_value(&initial)?
+        result.equipment,
+        [
+            Some(crate::items::Key::new("items/blade")?),
+            None,
+            None,
+            None,
+            Some(crate::items::Key::new("items/ring")?),
+            None
+        ]
     );
-    let mut bad = initial.clone();
-    bad.equipment.insert(Slot::Weapon, "missing".into());
-    assert!(
-        bad.prepare(&item_ids, &tech_ids, &recipe_ids, &ex, character)
-            .is_err()
+    assert_eq!(
+        result.shortcuts,
+        [
+            None,
+            Some(crate::arte::document::Key::new("battle/artes/demon-fang")?),
+            None,
+            Some(crate::arte::document::Key::new(
+                "battle/artes/sonic-thrust"
+            )?)
+        ]
     );
-    let mut bad = initial.clone();
+    assert_eq!(result.ex_gems, [1, 0, 0, 3]);
+    assert_eq!(
+        result.ex_skills,
+        [
+            Some(crate::ex_skills::Key::new("ex-skills/strong")?),
+            None,
+            None,
+            None
+        ]
+    );
+    assert_eq!(
+        (
+            result.cooking[&crate::cooking::Key::new("cooking/recipes/sandwich")?],
+            result.cooking[&crate::cooking::Key::new("cooking/recipes/paella")?]
+        ),
+        (2, 8)
+    );
+    let rebuilt: Initial = serde_json::from_value(serde_json::to_value(&initial)?)?;
+    assert_eq!(
+        serde_json::to_value(rebuilt.prepare()?)?,
+        serde_json::to_value(&result)?
+    );
+    let mut bad = initial;
     bad.ex_gems.insert(
         0,
         Gem {
@@ -75,54 +95,123 @@ fn named_initial_state_preserves_nondefault_values_and_sparse_slots() -> Result<
             skill: None,
         },
     );
-    assert!(
-        bad.prepare(&item_ids, &tech_ids, &recipe_ids, &ex, character)
-            .is_err()
+    assert!(bad.prepare().is_err());
+    // Cross-resource references are admitted by the same typed Library as gameplay.
+    let f = crate::library::tests::Fixture::new();
+    f.menu()?;
+    let key = Key::new("characters/lloyd")?;
+    let mut entry = f.open(&[])?.catalogue::<Entry>()?.get(&key)?.clone();
+    entry
+        .initial
+        .as_mut()
+        .unwrap()
+        .equipment
+        .insert(Slot::Weapon, crate::items::Key::new("items/missing")?);
+    f.publish("base", &key.entry_path(), serde_json::to_value(&entry)?);
+    assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("items/missing"));
+    entry.initial.as_mut().unwrap().equipment.clear();
+    entry
+        .initial
+        .as_mut()
+        .unwrap()
+        .cooking
+        .insert(crate::cooking::Key::new("cooking/recipes/missing")?, 1);
+    f.publish("base", &key.entry_path(), serde_json::to_value(&entry)?);
+    assert!(format!("{:#}", f.open(&[]).unwrap_err()).contains("cooking/recipes/missing"));
+    let other = crate::titles::Key::new("titles/other/default")?;
+    f.publish(
+        "base",
+        "characters/other/character.jsonc",
+        serde_json::json!({"name":"Other"}),
     );
-    let mut bad = initial;
-    bad.cooking.insert("missing-recipe".into(), 1);
+    f.publish(
+        "base",
+        &other.entry_path(),
+        serde_json::json!({"character":"characters/other"}),
+    );
+    let initial = entry.initial.as_mut().unwrap();
+    initial.cooking.clear();
+    initial.titles.insert(other.clone());
+    f.publish("base", &key.entry_path(), serde_json::to_value(&entry)?);
+    let error = format!("{:#}", f.open(&[]).unwrap_err());
     assert!(
-        bad.prepare(&item_ids, &tech_ids, &recipe_ids, &ex, character)
-            .is_err()
+        error.contains(r#"$["initial"]["titles"][0]"#) && error.contains(other.as_str()),
+        "{error}"
     );
     Ok(())
 }
 
 #[test]
 fn level_numbers_are_explicit_and_optional_full_names_are_isolated() -> Result<()> {
-    let mut document = Document {
-        mappings: Mappings::new((1..=10).map(|id| (id, format!("character-{id}"))).collect())?,
-        characters: (1..=10)
-            .map(|id| {
-                (
-                    format!("character-{id}"),
-                    Entry {
-                        name: format!("Name{id}"),
-                        full_name: Value::Null,
-                        initial: None,
-                        growth: None,
-                    },
-                )
-            })
-            .collect(),
-        experience: [(1, 0), (2, 107), (3, 291)].into(),
-        growth_profiles: BTreeMap::new(),
-    };
-    assert_eq!(document.experience_curve()?, vec![0, 0, 107, 291]);
-    assert_eq!(document.names()?[&10], "Name10");
-    assert_eq!(
-        document.full_names(&Diagnostics::new(true))?.unwrap(),
-        vec!["{name}"; 9]
+    use crate::{diagnostics::Diagnostics, library::tests::Fixture};
+    let f = Fixture::new();
+    f.menu()?;
+    let lloyd = Key::new("characters/lloyd")?;
+    let mut base = f.open(&[])?.catalogue::<Entry>()?.get(&lloyd)?.clone();
+    base.name = "Name1".into();
+    f.publish("base", &lloyd.entry_path(), serde_json::to_value(&base)?);
+    for id in 2..=10 {
+        let owner = Key::new(format!("characters/character-{id}"))?;
+        let mut row = base.clone();
+        row.name = format!("Name{id}");
+        if id == 10 {
+            row.initial = None;
+        } else {
+            let costume = crate::costumes::Key::new(format!("costumes/character-{id}"))?;
+            let title = crate::titles::Key::new(format!("titles/character-{id}"))?;
+            f.publish(
+                "base",
+                &costume.entry_path(),
+                serde_json::json!({"character":owner}),
+            );
+            f.publish(
+                "base",
+                &title.entry_path(),
+                serde_json::json!({"character":owner}),
+            );
+            row.initial.as_mut().unwrap().costume = costume;
+            row.initial.as_mut().unwrap().title = title;
+        }
+        f.publish("base", &owner.entry_path(), serde_json::to_value(row)?);
+    }
+    let mut rules = f
+        .open(&[])?
+        .document::<crate::session::PartyRules>(crate::session::PARTY_RULES)?
+        .clone();
+    rules.experience = vec![0, 0, 107, 291];
+    f.publish(
+        "base",
+        crate::session::PARTY_RULES,
+        serde_json::to_value(&rules)?,
     );
-    document
-        .characters
-        .get_mut("character-1")
-        .unwrap()
-        .full_name = false.into();
-    assert!(document.full_names(&Diagnostics::new(false))?.is_none());
-    assert!(document.full_names(&Diagnostics::new(true)).is_err());
-    assert_eq!(document.initial_names()?[0], "Name1");
-    document.experience.remove(&2);
-    assert!(document.experience_curve().is_err());
+    let files = f.files(Diagnostics::new(true))?;
+    assert_eq!(
+        files
+            .document::<crate::session::PartyRules>(crate::session::PARTY_RULES)?
+            .experience,
+        vec![0, 0, 107, 291]
+    );
+    let text = crate::session::GameText::load(&files)?;
+    assert_eq!(
+        text.characters[&Key::new("characters/character-10")?],
+        "Name10"
+    );
+    let full = full_names(&files)?.unwrap();
+    let mut playable_names = BTreeMap::from([(lloyd.clone(), "{name}".to_owned())]);
+    for id in 2..=9 {
+        playable_names.insert(
+            Key::new(format!("characters/character-{id}"))?,
+            "{name}".into(),
+        );
+    }
+    assert_eq!(full, playable_names);
+    base.full_name = false.into();
+    f.publish("base", &lloyd.entry_path(), serde_json::to_value(base)?);
+    assert!(full_names(&f.files(Diagnostics::new(false))?)?.is_none());
+    assert!(full_names(&f.files(Diagnostics::new(true))?).is_err());
+    assert_eq!(
+        crate::session::GameText::load(&f.files(Diagnostics::new(false))?)?.characters[&lloyd],
+        "Name1"
+    );
     Ok(())
 }

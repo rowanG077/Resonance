@@ -65,7 +65,7 @@ fn battle_authoring_shadow_properties_survive_joint_renames_and_mod_snapshots() 
     let base = tempfile::tempdir()?;
     let modification = tempfile::tempdir()?;
     fs::write(
-        base.path().join("content.json"),
+        base.path().join(crate::library::DESCRIPTOR),
         serde_json::to_vec(
             &json!({"version":crate::library::VERSION,"game":crate::library::GAME}),
         )?,

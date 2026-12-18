@@ -4,7 +4,7 @@ use symphonia_script::{NativeCall, Program};
 
 #[test]
 fn owner_observation_borrows_call_and_service_state_without_polling_or_resuming() {
-    // A real legacy Call enters a real YieldCommand(2, 0); no VM seek or stack seed.
+    // A scenario Call enters a real YieldCommand(2, 0); no VM seek or stack seed.
     let mut words = vec![4, 0, 0, 0, 0x2002, 3, 0x20ff];
     for value in [2_u16, 0] {
         words.extend([0x0200, value, 0, 0x3000, 0x4000]);
@@ -29,8 +29,7 @@ fn owner_observation_borrows_call_and_service_state_without_polling_or_resuming(
     let read = |events: &EventRuntime| serde_json::to_value(events.observed_instances()).unwrap();
     let initial = read(&events);
     assert_eq!(initial[0]["pc"], 14);
-    assert_eq!(initial[0]["legacy_return_stack"], serde_json::json!([2]));
-    assert_eq!(initial[0]["legacy_program"], true);
+    assert_eq!(initial[0]["scenario_return_stack"], serde_json::json!([2]));
     assert_eq!(initial[0]["wait"]["kind"], "service");
     assert_eq!(initial[0]["wait"]["condition"]["kind"], "complete");
     assert_eq!(
@@ -54,7 +53,7 @@ fn owner_observation_borrows_call_and_service_state_without_polling_or_resuming(
     events.step().unwrap();
     let latched = read(&events);
     assert!(latched[0]["wait"]["ready_at"].is_u64());
-    assert_eq!(latched[0]["legacy_return_stack"], serde_json::json!([2]));
+    assert_eq!(latched[0]["scenario_return_stack"], serde_json::json!([2]));
     assert_eq!(read(&events), latched);
     events.step().unwrap();
     assert_eq!(events.active_instances(), 0);

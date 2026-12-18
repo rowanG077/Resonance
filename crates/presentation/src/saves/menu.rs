@@ -21,9 +21,11 @@ struct Loading(loading::Pending);
 
 pub(super) fn loading(world: &World) -> bool {
     world.contains_resource::<Loading>()
+        || world.contains_resource::<crate::overworld::warm::Candidate>()
 }
 
 pub(super) fn preparing(world: &World) -> bool {
+    // World preparation needs ECS updates to submit draws and finish the load.
     world
         .get_resource::<Pending>()
         .is_some_and(|task| task.0.is_running())
@@ -59,6 +61,9 @@ pub(super) fn update(world: &mut World) {
         }
     }
     if let Some(pending) = world.get_resource::<Loading>() {
+        if !loading::startup::ready(world) {
+            return;
+        }
         let result = match pending.0.poll() {
             Ok(None) => return,
             Ok(Some(result)) => result,
@@ -104,12 +109,13 @@ fn current(world: &mut World) -> Option<Mut<'_, Menu>> {
         .get_resource_mut::<new_game::Session>()?
         .filter_map_unchanged(|session| session.menu_mut())
 }
-fn failed(world: &mut World, error: anyhow::Error) {
+pub(super) fn failed(world: &mut World, error: anyhow::Error) {
     warn!("Save menu operation failed: {error:#}");
     if let Some(mut menu) = current(world) {
-        menu.finish(Some(
-            "Unable to complete the operation. Please choose another slot or go back.".into(),
-        ));
+        let notice = (!menu.slots.is_empty()).then(|| {
+            "Unable to complete the operation. Please choose another slot or go back.".into()
+        });
+        menu.finish(notice);
     }
 }
 fn start(world: &mut World, command: Command) -> Result<()> {
@@ -122,23 +128,27 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             menu.bank = selection.bank;
             menu.slot = selection.slot;
             menu.first_slot = selection.first_slot;
-            let library = world
-                .resource::<loading::Resident>()
-                .library(&world.resource::<super::super::RunOptions>().assets)?;
+            // Until the directory was read successfully no slot is known to be empty.
+            menu.slots.clear();
+            let resident = world.resource::<loading::Resident>().clone();
+            let assets = world.resource::<super::super::RunOptions>().assets.clone();
             world.insert_resource(Pending(loading::Task::spawn(
                 "save slot listing",
-                move |_| read_slots(&store, &library).map(Completion::Slots),
+                move |_| read_slots(&store, &resident, &assets).map(Completion::Slots),
             )?));
         }
         Command::Save(index) => {
             let session = world.resource::<new_game::Session>();
             let menu = session.menu().context("save menu is closed")?;
             ensure!(menu.at_save_point, "saving is unavailable here");
+            let slot_state = menu.slots.get(index).context("save slots unavailable")?;
+            let vacant = matches!(slot_state, Slot::Empty);
             let checkpoint = menu
                 .checkpoint
                 .clone()
                 .context("save menu has no checkpoint")?;
-            let location = checkpoint.location();
+            let mut location = checkpoint.location()?;
+            location.truncate(location.floor_char_boundary(Header::MAX_TEXT_BYTES));
             let played_ticks = checkpoint.played_ticks();
             let header = Header {
                 version: resonance_persistence::VERSION,
@@ -150,15 +160,15 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let bytes = resonance_persistence::encode(&header, &checkpoint)?;
             let slot = slot_id(index)?;
             let party = checkpoint.into_progress().party;
-            let vitals = party
-                .formation
-                .iter()
-                .map(|&id| (id, party.members[usize::from(id - 1)].maximum_vitals()))
-                .collect();
+            let vitals = party_vitals(&party)?;
             world.insert_resource(Pending(loading::Task::spawn(
                 format!("write save slot {index}"),
                 move |_| {
-                    store.write(Kind::Save, &slot, &bytes)?;
+                    if vacant {
+                        store.write_new(&slot, &bytes)?;
+                    } else {
+                        store.write(&slot, &bytes)?;
+                    }
                     Ok(Completion::Saved(
                         index,
                         Slot::Saved {
@@ -175,13 +185,9 @@ fn start(world: &mut World, command: Command) -> Result<()> {
             let slot = slot_id(index)?;
             // Decode again at load time: another process may have replaced the
             // selected file since its summary was read.
-            let bytes = store.read(Kind::Save, &slot)?;
+            let bytes = store.read(&slot)?;
             let pending = loading::Pending::start(
                 world.resource::<super::super::RunOptions>().assets.clone(),
-                world
-                    .resource::<super::super::RunOptions>()
-                    .script_root
-                    .clone(),
                 Some(bytes),
                 None,
                 world.resource::<loading::Resident>(),
@@ -193,7 +199,7 @@ fn start(world: &mut World, command: Command) -> Result<()> {
 }
 
 pub(super) fn has_save_data(store: &Store) -> Result<bool> {
-    let existing = store.list(Kind::Save)?;
+    let existing = store.list()?;
     for index in 0..SLOTS_PER_BANK * 2 {
         if existing.binary_search(&slot_id(index)?).is_ok() {
             return Ok(true);
@@ -203,84 +209,70 @@ pub(super) fn has_save_data(store: &Store) -> Result<bool> {
 }
 
 fn slot_id(index: usize) -> Result<SlotId> {
-    ensure!(index < SLOTS_PER_BANK * 2, "save slot is out of range");
-    SlotId::new(format!(
-        "{}-{:03}",
-        if index < SLOTS_PER_BANK { 'a' } else { 'b' },
-        index % SLOTS_PER_BANK + 1
-    ))
+    SlotId::new(resonance_game::menu::save_slot_name(index)?)
 }
-fn read_slots(store: &Store, library: &resonance_content::library::Library) -> Result<Vec<Slot>> {
-    let existing = store.list(Kind::Save)?;
-    let rules = if existing.is_empty() {
-        None
-    } else {
-        let mut snapshot = library.snapshot();
-        let items = snapshot
-            .json::<resonance_content::items::Document>(
-                resonance_content::items::PATH,
-                resonance_content::preparation::JSON_LIMIT,
-            )?
-            .prepare()?;
-        let ex = snapshot
-            .json::<resonance_content::ex_skills::Document>(
-                resonance_content::ex_skills::PATH,
-                resonance_content::preparation::JSON_LIMIT,
-            )?
-            .prepare(&items.mappings)?;
-        Some((items.menu, ex))
-    };
-    (0..SLOTS_PER_BANK * 2)
-        .map(|index| {
-            let id = slot_id(index)?;
+fn party_vitals(
+    party: &resonance_events::party::Party,
+) -> Result<std::collections::BTreeMap<resonance_content::characters::Key, [u16; 2]>> {
+    party
+        .formation
+        .iter()
+        .map(|key| {
+            Ok((
+                key.clone(),
+                party
+                    .member(key)
+                    .context("saved formation member is missing")?
+                    .maximum_vitals(),
+            ))
+        })
+        .collect()
+}
+
+fn preview(
+    header: Header,
+    checkpoint: &SceneCheckpoint,
+    data: &resonance_content::session::SessionData,
+) -> Result<Slot> {
+    let state = checkpoint.validate(data)?;
+    let party = state.party.context("saved party is missing")?;
+    ensure!(
+        header.location.chars().all(|c| !c.is_control()),
+        "invalid slot location label"
+    );
+    Ok(Slot::Saved {
+        location: header.location,
+        played_ticks: header.played_ticks,
+        vitals: party_vitals(&party)?,
+        party: Box::new(party),
+    })
+}
+
+fn read_slots(
+    store: &Store,
+    resident: &loading::Resident,
+    assets: &std::path::Path,
+) -> Result<Vec<Slot>> {
+    let existing = store.list()?;
+    let slots = (0..SLOTS_PER_BANK * 2)
+        .map(slot_id)
+        .collect::<Result<Vec<_>>>()?;
+    if slots.iter().all(|id| existing.binary_search(id).is_err()) {
+        return Ok(vec![Slot::Empty; slots.len()]);
+    }
+    let data = resident.save_data(assets)?;
+    slots
+        .into_iter()
+        .map(|id| {
             if existing.binary_search(&id).is_err() {
                 return Ok(Slot::Empty);
             }
-            let result = store
-                .read(Kind::Save, &id)
-                .and_then(|bytes| {
-                    Ok(resonance_persistence::decode::<SceneCheckpoint>(&bytes)?.into_parts())
-                })
-                .and_then(|(header, checkpoint)| {
-                    let party = checkpoint.into_progress().party;
-                    ensure!(
-                        (1..=8).contains(&party.formation.len())
-                            && party.formation.iter().all(|&id| {
-                                id > 0 && usize::from(id) <= party.members.len() && id <= 9
-                            }),
-                        "invalid slot party formation"
-                    );
-                    ensure!(
-                        header
-                            .location
-                            .chars()
-                            .all(|c| c.is_ascii_graphic() || c == ' '),
-                        "invalid slot location label"
-                    );
-                    let (items, ex) = rules.as_ref().context("missing slot preview rules")?;
-                    let vitals = party
-                        .formation
-                        .iter()
-                        .map(|&id| {
-                            Ok((
-                                id,
-                                party.members[usize::from(id - 1)].maximum_vitals_for(
-                                    items,
-                                    ex,
-                                    usize::from(id - 1),
-                                )?,
-                            ))
-                        })
-                        .collect::<Result<_>>()?;
-                    Ok((header, party, vitals))
-                });
+            let result = store.read(&id).and_then(|bytes| {
+                let save = resonance_persistence::decode::<SceneCheckpoint>(&bytes)?;
+                preview(save.header, &save.state, &data)
+            });
             Ok(match result {
-                Ok((header, party, vitals)) => Slot::Saved {
-                    location: header.location,
-                    played_ticks: header.played_ticks,
-                    party: Box::new(party),
-                    vitals,
-                },
+                Ok(slot) => slot,
                 Err(error) => {
                     warn!("Cannot read save slot {}: {error:#}", id.as_str());
                     Slot::Invalid(
@@ -297,25 +289,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn title_default_ignores_and_preserves_legacy_save_data() -> Result<()> {
+    fn title_detects_only_player_slots() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let store = Store::new(directory.path());
         assert!(!has_save_data(&store)?);
-        for kind in [Kind::Save, Kind::Quicksave] {
-            std::fs::create_dir(directory.path().join(kind.directory()))?;
-        }
-        let legacy = store.path(Kind::Quicksave, &SlotId::new("quick")?);
-        std::fs::write(&legacy, b"broken")?;
-        std::fs::write(store.path(Kind::Save, &SlotId::new("other")?), b"broken")?;
+        std::fs::create_dir(directory.path().join("saves"))?;
+        std::fs::write(store.path(&SlotId::new("other")?), b"broken")?;
         assert!(!has_save_data(&store)?);
         for index in [0, SLOTS_PER_BANK * 2 - 1] {
-            let path = store.path(Kind::Save, &slot_id(index)?);
+            let path = store.path(&slot_id(index)?);
             std::fs::write(&path, b"broken")?;
             assert!(has_save_data(&store)?);
             std::fs::remove_file(path)?;
             assert!(!has_save_data(&store)?);
         }
-        assert_eq!(std::fs::read(legacy)?, b"broken");
         Ok(())
     }
 }
+
+#[cfg(test)]
+#[path = "archive.rs"]
+mod archive;
+
+#[cfg(test)]
+#[path = "keyed_worker.rs"]
+mod keyed_worker;

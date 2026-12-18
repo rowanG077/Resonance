@@ -11,7 +11,7 @@ const MESSAGE: Type = Type::Enum {
     ],
 };
 
-fn message(h: &FieldHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
+fn message(h: &NativeHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
     let text = &h.resources.memory_circle_text;
     let spans = match id {
         0 => &text.tutorial,
@@ -25,8 +25,8 @@ fn message(h: &FieldHost<'_>, id: i32) -> Result<ResolvedMessage, String> {
     Ok(ResolvedMessage::from_spans(spans))
 }
 pub(super) const fn register(
-    bindings: NativeBindings<FieldHost<'_>>,
-) -> NativeBindings<FieldHost<'_>> {
+    bindings: NativeBindings<NativeHost<'_>>,
+) -> NativeBindings<NativeHost<'_>> {
     bindings
         .function(
             "game::memory::notice",
@@ -59,22 +59,22 @@ pub(super) const fn register(
                 Ok(NativeResult::Suspend)
             },
         )
-        .function(
+        .function_values(
             "game::memory::unlock",
-            &[POINT, Type::I32],
+            &[POINT, Type::Asset("game::items::Item")],
             Some(Type::Bool),
             false,
             |h, a, _| {
                 let point = h
                     .world
                     .save_points
-                    .get(usize::try_from(a[0]).map_err(|_| "invalid memory circle")?)
+                    .get(usize::try_from(a[0].as_scalar()?).map_err(|_| "invalid memory circle")?)
                     .ok_or("memory circle is missing")?;
                 let flag = point.unlock_flag.ok_or("memory circle has no seal")?;
                 if h.world.event_flags.contains(&flag) {
                     return Ok(NativeResult::Continue(Some(1)));
                 }
-                let item = u16::try_from(a[1]).map_err(|_| "invalid memory gem")?;
+                let item = h.key::<resonance_content::items::Entry>(&a[1])?;
                 let party = h
                     .world
                     .party

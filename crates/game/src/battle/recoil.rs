@@ -1,6 +1,6 @@
 //! Resolve shared recoil parameters from the encounter snapshot.
 use anyhow::{Context, Result};
-use resonance_battle::{Character, RecoilProfile, VerticalRecoil};
+use resonance_battle::{RecoilProfile, VerticalRecoil};
 use resonance_content::{battle_profile::RecoilWeight, battle_recoil, prepared::Files};
 
 pub struct Parameters {
@@ -18,9 +18,9 @@ impl Parameters {
         )?))
     }
 
-    pub(super) fn hit(
+    pub(super) fn hit<E, S>(
         &self,
-        hit: &resonance_content::battle_action::ActionHit,
+        hit: &resonance_content::battle_action::ActionHit<E, S>,
     ) -> Result<resonance_battle::RecoilRule> {
         Ok(resonance_battle::RecoilRule {
             impulse: *self
@@ -38,13 +38,18 @@ impl Parameters {
     }
 
     /// Resolve the saved position choice, using the cooked bonus for its default.
-    pub fn guard_recovery_bonus(&self, position: u8, character: Character) -> Result<u8> {
+    pub fn guard_recovery_bonus(
+        &self,
+        position: u8,
+        character: &resonance_content::characters::Key,
+    ) -> Result<u8> {
         if position == 0 {
-            self.source
+            Ok(self
+                .source
                 .default_guard_recovery_bonuses
-                .get(&(character as u8))
+                .get(character)
                 .copied()
-                .context("missing actor guard recovery bonus")
+                .unwrap_or(self.source.default_guard_recovery_bonus))
         } else {
             Ok(battle_recoil::strategy_guard_recovery(position))
         }

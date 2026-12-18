@@ -1,5 +1,6 @@
 //! One admission gate over shared CPU inputs and concurrent GPU preparations.
 use super::*;
+use crate::field_audio::PreparedSound;
 use resonance_content::{library::Library, preparation};
 
 pub(crate) struct Common {
@@ -7,21 +8,29 @@ pub(crate) struct Common {
     pub data: Arc<resonance_content::session::SessionData>,
     pub text: Arc<resonance_content::session::GameText>,
     pub skits: Arc<resonance_content::skit::SkitCatalog>,
-    pub skit_voices: Arc<crate::field_audio::SkitVoices>,
-    pub skit_programs: Arc<std::collections::BTreeMap<u16, resonance_game::skit::Prepared>>,
-    pub services: Arc<resonance_game::authored::FieldServices>,
-    pub fields: std::collections::BTreeSet<u32>,
     pub battle: Option<Arc<resonance_game::battle::encounter::Common>>,
     pub battle_ui: resonance_content::battle_ui::Art,
     pub field: Option<resonance_content::field::document::Common>,
     pub cutins: Vec<resonance_content::font::UiTexture>,
     pub world: Option<crate::overworld::Package>,
-    _sounds: Vec<Arc<resonance_audio::effect::Prepared>>,
-    _voices: Vec<Arc<crate::field_audio::Clip>>,
+    _sounds: Vec<PreparedSound>,
     _music: Vec<Arc<crate::audio::Recording>>,
 }
 
 impl Common {
+    #[cfg(test)]
+    pub(crate) fn audio_owners(&self) -> Vec<std::sync::Weak<dyn std::any::Any + Send + Sync>> {
+        self._sounds
+            .iter()
+            .map(PreparedSound::owner)
+            .chain(self._music.iter().map(crate::field_audio::observe_source))
+            .chain(
+                self.world
+                    .iter()
+                    .flat_map(|world| world.audio.owners().into_iter().map(|(_, owner)| owner)),
+            )
+            .collect()
+    }
     fn capture(
         library: Library,
         diagnostics: resonance_content::diagnostics::Diagnostics,
@@ -53,7 +62,8 @@ impl Common {
                 })
             });
             let mut snapshot = capture.view();
-            let sources = preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
+            preparation::records(&mut snapshot, &cancelled)?;
+            preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
             preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
             let mut battle_view = capture.view();
             let mut field_view = capture.view();
@@ -87,7 +97,7 @@ impl Common {
             let field = field
                 .join()
                 .map_err(|_| anyhow::anyhow!("startup field preparation panicked"));
-            let (battle, field, (skits, cutins, programs)) = (battle??, field??, ui?);
+            let (battle, field, (skits, cutins)) = (battle??, field??, ui?);
             // Shared HUD artwork is required independently of speculative
             // battle rules/models. A failed preload stays a cold encounter.
             let battle_ui = match &battle {
@@ -99,42 +109,21 @@ impl Common {
                 )?,
             };
             profile_span!(startup_profile = "startup audio warm");
-            let skit_voices = Arc::new(crate::field_audio::Assets::prepare_skits(
-                &skits,
-                &mut snapshot,
-                diagnostics.clone(),
-                &cancelled,
-            )?);
             let mut audio = crate::field_audio::Cache::default();
-            let (sounds, voices) = match &battle {
-                Some(battle) => (
-                    audio.warm_effects(battle, &mut snapshot, &cancelled)?,
-                    audio.warm_voices(battle, &mut snapshot, &cancelled)?,
-                ),
-                None => (Vec::new(), Vec::new()),
+            let (sounds, music) = if let Some(battle) = &battle {
+                let selected = battle.audio_selection()?;
+                let sounds = audio.warm_sounds(
+                    selected.sounds.iter().chain(&selected.streams),
+                    battle,
+                    &mut snapshot,
+                    &cancelled,
+                )?;
+                (sounds, audio.warm_music(battle, &mut snapshot, &cancelled)?)
+            } else {
+                Default::default()
             };
-            let music = match &battle {
-                Some(battle) => audio.warm_music(battle, &mut snapshot, &cancelled)?,
-                None => Vec::new(),
-            };
-            profile_span!(end startup_profile);
-            profile_span!(startup_profile = "startup service scripts");
-            let scripts = crate::new_game::FieldPackage::prepare_from_sources(
-                0,
-                &sources,
-                &mut Cache::default(),
-                |path| {
-                    anyhow::ensure!(!cancelled(), "shared field preparation cancelled");
-                    snapshot.read(path, preparation::ASSET_LIMIT)
-                },
-            )?;
-            anyhow::ensure!(
-                scripts.authored.is_none(),
-                "common services cannot own field event state"
-            );
             profile_span!(end startup_profile);
             profile_span!(startup_profile = "startup session and skit programs");
-            let fields = crate::new_game::capture_fields(&mut snapshot, has_world)?;
             let world = world
                 .join()
                 .map_err(|_| anyhow::anyhow!("startup world preparation panicked"))??;
@@ -147,12 +136,12 @@ impl Common {
             )?);
             let world = match world {
                 Some(inputs) => diagnostics.preload("startup world", &cancelled, || {
-                    inputs.prepare(files.clone(), skits.clone(), programs.clone(), &cancelled)
+                    inputs.prepare(files.clone(), skits.clone(), &cancelled)
                 })?,
                 None => None,
             };
             // Share the assembled session resources with fields too.
-            let (data, text, skit_programs) = match &world {
+            let (data, text) = match &world {
                 Some(world) => (
                     world
                         .world
@@ -162,44 +151,24 @@ impl Common {
                         .context("startup world data missing")?
                         .clone(),
                     world.world.resources.text.clone(),
-                    world.world.skits.clone(),
                 ),
                 None => {
                     let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
-                    let text = Arc::new(resonance_content::session::GameText::load(&files)?);
-                    let skit_programs = Arc::new(resonance_game::skit::Prepared::load(
-                        skits.clone(),
-                        &files,
-                        &resonance_events::ResourceLibrary {
-                            text: text.clone(),
-                            session_data: Some(data.clone()),
-                            ..Default::default()
-                        },
-                        &programs,
-                    )?);
-                    (data, text, skit_programs)
+                    let text = Arc::new(data.game_text(files.diagnostics())?);
+                    (data, text)
                 }
             };
-            let world = world.map(|mut world| {
-                Arc::make_mut(&mut world.audio).use_skits(&skit_voices);
-                world
-            });
             let common = Self {
                 files,
                 data,
                 text,
                 skits,
-                skit_voices,
-                skit_programs,
-                services: scripts.services,
-                fields,
                 battle,
                 battle_ui,
                 field,
                 cutins,
                 world,
                 _sounds: sounds,
-                _voices: voices,
                 _music: music,
             };
             profile_span!(end startup_profile);
@@ -213,21 +182,14 @@ impl Common {
     ) -> Result<(
         Arc<resonance_content::skit::SkitCatalog>,
         Vec<resonance_content::font::UiTexture>,
-        resonance_game::screen_resources::Programs,
     )> {
         profile_span!("startup skit and cutin capture");
-        let skits = Arc::new(resonance_content::skit::document::capture(
+        let skits = Arc::new(resonance_content::skit::document::capture_metadata(
             &mut snapshot,
             cancelled,
         )?);
-        let programs = resonance_game::screen_resources::capture(
-            &mut snapshot,
-            skits.resources.values().map(|skit| skit.script.as_str()),
-            diagnostics,
-            cancelled,
-        )?;
         let cutins = capture_cutins(&mut snapshot, diagnostics, cancelled)?;
-        Ok((skits, cutins, programs))
+        Ok((skits, cutins))
     }
 }
 
@@ -241,29 +203,24 @@ fn capture_cutins(
     use resonance_content::battle_scene::document::{Definition, Kind};
     let mut cutins = Vec::new();
     for kind in [Kind::Technique, Kind::Skill] {
-        let ids = diagnostics.preload(kind.mapping(), cancelled, || {
-            if snapshot
-                .read_optional(kind.mapping(), preparation::JSON_LIMIT)?
-                .is_none()
-            {
-                return Ok(Vec::new());
-            }
+        let keys = diagnostics.preload(kind.mapping(), cancelled, || {
             Ok(snapshot
-                .mappings(kind.mapping())?
+                .document::<resonance_content::resources::NativeBindings<Definition>>(
+                    kind.mapping(),
+                )?
                 .iter()
-                .map(|(id, _)| id)
-                .collect::<Vec<_>>())
+                .map(|(_, key)| key.clone())
+                .collect::<std::collections::BTreeSet<_>>())
         })?;
-        let Some(ids) = ids else {
+        let Some(keys) = keys else {
             continue;
         };
-        for id in ids {
+        for key in keys {
             let image = diagnostics.preload(
-                &format!("common battle cut-in {}:{id}", kind.mapping()),
+                &format!("common battle cut-in {key}"),
                 cancelled,
                 || -> Result<_> {
-                    let path = snapshot.resolve(kind.mapping(), id, Some("scene.json"))?;
-                    let scene: Definition = snapshot.json(&path, preparation::JSON_LIMIT)?;
+                    let scene: Definition = snapshot.capture_resource(&key)?;
                     let Some(cutin) = scene.cutin else {
                         return Ok(None);
                     };
@@ -287,14 +244,16 @@ fn capture_cutins(
 #[derive(Resource)]
 enum Startup {
     Cpu(Task<(Arc<Common>, crate::field_audio::Cache)>),
-    Gpu {
-        ui: Option<crate::field_ui::resident::Warm>,
-        field: Option<super::field::Warm>,
-        battle: Option<crate::battle_view::startup::Warm>,
-        worlds: Option<crate::overworld::warm::Warm>,
-    },
+    Gpu(Box<GpuStartup>),
     Ready,
     Failed,
+}
+
+struct GpuStartup {
+    ui: Option<crate::field_ui::resident::Warm>,
+    field: Option<super::field::Warm>,
+    battle: Option<crate::battle_view::startup::Warm>,
+    worlds: Option<crate::overworld::warm::Warm>,
 }
 
 impl Startup {
@@ -338,7 +297,7 @@ pub(crate) fn ready(world: &World) -> bool {
 
 #[cfg(all(test, feature = "preparation-trace"))]
 pub(crate) fn pipelines_building(world: &World) -> bool {
-    matches!(world.get_resource::<Startup>(), Some(Startup::Gpu { battle: Some(battle), .. }) if battle.pipelines_building())
+    matches!(world.get_resource::<Startup>(), Some(Startup::Gpu(gpu)) if gpu.battle.as_ref().is_some_and(|battle| battle.pipelines_building()))
 }
 
 fn poll_optional<T>(
@@ -407,24 +366,25 @@ fn update(world: &mut World) {
                             None
                         }
                     };
-                    Ok(Startup::Gpu {
+                    Ok(Startup::Gpu(Box::new(GpuStartup {
                         ui,
                         field,
                         battle,
                         worlds,
-                    })
+                    })))
                 }
             },
-            Startup::Gpu {
-                mut ui,
-                mut field,
-                mut battle,
-                mut worlds,
-            } => {
+            Startup::Gpu(mut gpu) => {
+                let GpuStartup {
+                    ui,
+                    field,
+                    battle,
+                    worlds,
+                } = gpu.as_mut();
                 let graphics_ready = super::graphics::update(world)?;
                 poll_optional(
                     world,
-                    &mut field,
+                    field,
                     "startup field graphics",
                     super::field::Warm::update,
                     |world, _| super::field::abort(world),
@@ -435,11 +395,11 @@ fn update(world: &mut World) {
                     .transpose()?
                     .unwrap_or(true)
                 {
-                    ui = None;
+                    *ui = None;
                 }
                 poll_optional(
                     world,
-                    &mut battle,
+                    battle,
                     "startup battle graphics",
                     |battle, world| {
                         let ready = super::graphics::prepare_battle(world, battle)?;
@@ -452,7 +412,7 @@ fn update(world: &mut World) {
                 )?;
                 poll_optional(
                     world,
-                    &mut worlds,
+                    worlds,
                     "startup world",
                     crate::overworld::warm::Warm::update,
                     |world, _| crate::overworld::warm::abort(world),
@@ -468,12 +428,7 @@ fn update(world: &mut World) {
                     );
                     Ok(Startup::Ready)
                 } else {
-                    Ok(Startup::Gpu {
-                        ui,
-                        field,
-                        battle,
-                        worlds,
-                    })
+                    Ok(Startup::Gpu(gpu))
                 }
             }
             state => Ok(state),
@@ -497,7 +452,14 @@ pub(crate) fn check_audio_reuse(world: &World) -> Result<()> {
         .get()
         .context("startup common inputs missing")?;
     anyhow::ensure!(
-        !common._sounds.is_empty() && !common._voices.is_empty(),
+        common
+            ._sounds
+            .iter()
+            .any(|source| matches!(source, PreparedSound::Score(_)))
+            && common
+                ._sounds
+                .iter()
+                .any(|source| matches!(source, PreparedSound::Stream(_))),
         "startup player audio is empty"
     );
     let (models, programs, validations) = common
@@ -558,12 +520,12 @@ mod tests {
             Startup::Cpu(Task::spawn("startup hold test", |_| {
                 anyhow::bail!("unused result")
             })?),
-            Startup::Gpu {
+            Startup::Gpu(Box::new(GpuStartup {
                 ui: None,
                 field: None,
                 battle: None,
                 worlds: None,
-            },
+            })),
             Startup::Failed,
             Startup::Ready,
         ] {
@@ -589,27 +551,26 @@ mod tests {
     #[test]
     #[ignore = "requires RESONANCE_TEST_ASSETS; no window or audio device"]
     fn unused_broken_preloads_keep_healthy_fields() -> Result<()> {
-        use resonance_content::battle_scene::document::TECHNIQUES;
+        use resonance_content::{battle_effect::TINTS_PATH, field::document::ANIMATION_BINDINGS};
+
         let root = std::env::var_os("RESONANCE_TEST_ASSETS").context("assets required")?;
-        for (broken, source, value) in [
-            (
-                "world/movement.json",
-                "world/movement/collision/radius.json",
-                json!(0),
-            ),
-            (
-                "animations/bindings.json",
-                "animations/bindings/banks/11.json",
-                json!(null),
-            ),
-            (TECHNIQUES, "battle/scenes/mappings/201.json", json!(null)),
+        for (slot, path, scope) in [
+            ("world_movement", "world/movement.jsonc", "startup world"),
+            ("animation_targets", ANIMATION_BINDINGS, "startup field"),
+            ("battle_tints", TINTS_PATH, "startup battle"),
         ] {
             let overlay = tempfile::tempdir()?;
-            // Keep the namespace valid so the preload, rather than library
-            // assembly, rejects the selected document's contents.
-            let path = overlay.path().join(source);
-            std::fs::create_dir_all(path.parent().unwrap())?;
-            std::fs::write(path, serde_json::to_vec(&value)?)?;
+            std::fs::write(
+                overlay.path().join("overlay.sym"),
+                format!(
+                    "script assets; use assets::Library;
+                     pub fn patch(original: Library) -> Library {{
+                         let mut library = original;
+                         library.{slot} = None;
+                         return library;
+                     }}"
+                ),
+            )?;
             let library = Library::open_paths(Path::new(&root), &[overlay.path().to_owned()])?;
             let diagnostics = Diagnostics::default();
             let (common, _) = Common::capture(
@@ -617,8 +578,14 @@ mod tests {
                 diagnostics.clone(),
                 Arc::new(AtomicBool::new(false)),
             )?;
-            assert!(diagnostics.has_errors());
-            let field_bindings = broken == "animations/bindings.json";
+            let entries = diagnostics.entries();
+            assert!(
+                entries
+                    .iter()
+                    .any(|entry| entry.scope == scope && entry.message.contains(path)),
+                "{scope}: expected {path} in {entries:?}"
+            );
+            let field_bindings = path == ANIMATION_BINDINGS;
             assert_eq!(
                 (
                     common.world.is_none(),
@@ -626,30 +593,32 @@ mod tests {
                     common.battle.is_none()
                 ),
                 (
-                    broken == "world/movement.json",
+                    scope == "startup world",
                     field_bindings,
-                    broken == TECHNIQUES
+                    scope == "startup battle"
                 )
             );
             let mut cache = Cache::default();
             cache.common.set(common).ok().unwrap();
-            let healthy = if field_bindings { 5 } else { 332 };
+            let healthy = library.native_key::<resonance_content::field::document::Definition>(
+                if field_bindings { 5 } else { 332 },
+            )?;
             let field = crate::new_game::FieldPackage::capture(
                 &library,
-                healthy,
+                &healthy,
                 &mut cache,
                 || false,
                 diagnostics,
             )?;
-            assert_eq!(field.assets.map_id, healthy);
-            assert!(
-                Common::capture(
-                    library,
-                    Diagnostics::new(true),
-                    Arc::new(AtomicBool::new(false)),
-                )
-                .is_err()
-            );
+            assert_eq!(field.assets.key, healthy);
+            let error = Common::capture(
+                library,
+                Diagnostics::new(true),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .err()
+            .context("strict startup accepted a missing preload")?;
+            assert!(format!("{error:#}").contains(path), "{error:#}");
         }
         Ok(())
     }
@@ -662,42 +631,55 @@ mod tests {
         let library = Library::open(Path::new(&root), &[])?;
         let common =
             BattleCommon::capture(&mut library.snapshot(), &Diagnostics::new(true), &|| false)?;
-        let sound = common
-            .effect_sounds()
-            .into_iter()
-            .find_map(|id| {
-                i16::try_from(id)
-                    .ok()
-                    .and_then(|id| common.audio.resolved.effects.get(&id))
-            })
+        let selected = common.audio_selection()?;
+        let recipe_path = selected
+            .sounds
+            .iter()
+            .find_map(|key| common.audio.sounds.get(key).ok()?.effect_file())
             .context("common battle sound missing")?;
-        let voice = common
-            .voice_streams()
-            .into_iter()
-            .filter_map(|id| common.audio.resolved.voices.get(&u32::from(id)))
-            .find_map(|voice| voice.source.path())
+        let resonance_audio::effect::Definition::Synthesized(recipe) =
+            library.document(recipe_path)?
+        else {
+            anyhow::bail!("expected a synthesized battle sound at {recipe_path}");
+        };
+        let sample = recipe
+            .samples
+            .values()
+            .find(|sample| !sample.path.is_empty())
+            .context("common battle sound has no recorded sample")?;
+        let voice = selected
+            .streams
+            .iter()
+            .filter_map(|key| common.audio.sounds.get(key).ok()?.voice())
+            .find_map(|(source, _)| source.path())
             .context("common battle speech missing")?;
         let overlay = tempfile::tempdir()?;
-        for path in [sound.as_str(), voice] {
+        for path in [recipe_path, &sample.path, voice] {
             let path = overlay.path().join(path);
             std::fs::create_dir_all(path.parent().unwrap())?;
             std::fs::write(path, b"invalid audio preload")?;
         }
+        let error = Library::open_paths(Path::new(&root), &[overlay.path().to_owned()])
+            .err()
+            .context("invalid effect recipe was accepted")?;
+        assert!(format!("{error:#}").contains(recipe_path));
+        std::fs::remove_file(overlay.path().join(recipe_path))?;
         let library = Library::open_paths(Path::new(&root), &[overlay.path().to_owned()])?;
         for paranoid in [false, true] {
             let diagnostics = Diagnostics::new(paranoid);
             let mut snapshot = library.snapshot();
             let common = BattleCommon::capture(&mut snapshot, &diagnostics, &|| false)?;
             let mut audio = crate::field_audio::Cache::default();
+            let selected = common.audio_selection()?;
             assert_eq!(
                 audio
-                    .warm_effects(&common, &mut snapshot, &|| false)
+                    .warm_sounds(&selected.sounds, &common, &mut snapshot, &|| false)
                     .is_err(),
                 paranoid
             );
             assert_eq!(
                 audio
-                    .warm_voices(&common, &mut snapshot, &|| false)
+                    .warm_sounds(&selected.streams, &common, &mut snapshot, &|| false)
                     .is_err(),
                 paranoid
             );
@@ -718,18 +700,32 @@ mod tests {
     fn cutin_warmup_skips_bad_images_unless_strict() -> Result<()> {
         let root = tempfile::tempdir()?;
         std::fs::write(
-            root.path().join("content.json"),
+            root.path().join(library::DESCRIPTOR),
             serde_json::to_vec(&json!({"version": library::VERSION, "game": library::GAME}))?,
         )?;
         let scenes = root.path().join("battle/scenes");
         std::fs::create_dir_all(&scenes)?;
         let names = ["missing", "broken", "healthy"];
-        let mappings: std::collections::BTreeMap<_, _> = names.iter().enumerate().collect();
-        std::fs::write(scenes.join("mappings.json"), serde_json::to_vec(&mappings)?)?;
+        let bindings = names
+            .iter()
+            .enumerate()
+            .map(|(id, name)| (id, format!("battle/scenes/{name}")))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        std::fs::create_dir(root.path().join("bindings"))?;
+        std::fs::write(
+            root.path()
+                .join(resonance_content::battle_scene::document::TECHNIQUES),
+            serde_json::to_vec(&bindings)?,
+        )?;
+        std::fs::write(
+            root.path()
+                .join(resonance_content::battle_scene::document::SKILLS),
+            b"{}",
+        )?;
         for name in names {
             std::fs::create_dir(scenes.join(name))?;
             std::fs::write(
-                scenes.join(name).join("scene.json"),
+                scenes.join(name).join("scene.jsonc"),
                 serde_json::to_vec(&json!({
                     "effects": "unused.json", "duration": 1,
                     "cutin": {"images": [{"image":format!("{name}.ktx2"),"size":[1,1]}]}

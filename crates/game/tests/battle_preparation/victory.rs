@@ -11,26 +11,49 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
     let diagnostics = resonance_content::diagnostics::Diagnostics::new(true);
     let mut snapshot = library.snapshot();
     resonance_content::preparation::gameplay(&mut snapshot, &diagnostics, &|| false)?;
+    let metadata = Files::from_snapshot(library.snapshot(), || false, diagnostics.clone())?;
     let characters = Character::ALL;
     let mut owners = Vec::new();
     for character in characters {
+        let owner =
+            native_key::<resonance_content::characters::Entry>(&metadata, character as u32)?;
+        let costume = owned_key::<resonance_content::costumes::Entry>(
+            &metadata,
+            "bindings/costumes.jsonc",
+            &owner,
+            0,
+        )?;
+        let model = library
+            .catalogue::<resonance_content::costumes::Entry>()?
+            .get(&costume)?
+            .battle
+            .as_ref()
+            .context("native costume has no battle model")?;
         let (selection, _) = resonance_content::battle_model::document::capture_party(
             &mut snapshot,
-            character as u8,
-            0,
+            model,
             &diagnostics,
             &|| false,
         )?;
-        owners.push((character as u8, selection));
+        owners.push((owner, costume, selection));
     }
     let source = resonance_content::battle_victory::document::capture(
         &mut snapshot,
-        owners.iter().map(|(character, path)| (*character, 0, path)),
+        owners
+            .iter()
+            .map(|(character, costume, path)| (character.clone(), costume.clone(), path)),
         &diagnostics,
         &|| false,
     )?;
     let files = Files::from_snapshot(snapshot, || false, diagnostics)?;
     for character in characters {
+        let owner = native_key::<resonance_content::characters::Entry>(&files, character as u32)?;
+        let costume = owned_key::<resonance_content::costumes::Entry>(
+            &files,
+            "bindings/costumes.jsonc",
+            &owner,
+            0,
+        )?;
         let member = single_party_fixture(
             &files,
             character as u8,
@@ -53,11 +76,11 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
         let (model, performances) = battle::victory::prepare(
             &files,
             &source,
-            character,
-            0,
+            owner.clone(),
+            costume,
             member.model.as_deref().unwrap(),
         )?;
-        let posture = battle::victory::prepare_posture(&files, character, Some(&model))?;
+        let posture = battle::victory::prepare_posture(&files, owner.clone(), Some(&model))?;
         assert_eq!(performances.len(), 5);
         for selected in &performances {
             let timeline = selected
@@ -89,8 +112,11 @@ fn every_character_can_play_a_prepared_celebration() -> Result<()> {
             battle::victory::construct_result_actors(
                 &mut live,
                 owner,
-                &[(owner, character)],
-                &[posture],
+                &[(
+                    owner,
+                    native_key::<resonance_content::characters::Entry>(&files, character as u32)?,
+                )],
+                std::slice::from_ref(&posture),
                 battle::lifecycle::victory_selection::ColetteState::Normal,
             )?;
             let mut playing = battle::victory::Playing::start(&mut live, owner, selected)?;

@@ -1,14 +1,14 @@
 //! Enemy-local effect recipes and artwork, directly from one native package.
 use crate::world_texture::model_palette;
 use crate::{
+    battle_effect_media,
     battle_effect_recipes::{self, NativeBank},
     battle_enemy_media, battle_scene_package, dol,
     enemy_package::EnemyPackages,
-    world_gpl, world_motion, world_texture,
+    output, world_gpl, world_motion, world_texture,
 };
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
-    CullFace, SceneClip,
     battle_effect::{
         EffectOperation, UvAnimation, UvChange,
         declaration::Declaration,
@@ -16,7 +16,6 @@ use resonance_content::{
         visual::ParticleTexture,
     },
     battle_model::document::Model,
-    model_preview::PreviewPart,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -75,11 +74,7 @@ fn model_artwork(
         }
         let (glb, mut scene) = world_gpl::static_model(body, paths.clone(), alpha.clone())?;
         scene.mesh = add_file(files, format!("{stem}.glb"), glb.clone())?;
-        for material in &mut scene.materials {
-            if material.color.is_none() && material.multiply.is_none() {
-                material.blend = false;
-            }
-        }
+        world_gpl::opaque_untextured(&mut scene);
         let motions = std::iter::once((0, 0x1b0 + usize::from(slot) * 4)).chain(
             attached_motions
                 .get(&slot)
@@ -100,30 +95,14 @@ fn model_artwork(
                     format!("{stem}-animation-{motion_slot}.glb"),
                     animation,
                 )?;
-                scene.clips.push(SceneClip {
-                    motion: path,
-                    joints: Default::default(),
-                    resource_slot: motion_slot.into(),
-                    duration_seconds: 0.,
-                    animation_resource: None,
-                    pose_chains: Vec::new(),
-                });
+                scene
+                    .clips
+                    .push(output::clip(path, motion_slot.into(), None));
             }
         }
-        let mut layers = vec![PreviewPart {
-            scene: scene.clone(),
-            animation: None,
-            attached_to: None,
-            additive: false,
-            uv_offsets: Vec::new(),
-        }];
+        let mut layers = vec![scene];
         if let Some(outline) = battle_enemy_media::member(package, 0x198 + usize::from(slot) * 4)? {
-            let source = if dol::u32(outline, 0)? == 0 {
-                world_gpl::with_primary_palette(body, outline)?
-            } else {
-                outline.to_vec()
-            };
-            let own_palette = dol::u32(outline, 0)? != 0;
+            let (source, own_palette) = world_gpl::layered_model(body, outline)?;
             let (outline_paths, outline_alpha) = if own_palette {
                 let tpl = model_palette(&source)?;
                 let mut paths = Vec::new();
@@ -149,58 +128,23 @@ fn model_artwork(
                 outline_glb,
             )?;
             secondary.resource = 1;
-            secondary.clips = scene.clips.clone();
-            secondary.outline_color = Some([0, 0, 0, 127]);
-            for material in &mut secondary.materials {
-                material.cull = CullFace::Front;
-                material.blend = true;
-                material.draw_order += 65536;
-            }
-            layers.push(PreviewPart {
-                scene: secondary,
-                animation: None,
-                attached_to: None,
-                additive: false,
-                uv_offsets: Vec::new(),
-            });
+            secondary.clips = layers[0].clips.clone();
+            world_gpl::outline(&mut secondary, 65536);
+            layers.push(secondary);
         }
-        models.insert(
-            slot,
-            Model {
-                attachment_nodes: BTreeMap::new(),
-                independent_layers: BTreeSet::new(),
-                layers,
-            },
-        );
+        models.insert(slot, battle_effect_media::effect_model(layers));
     }
     Ok(models)
 }
 
+type PaletteSelection = (BTreeSet<u8>, BTreeSet<(u8, u8)>);
+
 fn requested_palettes(
     bank: &NativeBank<'_>,
     programs: &[Vec<resonance_content::battle_effect::ScheduledEvent>],
-) -> Result<BTreeMap<u8, (BTreeSet<u8>, BTreeSet<(u8, u8)>)>> {
-    let mut selectors = BTreeMap::<u8, BTreeSet<u8>>::new();
-    for event in programs.iter().flatten() {
-        if let EffectOperation::Spawn {
-            particle,
-            palette,
-            birth,
-            ..
-        } = &event.operation
-        {
-            let selected = selectors.entry(*particle).or_default();
-            selected.extend(palette);
-            for range in [birth.palette, birth.alpha_palette].into_iter().flatten() {
-                selected.extend(
-                    range.min.round().clamp(0., 255.) as u8
-                        ..=range.max.round().clamp(0., 255.) as u8,
-                );
-            }
-        }
-    }
-    let mut requested = BTreeMap::<u8, (BTreeSet<u8>, BTreeSet<(u8, u8)>)>::new();
-    for (actor, mut selected) in selectors {
+) -> Result<BTreeMap<u8, PaletteSelection>> {
+    let mut requested = BTreeMap::<u8, PaletteSelection>::new();
+    for (actor, mut selected) in battle_effect_recipes::palette_selectors(programs) {
         if let Declaration::Particle { visual, template } =
             bank.simple_particle(actor).with_context(|| {
                 format!(
@@ -267,13 +211,12 @@ fn convert(
     let requests = if let Some(bank) = &bank {
         let requested = requested_palettes(bank, &programs)?;
         for event in programs.iter().flatten() {
-            if let EffectOperation::Spawn { particle, .. } = event.operation {
-                if let Declaration::ModelParticle { binding, .. } =
+            if let EffectOperation::Spawn { particle, .. } = event.operation
+                && let Declaration::ModelParticle { binding, .. } =
                     bank.simple_particle(particle)
                         .with_context(|| format!("enemy effect actor {particle}"))?
-                {
-                    used_models.insert(binding.slot);
-                }
+            {
+                used_models.insert(binding.slot);
             }
         }
         requested
@@ -323,7 +266,8 @@ fn convert(
         for row in rows
             .get(..attached * 40)
             .context("truncated enemy attached models")?
-            .chunks_exact(40)
+            .as_chunks::<40>()
+            .0
         {
             used_models.insert(row[0]);
             if row[1] != 0 {
@@ -368,14 +312,10 @@ fn convert(
     ))
 }
 
-pub fn cook_battle_enemy_effects(root: &Path, library: &Path, id: u8) -> Result<()> {
-    cook_battle_enemy_effects_group(root, library, &[id])
-}
-
-/// Write each completed owner directly, reusing equal media from earlier owners.
-pub fn cook_battle_enemy_effects_group(root: &Path, library: &Path, ids: &[u8]) -> Result<()> {
+/// Write each completed owner directly without borrowing another enemy's media.
+pub fn cook(root: &Path, library: &Path, ids: &[u8]) -> Result<()> {
     ensure!(!ids.is_empty(), "no enemy effects selected");
-    let mut packages = EnemyPackages::open(&root.join("disc1"))?;
+    let packages = EnemyPackages::open(&root.join("disc1"))?;
     let resident_sets = battle_effect_recipes::resident_palette_sets(root)?;
     let mut ids = ids.to_vec();
     ids.sort_unstable();
@@ -383,7 +323,6 @@ pub fn cook_battle_enemy_effects_group(root: &Path, library: &Path, ids: &[u8]) 
         ids.windows(2).all(|pair| pair[0] != pair[1]),
         "enemy effect ID selected twice"
     );
-    let mut equal_media = BTreeMap::<Vec<u8>, String>::new();
     let total = ids.len();
     let workers = crate::parallel::workers();
     for (batch_index, batch) in ids.chunks(workers).enumerate() {
@@ -406,31 +345,9 @@ pub fn cook_battle_enemy_effects_group(root: &Path, library: &Path, ids: &[u8]) 
                 .with_context(|| format!("enemy {id} effects"))?;
             Ok((owner, definition, media))
         })?;
-        for (owner, mut definition, media) in prepared {
-            let mut redirects = BTreeMap::new();
-            for (path, bytes) in media {
-                if let Some(existing) = equal_media.get(&bytes) {
-                    redirects.insert(path, existing.clone());
-                } else {
-                    crate::output::write(&library.join(&path), &bytes)?;
-                    equal_media.insert(bytes, path);
-                }
-            }
-            if let Some(artwork) = &mut definition.artwork {
-                for atlas in artwork.textures.values_mut() {
-                    for texture in atlas {
-                        for image in &mut texture.images {
-                            if let Some(owner) = redirects.get(&image.path) {
-                                image.path = owner.clone();
-                            }
-                        }
-                    }
-                }
-                for model in artwork.models.values_mut() {
-                    crate::output::redirect_paths(model, &redirects);
-                }
-            }
-            crate::output::json(&library.join(format!("{owner}/effects.json")), &definition)?;
+        for (owner, definition, media) in prepared {
+            output::write_files(library, media)?;
+            output::json(&library.join(format!("{owner}/effects.jsonc")), &definition)?;
         }
     }
     Ok(())

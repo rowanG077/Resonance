@@ -9,7 +9,6 @@ use resonance_battle::{
 };
 use resonance_content::{battle_scene::Scene, prepared::Files};
 
-pub const CATALOGUE: u16 = 94;
 const LIFETIME: u16 = 210;
 const HEADING_OFFSET: f32 = 20.;
 const IMPACTS: [(u16, [f32; 2]); 7] = [
@@ -24,11 +23,11 @@ const IMPACTS: [(u16, [f32; 2]); 7] = [
 
 pub(super) fn prepare(
     files: &Files,
+    recoil: &recoil::Parameters,
     scene: &Scene,
     bank: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let recoil = recoil::Parameters::load(files)?;
     let mut bank = bank.clone();
     bank.members = (1..=10).collect();
     let appearance = |member| EffectAppearance {
@@ -55,7 +54,7 @@ pub(super) fn prepare(
             files,
             &source.projectile,
             rule,
-            &recoil,
+            recoil,
             &bank,
             &[(0, &bank), (2, &bank)],
         )?;

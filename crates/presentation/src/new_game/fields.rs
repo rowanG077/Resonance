@@ -2,66 +2,45 @@
 use super::super::loading::Cache;
 use super::*;
 use resonance_content::prepared::Files;
+use resonance_content::session::GameText;
 use std::collections::BTreeSet;
 mod preparation;
 #[cfg(test)]
 mod tests;
 
-pub(crate) fn available_fields(root: &Path) -> Result<std::collections::BTreeSet<u32>> {
-    let mut snapshot = resonance_content::library::Library::open(root, &[])?.snapshot();
-    let has_world = resonance_content::overworld::document::present(&mut snapshot)?;
-    capture_fields(&mut snapshot, has_world)
-}
-
-pub(crate) fn capture_fields(
-    snapshot: &mut resonance_content::library::Snapshot,
-    has_world: bool,
-) -> Result<BTreeSet<u32>> {
-    let mut fields: BTreeSet<_> = snapshot
-        .mappings(resonance_content::library::FIELDS)?
-        .iter()
-        .map(|(id, _)| id)
-        .collect();
-    if has_world {
-        fields.insert(3000);
-    }
-    Ok(fields)
+#[derive(Default)]
+pub(crate) struct FieldState<'a> {
+    pub assets: &'a [symphonia_script::authored::AssetReference],
+    pub party: Option<&'a resonance_events::party::Party>,
 }
 
 #[derive(Clone)]
 pub(crate) struct FieldPackage {
     pub graphics: crate::field_view::CachedGraphics,
     pub assets: FieldAssets,
-    pub fields: BTreeSet<u32>,
     pub data: Arc<resonance_content::session::SessionData>,
     pub program: resonance_game::field::PreparedProgram,
-    messages: Arc<[symphonia_script::message::Message]>,
-    text: Arc<resonance_content::session::GameText>,
+    text: Arc<GameText>,
     pub skits: Arc<resonance_content::skit::SkitCatalog>,
-    skit_programs: Arc<std::collections::BTreeMap<u16, resonance_game::skit::Prepared>>,
     effects: resonance_content::effect::FieldEffects,
     pub audio: Arc<super::super::field_audio::Assets>,
     pub files: Arc<Files>,
     authored: Option<resonance_game::authored::FieldEvent>,
     pub(crate) services: Arc<resonance_game::authored::FieldServices>,
     attachments: resonance_game::field::attachments::Attachments,
-    movies: BTreeSet<u32>,
+    movies: BTreeSet<resonance_content::movie::Key>,
 }
 
-pub(crate) struct PreparedScripts {
-    pub(crate) authored: Option<resonance_game::authored::FieldEvent>,
-    pub(crate) services: Arc<resonance_game::authored::FieldServices>,
-}
 impl FieldPackage {
     pub fn prepare(
         root: &Path,
-        map: u32,
+        field: &resonance_content::field::document::Key,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
     ) -> Result<Self> {
         Self::prepare_with_diagnostics(
             root,
-            map,
+            field,
             cache,
             cancelled,
             resonance_content::diagnostics::Diagnostics::new(true),
@@ -70,237 +49,168 @@ impl FieldPackage {
 
     pub fn prepare_with_diagnostics(
         root: &Path,
-        map: u32,
+        field: &resonance_content::field::document::Key,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
         diagnostics: resonance_content::diagnostics::Diagnostics,
     ) -> Result<Self> {
         let library = resonance_content::library::Library::open(root, &[])?;
-        Self::capture(&library, map, cache, cancelled, diagnostics)
-            .with_context(|| format!("prepare field {map}"))
+        Self::capture(&library, field, cache, cancelled, diagnostics)
+            .with_context(|| format!("prepare field {field}"))
     }
 
     /// Follow the effective named documents once. Compilation may discover
     /// additional declared resources; all are captured before installing Files.
     pub fn capture(
         library: &resonance_content::library::Library,
-        map: u32,
+        field: &resonance_content::field::document::Key,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
         diagnostics: resonance_content::diagnostics::Diagnostics,
     ) -> Result<Self> {
-        Self::capture_publishing(library, map, cache, cancelled, diagnostics, &mut |_, _| {
-            Ok(())
-        })
+        Self::capture_publishing(
+            library,
+            field,
+            cache,
+            cancelled,
+            diagnostics,
+            &mut |_, _| Ok(()),
+            FieldState::default(),
+        )
     }
 
     /// `captured` receives the scene's graphics before CPU preparation ends.
     pub(crate) fn capture_publishing(
         library: &resonance_content::library::Library,
-        map: u32,
+        field: &resonance_content::field::document::Key,
         cache: &mut Cache,
         cancelled: impl Fn() -> bool + Sync,
         diagnostics: resonance_content::diagnostics::Diagnostics,
         captured: &mut dyn FnMut(&resonance_content::library::Snapshot, &FieldAssets) -> Result<()>,
+        FieldState {
+            assets: state_assets,
+            party,
+        }: FieldState<'_>,
     ) -> Result<Self> {
         use resonance_content::{field::document, preparation, skit};
-        let common = cache
-            .common
-            .get()
-            .filter(|_| cache.scripts.is_none())
-            .cloned();
+        let common = cache.common.get().cloned();
         let mut snapshot = cache.snapshot(library)?;
-        // Adjacent fields share most inputs. The departing field still owns its
-        // captured bytes while its successor is prepared; nothing else keeps them.
-        // Edited files are therefore only guaranteed to be reread after a restart.
+        // Adjacent fields can share media. Each preparation reads scripts afresh.
         if let Some(files) = cache.previous.upgrade().filter(|files| {
-            cache.scripts.is_none()
-                && files
-                    .library()
-                    .is_some_and(|library| snapshot.uses_library(library))
+            files
+                .library()
+                .is_some_and(|library| snapshot.uses_library(library))
         }) {
             snapshot.reuse(files)?;
         }
-        let (mut snapshot, definition, assets, prepared) = if let Some(common) = &common {
-            let captured = self::preparation::capture(
-                snapshot,
-                map,
-                common,
-                &mut cache.audio,
-                &diagnostics,
-                &cancelled,
-                captured,
-            )?;
-            (
-                captured.snapshot,
-                captured.definition,
-                captured.assets,
-                Some((captured.audio, captured.program)),
-            )
-        } else {
-            let mut snapshot = snapshot;
-            let definition = document::Definition::read(&mut snapshot, map)?;
-            let assets =
-                definition.capture_scene(&mut snapshot, map, &cancelled, None, captured)?;
-            (snapshot, definition, assets, None)
-        };
-
-        let (sources, skits) = match &common {
-            Some(common) => (None, common.skits.clone()),
-            None => {
-                let sources = preparation::gameplay(&mut snapshot, &diagnostics, &cancelled)?;
-                preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
-                (
-                    Some(sources),
-                    Arc::new(skit::document::capture(&mut snapshot, &cancelled)?),
-                )
-            }
-        };
-        let mut programs = Default::default();
-        let (audio, program) = match prepared {
-            Some(prepared) => prepared,
-            None => {
-                let program = resonance_game::field::PreparedProgram::new(
-                    resonance_game::screen_resources::capture_program(
-                        &mut snapshot,
-                        &assets.script,
-                        &diagnostics,
-                        &cancelled,
-                    )?,
-                );
-                programs = resonance_game::screen_resources::capture(
-                    &mut snapshot,
-                    skits.resources.values().map(|skit| skit.script.as_str()),
-                    &diagnostics,
-                    &cancelled,
-                )?;
-                let mut audio = cache.audio.capture_named(
-                    &definition.audio,
-                    &mut snapshot,
-                    diagnostics.clone(),
-                    &cancelled,
-                )?;
-                Arc::make_mut(&mut audio).capture_skits(&skits, &mut snapshot, &cancelled)?;
-                (audio, program)
-            }
-        };
-        for &id in &definition.movies {
-            ensure!(!cancelled(), "field preparation cancelled");
-            // Keep payloads streamable. Actual playback takes its own captured
-            // handle and probes the current container before decoding begins.
-            diagnostics.attempt(
-                "field movie",
-                resonance_content::movie::capture(&mut snapshot, id),
-            )?;
-        }
-
-        let (PreparedScripts { authored, services }, fields) = match &common {
+        let definition = document::Definition::read(&mut snapshot, field)?;
+        let (skits, data, text) = match &common {
             Some(common) => (
-                PreparedScripts {
-                    authored: None,
-                    services: common.services.clone(),
-                },
-                common.fields.clone(),
-            ),
-            None => {
-                let has_world = resonance_content::overworld::document::present(&mut snapshot)?;
-                (
-                    Self::prepare_from_sources(map, sources.as_ref().unwrap(), cache, |path| {
-                        ensure!(!cancelled(), "field script preparation cancelled");
-                        snapshot.read(path, preparation::ASSET_LIMIT)
-                    })?,
-                    capture_fields(&mut snapshot, has_world)?,
-                )
-            }
-        };
-        let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
-        cache.previous = Arc::downgrade(&files);
-        let (data, text, skit_programs) = match &common {
-            Some(common) => (
+                common.skits.clone(),
                 common.data.clone(),
                 common.text.clone(),
-                common.skit_programs.clone(),
             ),
             None => {
+                preparation::records(&mut snapshot, &cancelled)?;
+                preparation::catalogue_models(&mut snapshot, &diagnostics, &cancelled)?;
+                preparation::ui(&mut snapshot, &diagnostics, &cancelled)?;
+                let skits = Arc::new(skit::document::capture_metadata(&mut snapshot, &cancelled)?);
+                let files = Files::capture_snapshot(&snapshot, &cancelled, diagnostics.clone())?;
                 let data = Arc::new(resonance_content::session::SessionData::load(&files)?);
-                let text = Arc::new(resonance_content::session::GameText::load(&files)?);
-                let programs = Arc::new(resonance_game::skit::Prepared::load(
-                    skits.clone(),
-                    &files,
-                    &resonance_events::ResourceLibrary {
-                        text: text.clone(),
-                        session_data: Some(data.clone()),
-                        ..Default::default()
-                    },
-                    &programs,
-                )?);
-                (data, text, programs)
+                let text = Arc::new(data.game_text(files.diagnostics())?);
+                (skits, data, text)
             }
         };
-
-        let settings = document::Common::settings(
-            &files.read(&assets.effects)?,
-            common.as_ref().and_then(|common| common.field.as_ref()),
-        )
-        .with_context(|| format!("decode {}", assets.effects))?;
-        let effects = settings.effects.clone();
-        document::Common::validate_effects(
-            &settings,
-            common.as_ref().and_then(|common| common.field.as_ref()),
+        let initial_party;
+        let party = match party {
+            Some(party) => party,
+            None => {
+                initial_party = resonance_events::party::Party::new(&data, Default::default())?;
+                &initial_party
+            }
+        };
+        let mut models = crate::field_view::party_costume_keys(party, library)?;
+        for asset in state_assets
+            .iter()
+            .filter(|asset| asset.family == "field_model")
+        {
+            models.insert(document::ModelKey::new(asset.key.clone())?);
+        }
+        let mut publish = |snapshot: &mut resonance_content::library::Snapshot,
+                           assets: &mut FieldAssets| {
+            for model in &models {
+                document::script::capture_model(snapshot, assets, model, &cancelled)?;
+            }
+            captured(snapshot, assets)
+        };
+        let self::preparation::Captured {
+            mut snapshot,
+            definition,
+            mut assets,
+            mut audio,
+            program,
+            scripts,
+        } = self::preparation::capture(
+            snapshot,
+            (field, definition),
+            cache,
+            &text,
+            &diagnostics,
+            &cancelled,
+            &mut publish,
         )?;
+
+        let self::preparation::Scripts {
+            authored,
+            services,
+            assets: script_assets,
+        } = scripts;
+        let references = script_assets.iter().chain(state_assets);
+        // Existing members use their current outfit, prepared above.
+        let scene_references = references.clone().filter(|asset| {
+            asset.family != "character"
+                || !party
+                    .members
+                    .iter()
+                    .any(|member| member.character.as_str() == asset.key)
+        });
+        document::script::capture(&mut snapshot, &mut assets, scene_references, &cancelled)?;
+        cache
+            .audio
+            .augment_named(&mut audio, references.clone(), &mut snapshot, &cancelled)?;
+        let mut movies = definition.movies.clone();
+        for asset in references {
+            if asset.family == "movie" {
+                movies.insert(resonance_content::movie::Key::new(asset.key.clone())?);
+            }
+        }
+        let files = Arc::new(Files::from_snapshot(snapshot, &cancelled, diagnostics)?);
+        cache.previous = Arc::downgrade(&files);
+
+        let mut effects = files
+            .document::<resonance_content::field::settings::Settings>(&assets.effects)?
+            .effects
+            .clone();
+        effects.include_particles(&files)?;
         let attachments =
             resonance_game::field::attachments::prepare(&assets, |path| files.read(path))?;
 
         ensure!(!cancelled(), "field preparation cancelled");
         Ok(Self {
             graphics: Default::default(),
-            fields,
             text,
-            program,
-            messages: files
-                .json_or_default::<Vec<_>>(assets.messages.as_deref())?
-                .into(),
+            program: resonance_game::field::PreparedProgram::new(program),
             assets,
             data,
             skits,
-            skit_programs,
             effects,
             audio,
             files,
             authored,
             services,
             attachments,
-            movies: definition.movies,
+            movies,
         })
-    }
-
-    pub(crate) fn prepare_from_sources(
-        map: u32,
-        sources: &std::collections::BTreeMap<String, String>,
-        cache: &mut Cache,
-        read: impl FnMut(&str) -> Result<Arc<[u8]>>,
-    ) -> Result<PreparedScripts> {
-        let mut resources = ScriptResources { read, font: None };
-        let services = Arc::new(resonance_game::authored::FieldServices::prepare(
-            &mut cache.service_scripts,
-            sources,
-            &mut resources,
-        )?);
-        let project = cache
-            .scripts
-            .as_ref()
-            .map(|scripts| scripts.capture())
-            .transpose()?;
-        let authored = cache
-            .scripts
-            .as_mut()
-            .zip(project.as_ref())
-            .map(|(scripts, project)| {
-                scripts.prepare_captured(map, project, sources, &mut resources)
-            })
-            .transpose()?
-            .flatten();
-        Ok(PreparedScripts { authored, services })
     }
 
     pub fn queue_entry(&self, field: &mut FieldSession, kind: resonance_game::field::EntryKind) {
@@ -314,15 +224,17 @@ impl FieldPackage {
     pub fn restore(
         &self,
         checkpoint: &FieldCheckpoint,
-        available_fields: BTreeSet<u32>,
+        available_fields: resonance_content::field::document::Catalogue,
     ) -> Result<(FieldSession, Option<FieldCheckpoint>)> {
         let entry = checkpoint
             .clone()
-            .entry(&self.assets, self.data.clone(), available_fields)?;
+            .entry(&self.assets, self.data.clone(), available_fields)
+            .context(UnplayablePosition)?;
         let kind = entry.kind;
         let mut field = self.enter(entry)?;
         let restored = if kind == resonance_game::field::EntryKind::Restore {
-            initialize_checkpoint(&mut field, checkpoint, &self.data)?;
+            initialize_checkpoint(&mut field, checkpoint, &self.data)
+                .context(UnplayablePosition)?;
             Some(field.checkpoint()?)
         } else {
             None
@@ -341,7 +253,7 @@ impl FieldPackage {
             .as_ref()
             .context("field transition is missing")?;
         ensure!(
-            self.assets.map_id == request.map,
+            self.assets.key == request.map,
             "prepared field differs from the requested destination"
         );
         let resources = previous.events.resources();
@@ -352,7 +264,10 @@ impl FieldPackage {
             available_fields: resources.fields.clone(),
             position: request.position,
             heading: request.heading,
-            camera: request.camera.clone(),
+            camera: request
+                .camera
+                .clone()
+                .map(resonance_game::field::CameraEntry::Entrance),
             ..Default::default()
         })?;
         field.continue_ambient(previous);
@@ -371,44 +286,63 @@ impl FieldPackage {
         entry.attachments = self.attachments.clone();
         entry.available_movies = self.movies.clone();
         entry.menu_files = self.files.clone();
-        let mut field = FieldSession::enter_prepared(
-            &self.program,
-            self.messages.to_vec(),
-            &self.assets,
-            entry,
-        )?;
+        let mut field = FieldSession::enter_prepared(&self.program, &self.assets, entry)?;
         field.set_diagnostics(self.files.diagnostics().clone());
-        field.events.world.voice_durations = self.audio.voice_durations();
-        field.set_prepared_skits(self.skit_programs.clone());
+        self.audio.install_voice_clocks(&mut field.events.world);
         Ok(field)
     }
 }
 
-struct ScriptResources<R> {
+pub(crate) struct ScriptResources<'a, R> {
+    namespace: resonance_content::library::Library,
+    text: Option<&'a GameText>,
+    pub(crate) assets: Vec<symphonia_script::authored::AssetReference>,
     read: R,
     font: Option<resonance_content::font::BitmapFont>,
 }
-impl<R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<R> {
-    fn json<T: serde::de::DeserializeOwned>(&mut self, path: &str) -> Result<T> {
-        serde_json::from_slice(&(self.read)(path)?).with_context(|| format!("decode {path}"))
+impl<'a, R: FnMut(&str) -> Result<Arc<[u8]>>> ScriptResources<'a, R> {
+    pub(crate) fn new(
+        namespace: &resonance_content::library::Library,
+        text: Option<&'a GameText>,
+        read: R,
+    ) -> Self {
+        Self {
+            namespace: namespace.clone(),
+            text,
+            read,
+            font: None,
+            assets: Vec::new(),
+        }
     }
 }
 impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
-    for ScriptResources<R>
+    for ScriptResources<'_, R>
 {
     fn asset(&mut self, reference: &resonance_game::authored::AssetReference) -> Result<()> {
-        resonance_content::validate_asset_path(&reference.path)?;
-        (self.read)(&reference.path)?;
+        let reference = self
+            .namespace
+            .asset_reference(&reference.kind, &reference.path)?;
+        let path = self
+            .namespace
+            .resource_entry(&reference.family, &reference.key)?;
+        (self.read)(&path)?;
+        if !self.assets.contains(&reference) {
+            self.assets.push(reference);
+        }
         Ok(())
     }
     fn message(&mut self, text: &str) -> Result<()> {
         if self.font.is_none() {
-            let dialogue: resonance_content::font::DialogueArt = self.json("ui/dialogue.json")?;
-            dialogue.validate()?;
-            let font: resonance_content::font::BitmapFont = self.json(&dialogue.font)?;
-            font.validate()?;
-            (self.read)(&font.texture)?;
-            self.font = Some(font);
+            let (_, font) =
+                resonance_content::font::DialogueArt::select(&self.namespace, &mut self.read)?;
+            // The font grid uses logical coordinates even for a higher-resolution atlas.
+            crate::texture::decode(
+                &font.texture,
+                &Default::default(),
+                bevy::image::CompressedImageFormats::all(),
+                (self.read)(&font.texture)?.to_vec(),
+            )?;
+            self.font = Some(font.clone());
         }
         let font = self.font.as_ref().unwrap();
         for character in text.chars().filter(|character| *character != '\n') {
@@ -424,17 +358,15 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
         if ty == Type::I32 {
             return self.message("0123456789-");
         }
+        let text = self
+            .text
+            .context("message substitution requires game text")?;
         match ty {
             Type::TextReference {
                 kind: TextReferenceKind::Character,
                 ..
             } => {
-                let characters: resonance_content::characters::Document =
-                    self.json(resonance_content::characters::PATH)?;
-                for name in resonance_events::ResourceLibrary::character_names()
-                    .values()
-                    .chain(characters.names()?.values())
-                {
+                for name in text.characters.values() {
                     self.message(name)?;
                 }
                 // Saved names accept printable ASCII. Validate the whole rename
@@ -445,13 +377,7 @@ impl<R: FnMut(&str) -> Result<Arc<[u8]>>> resonance_game::authored::Resources
                 kind: TextReferenceKind::Item,
                 ..
             } => {
-                let items: resonance_content::items::Document =
-                    self.json(resonance_content::items::PATH)?;
-                for name in items
-                    .prepare()?
-                    .names(&resonance_content::diagnostics::Diagnostics::new(true))?
-                    .values()
-                {
+                for name in text.items.values() {
                     self.message(name)?;
                 }
             }

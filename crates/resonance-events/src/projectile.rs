@@ -6,8 +6,10 @@ impl crate::Actor {
         // Invisible puzzle targets can still receive ring hits.
         self.contact != crate::ActorContact::None
             && self.ring_contact_enabled()
-            && (self.resource < resonance_content::field::SCENERY_RESOURCE_BASE
-                || resonance_content::field::LOCAL_MODEL_RESOURCES.contains(&self.resource))
+            && self.native_resource.is_none_or(|original| {
+                original < resonance_content::field::SCENERY_RESOURCE_BASE
+                    || resonance_content::field::LOCAL_MODEL_RESOURCES.contains(&original)
+            })
     }
     /// First contact with a scenery model's bounds or an actor's collision cylinder.
     pub(crate) fn projectile_contact(
@@ -160,6 +162,8 @@ impl GameWorld {
     }
 
     pub(crate) fn reap_authored_resources(&mut self) {
+        self.resource_requests
+            .retain(|request| request.operation.is_pending());
         self.authored_actors.retain(|handle, id| {
             self.actors
                 .get(id)

@@ -1,7 +1,8 @@
 //! Item and title descriptions and statistics shared by player menu pages.
 use anyhow::{Context, Result, ensure};
+use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 mod cooking;
 pub mod crafting;
 mod customize;
@@ -29,18 +30,20 @@ pub use text::*;
 pub use title_awards::*;
 pub use world_map::*;
 
-pub const MANUAL_PATH: &str = "game/menu/manual.json";
-pub const GRADE_SHOP_PATH: &str = "game/menu/grade-shop.json";
-pub const CRAFTING_PATH: &str = "game/menu/crafting.json";
-pub const WORLD_MAP_PATH: &str = "game/menu/world-map.json";
-pub const PRESENTATION_PATH: &str = "game/menu/presentation.json";
-pub const MONSTER_BOOK_PATH: &str = "game/menu/monster-book.json";
-pub const FIGURINES_PATH: &str = "game/menu/figurines.json";
-pub const SYNOPSIS_PATH: &str = "game/menu/synopsis.json";
+pub const MANUAL_PATH: &str = "game/menu/manual.jsonc";
+pub const GRADE_SHOP_PATH: &str = "game/menu/grade-shop.jsonc";
+pub const CRAFTING_PATH: &str = "game/menu/crafting.jsonc";
+pub const WORLD_MAP_PATH: &str = "game/menu/world-map.jsonc";
+pub const PRESENTATION_PATH: &str = "game/menu/presentation.jsonc";
+pub const MONSTER_BOOK_PATH: &str = "game/menu/monster-book.jsonc";
+pub const FIGURINES_PATH: &str = "game/menu/figurines.jsonc";
+pub const SYNOPSIS_PATH: &str = "game/menu/synopsis.jsonc";
 pub const CUSTOMIZE_PATH: &str = crate::options::PATH;
-pub const RENAME_PATH: &str = "game/menu/rename.json";
+pub const RENAME_PATH: &str = "game/menu/rename.jsonc";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemView {
     CollectorsBook,
@@ -49,38 +52,77 @@ pub enum ItemView {
     TrainingManual,
     SylvarantMap,
     TetheallaMap,
+    NameEditor,
+}
+
+// Projected menu data uses numeric categories, while authored items use names.
+mod menu_category {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use symphonia_constants::ItemCategory;
+
+    pub fn serialize<S: Serializer>(
+        value: &ItemCategory,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(value.raw())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ItemCategory, D::Error> {
+        ItemCategory::try_from(u8::deserialize(deserializer)?).map_err(serde::de::Error::custom)
+    }
 }
 
 impl Item {
+    /// Preserve the original item scan within a category or a display-name
+    /// tie. Added items follow in catalogue key order.
+    pub fn sort_priority(&self) -> u64 {
+        self.native_order.map_or(u64::MAX, u64::from)
+    }
+
     /// Inventory tabs omit the unclassified entries.
     pub fn inventory_category(&self) -> Option<usize> {
-        Some(match self.category {
-            1..=6 | 43 | 44 | 46 | 47 => 1,
-            13..=22 => 2,
-            23..=26 => 3,
-            27..=30 => 4,
-            31..=34 => 5,
-            35..=42 => 6,
-            7..=12 => 7,
-            45 => 8,
-            _ => return None,
-        })
+        self.category
+            .inventory_tab()
+            .map(symphonia_constants::InventoryTab::index)
     }
+}
+
+/// The corresponding resource catalogues publish these entries in sorted key
+/// order. Keep that order when loading serialized menu data as well, so every
+/// transient UI handle agrees with the catalogue even after a mod adds entries.
+pub type MenuItems = IndexMap<crate::items::Key, Item>;
+pub type MenuTechniques = IndexMap<crate::arte::document::Key, Technique>;
+
+fn catalogue_order<'de, D, K, V>(deserializer: D) -> Result<IndexMap<K, V>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    K: Deserialize<'de> + Ord + std::hash::Hash,
+    V: Deserialize<'de>,
+{
+    let mut entries = IndexMap::deserialize(deserializer)?;
+    entries.sort_keys();
+    Ok(entries)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MenuData {
     pub grade_shop: crate::grade::Shop,
     #[serde(default)]
-    pub items: Vec<Item>,
+    pub group_item_gate: Option<crate::characters::Key>,
+    #[serde(default, deserialize_with = "catalogue_order")]
+    pub items: MenuItems,
     #[serde(default)]
-    pub titles: Vec<Vec<Title>>,
+    pub titles: BTreeMap<crate::titles::Key, Title>,
     #[serde(default)]
     pub title_awards: TitleAwardRules,
     #[serde(default)]
-    pub initial_names: [String; 9],
+    pub initial_names: BTreeMap<crate::characters::Key, String>,
+    #[serde(default, deserialize_with = "catalogue_order")]
+    pub techniques: MenuTechniques,
     #[serde(default)]
-    pub techniques: Vec<Technique>,
+    pub unison_members: BTreeSet<crate::characters::Key>,
     #[serde(default)]
     pub strategy: StrategyData,
     #[serde(default)]
@@ -107,12 +149,16 @@ pub struct Technique {
     pub level: u16,
     /// 0: either route, 1: technical, 2: strike, 3: learned by an event.
     pub route: u8,
-    pub prerequisite: u16,
-    pub alternatives: [u16; 4],
+    pub prerequisite: Option<crate::arte::document::Key>,
+    pub alternatives: Vec<crate::arte::document::Key>,
+    #[serde(default)]
+    pub elemental: bool,
     pub field_use: Option<TechniqueUse>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum TechniqueUse {
     Recover { hp: u8, party: bool },
@@ -120,9 +166,21 @@ pub enum TechniqueUse {
     Revive,
 }
 
+impl TechniqueUse {
+    pub fn targets_all(self) -> bool {
+        matches!(
+            self,
+            Self::Recover { party: true, .. } | Self::Cure { party: true }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
-    pub category: u8,
+    #[serde(with = "menu_category")]
+    pub category: symphonia_constants::ItemCategory,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_order: Option<u32>,
     #[serde(default)]
     pub field_usable: bool,
     /// Original item usage bit2, independent of the field-use effect.
@@ -135,12 +193,20 @@ pub struct Item {
     pub properties: EquipmentProperties,
     /// Base sale value; shop purchase prices apply the trade multiplier.
     pub price: u32,
-    pub transforms_to: u16,
+    pub transforms_to: Option<crate::items::Key>,
     pub field_use: Option<ItemUse>,
     pub attention: Option<ItemAttention>,
+    #[serde(default)]
+    pub meal_recovery_excluded: bool,
+    #[serde(default)]
+    pub battle_use: Option<crate::items::BattlePolicy>,
+    #[serde(default)]
+    pub icon: Option<crate::items::Icon>,
+    #[serde(default)]
+    pub model: Option<crate::battle_model::document::EquipmentKey>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ItemAttention {
     LowHp,
@@ -153,7 +219,7 @@ pub enum ItemAttention {
     MagicalAilment,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ItemUse {
     Recover {
@@ -163,7 +229,7 @@ pub enum ItemUse {
     },
     Revive,
     Cure,
-    /// Maximum HP/TP increase by a percentage; the other base stats use tenths.
+    /// Flat HP and TP use whole points. Other flat bonuses use tenths.
     Herb {
         stat: usize,
         amount: u16,
@@ -177,98 +243,144 @@ pub enum ItemUse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Title {
+    pub character: crate::characters::Key,
+    #[serde(default)]
+    pub order: i32,
     /// Same order as the character's seven base growth statistics.
     pub growth: [u8; 7],
     /// Unlocks this variant in the costume selector when the title is owned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub costume: Option<Costume>,
+    pub costume: Option<crate::costumes::Key>,
 }
 
-/// Character model variants; numbered title costumes differ between characters.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[repr(u8)]
-#[serde(rename_all = "snake_case")]
-pub enum Costume {
-    #[default]
-    Standard = 0,
-    Variant1 = 1,
-    Variant2 = 2,
-    Story = 3,
-    Variant4 = 4,
+pub(crate) struct PreparedRules {
+    pub menu: MenuData,
+    pub inventory: BTreeMap<crate::items::Key, crate::session::ItemDefinition>,
+    pub learning: BTreeMap<crate::characters::Key, Vec<crate::arte::document::Key>>,
 }
 
 impl MenuData {
     /// Admit optional labels independently while keeping gameplay records typed.
     pub fn load(files: &crate::prepared::Files) -> Result<Self> {
-        Self::load_with_tables(
-            files,
-            &crate::items::load(files)?,
-            &crate::arte::document::load(files)?,
-            &files.json(crate::characters::PATH)?,
-            &files.json(crate::cooking::PATH)?,
-            &files.json(crate::ex_skills::PATH)?,
-        )
+        Ok(Self::prepare_rules(files)?.menu)
     }
 
-    pub(crate) fn load_with_tables(
-        files: &crate::prepared::Files,
-        items: &crate::items::Prepared,
-        techniques: &crate::arte::document::Prepared,
-        characters: &crate::characters::Document,
-        cooking: &crate::cooking::Document,
-        ex: &crate::ex_skills::Document,
-    ) -> Result<Self> {
-        let mut data = document::Document::load(files)?.prepare(files, &items.mappings)?;
-        data.items = items.menu.clone();
-        ensure!(
-            !data
-                .presentation
-                .labels
-                .keys()
-                .any(|key| key.starts_with("strategy_")),
-            "strategy rules and captions belong in game/strategy.json"
+    pub(crate) fn prepare_rules(files: &crate::prepared::Files) -> Result<PreparedRules> {
+        let items = crate::items::load(files)?;
+        let techniques = crate::arte::document::load(files)?;
+        let source = files.document::<document::Presentation>(PRESENTATION_PATH)?;
+        let monster_labels = files.document_arc::<crate::monster::Labels>(MONSTER_BOOK_PATH)?;
+        let world = files.document::<world_map::document::Document>(WORLD_MAP_PATH)?;
+        let grade_shop = files
+            .document::<crate::grade::Shop>(GRADE_SHOP_PATH)?
+            .clone();
+        let crafting = files
+            .document::<crafting::document::Document>(CRAFTING_PATH)?
+            .prepare(files)?;
+        let world_map = world.prepare(files)?;
+        let shop_names = world_map
+            .shops
+            .iter()
+            .map(|(key, shop)| (key.clone(), shop.name.clone()))
+            .collect();
+        let mut presentation = MenuPresentation::prepare(
+            source,
+            &world.names,
+            Some(shop_names),
+            crate::monster::MonsterBook::from_labels(&monster_labels, files),
+            files.diagnostics(),
+        )?;
+        let group_item_gate = files
+            .document::<crate::session::PartyRules>(crate::session::PARTY_RULES)?
+            .group_item_gate
+            .clone();
+        let strategy = files.document::<crate::strategy::Document>(crate::strategy::PATH)?;
+        let strategy_rules = strategy.prepare(files.catalogue::<crate::characters::Entry>()?)?;
+        presentation.strategy = Some(strategy.captions(files.diagnostics())?);
+        presentation.labels.extend(
+            crate::menu::decode_labels(
+                strategy.labels.clone(),
+                files.diagnostics(),
+                "Strategy label",
+            )?
+            .into_iter()
+            .map(|(key, value)| (format!("strategy_{key}"), value)),
         );
-        let strategy: crate::strategy::Document = files.json(crate::strategy::PATH)?;
-        data.strategy = strategy.prepare()?;
-        data.presentation.strategy = Some(strategy.captions(files.diagnostics())?);
-        data.presentation.labels.extend(
-            crate::menu::decode_labels(strategy.labels, files.diagnostics(), "Strategy label")?
-                .into_iter()
-                .map(|(key, value)| (format!("strategy_{key}"), value)),
-        );
-
-        data.ex_skills = ex.prepare(&items.mappings)?;
-        data.ex_skills.foraging = files
-            .json::<crate::foraging::Document>(crate::foraging::PATH)?
-            .prepare(&items.mappings, &files.json(crate::library::FIELDS)?)?;
-        data.presentation.ex_skills = ex.captions(files.diagnostics())?;
-        data.cooking = cooking.prepare(&items.mappings, &ex.mappings)?;
-        data.presentation.cooking = cooking.captions(files.diagnostics())?;
-        data.initial_names = characters.initial_names()?;
-        data.presentation.names = characters.full_names(files.diagnostics())?;
-        data.status = items.status.clone();
-        if let Some(text) = &mut data.presentation.status {
-            ensure!(
-                text.equipment_effects.is_empty(),
-                "equipment descriptions belong in game/items.json"
-            );
+        let ex_skills = crate::ex_skills::prepare(files, &items.menu)?;
+        presentation.ex_skills = crate::ex_skills::captions(files, files.diagnostics())?;
+        let cooking = crate::cooking::prepare(files)?;
+        presentation.cooking = crate::cooking::captions(files, files.diagnostics())?;
+        let initial_names = files
+            .catalogue::<crate::characters::Entry>()?
+            .iter()
+            .filter(|(_, entry)| entry.initial.is_some())
+            .map(|(key, entry)| (key.clone(), entry.name.clone()))
+            .collect();
+        presentation.names = crate::characters::full_names(files)?;
+        if let Some(text) = &mut presentation.status {
             text.equipment_effects = items.description_text(files.diagnostics())?;
         }
-        if let Some(captions) = &mut data.presentation.items {
-            ensure!(
-                captions.items.is_empty(),
-                "item captions belong in game/items.json"
-            );
-            captions.items = items.captions(files.diagnostics())?;
+        if let Some(text) = &mut presentation.items {
+            text.items = items.entries.captions(files.diagnostics())?;
         }
-        let titles = crate::titles::load(files, &items.mappings)?;
-        data.presentation.titles = Some(titles.captions(files.diagnostics())?);
-        data.titles = titles.rules;
-        data.title_awards = titles.awards;
-        data.world_map.prepare_locations(files)?;
-        data.presentation.techniques = Some(techniques.captions(files.diagnostics())?);
-        data.techniques = techniques.menu.clone();
-        Ok(data)
+        let titles = crate::titles::load(files)?;
+        presentation.titles = Some(titles.entries.captions(files.diagnostics())?);
+        presentation.techniques = Some(techniques.catalogue.entries.captions(files.diagnostics())?);
+        let data = Self {
+            grade_shop,
+            group_item_gate,
+            items: items.menu,
+            titles: titles.rules,
+            title_awards: titles.awards,
+            initial_names,
+            techniques: techniques.menu,
+            unison_members: techniques.unison_members,
+            strategy: strategy_rules,
+            cooking,
+            crafting,
+            status: items.status,
+            world_map,
+            ex_skills,
+            presentation,
+        };
+        Ok(PreparedRules {
+            menu: data,
+            inventory: items.inventory,
+            learning: techniques.catalogue.learning,
+        })
+    }
+
+    pub fn can_assign_unison(
+        &self,
+        owner: &crate::characters::Key,
+        arte: &crate::arte::document::Key,
+    ) -> bool {
+        self.unison_members.contains(owner)
+            && self
+                .techniques
+                .get(arte)
+                .is_some_and(|tech| tech.unison_usable)
+    }
+
+    /// UI zero is an empty selection; these handles never enter source or saves.
+    pub fn item_ui_key(&self, handle: u16) -> Option<&crate::items::Key> {
+        self.items.get_index(ui_index(handle)?).map(|(key, _)| key)
+    }
+    pub fn item_ui(&self, handle: u16) -> Option<&Item> {
+        self.items
+            .get_index(ui_index(handle)?)
+            .map(|(_, item)| item)
+    }
+    pub fn item_ui_handle(&self, key: &crate::items::Key) -> Result<u16> {
+        ui_handle(self.items.get_index_of(key).context("unknown item")?)
+    }
+    pub fn arte_ui_key(&self, handle: u16) -> Option<&crate::arte::document::Key> {
+        self.techniques
+            .get_index(ui_index(handle)?)
+            .map(|(key, _)| key)
+    }
+    pub fn arte_ui_handle(&self, key: &crate::arte::document::Key) -> Result<u16> {
+        ui_handle(self.techniques.get_index_of(key).context("unknown arte")?)
     }
 
     /// Complete cook-time validation, including pages a session may never open.
@@ -288,54 +400,50 @@ impl MenuData {
     /// Shared inventory, character, technique and battle data. Optional page
     /// resources are validated when that page is selected.
     pub fn validate_gameplay(&self) -> Result<()> {
-        self.title_awards.validate(&self.titles, self.items.len())?;
-        ensure!(!self.items.is_empty(), "invalid menu item data");
         ensure!(
-            self.titles.len() == 9
-                && self
-                    .titles
-                    .iter()
-                    .all(|titles| !titles.is_empty() && titles.len() <= usize::from(u8::MAX)),
-            "invalid menu character data"
+            self.items.len() <= usize::from(u16::MAX)
+                && self.techniques.len() <= usize::from(u16::MAX),
+            "menu catalogue exceeds UI handle capacity"
         );
         ensure!(
-            self.initial_names.iter().all(|name| !name.is_empty()
-                && name.len() <= 12
-                && name.bytes().all(|b| (32..127).contains(&b))),
+            self.items.keys().is_sorted() && self.techniques.keys().is_sorted(),
+            "menu entries must follow catalogue key order"
+        );
+        ensure!(!self.items.is_empty(), "empty item catalogue");
+        ensure!(
+            self.initial_names.values().all(|name| !name.is_empty()
+                && name.len() <= 48
+                && !name.chars().any(char::is_control)),
             "invalid initial character name"
         );
-        for item in &self.items {
+        for (key, item) in &self.items {
             ensure!(
-                item.category < 48 && usize::from(item.transforms_to) < self.items.len(),
-                "invalid item category or transformation"
-            );
-            ensure!(
-                match item.field_use {
-                    Some(ItemUse::Recover { hp, tp, .. }) => hp <= 100 && tp <= 100,
-                    Some(ItemUse::Herb { stat, amount, .. }) => stat < 7 && amount > 0,
-                    Some(ItemUse::EncounterRate { rate }) => (1..=2).contains(&rate),
-                    _ => true,
-                },
-                "invalid item action"
+                item.transforms_to
+                    .as_ref()
+                    .is_none_or(|key| self.items.contains_key(key)),
+                "invalid item transformation: {key}"
             );
         }
-        for (id, tech) in self.techniques.iter().enumerate() {
+        for (key, tech) in &self.techniques {
             ensure!(
                 tech.rank <= 2
                     && tech.route <= 3
                     && tech.element <= 8
-                    && usize::from(tech.prerequisite) < self.techniques.len()
+                    && tech
+                        .prerequisite
+                        .as_ref()
+                        .is_none_or(|key| self.techniques.contains_key(key))
                     && tech
                         .alternatives
                         .iter()
-                        .all(|id| usize::from(*id) < self.techniques.len()),
-                "invalid technique {id}: {tech:?}"
+                        .all(|key| self.techniques.contains_key(key)),
+                "invalid technique {key}"
             );
         }
         self.strategy.validate_rules()?;
-        self.cooking.validate(self.items.len())?;
-        self.crafting.validate(self.items.len())?;
-        self.ex_skills.validate_rules(self.items.len())?;
+        self.cooking.validate(&self.items)?;
+        self.crafting.validate(&self.items)?;
+        self.ex_skills.validate_rules(&self.items)?;
         Ok(())
     }
 
@@ -345,7 +453,7 @@ impl MenuData {
 
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.initial_names
-            .iter()
+            .values()
             .map(String::as_str)
             .chain(self.presentation.texts())
             .chain(
@@ -356,4 +464,13 @@ impl MenuData {
             )
             .chain(self.crafting.texts())
     }
+}
+
+/// This is the only encoding for the legacy menu's explicit empty-selection protocol.
+pub fn ui_handle(index: usize) -> Result<u16> {
+    u16::try_from(index.checked_add(1).context("UI handle overflow")?)
+        .context("catalogue exceeds UI handle capacity")
+}
+pub fn ui_index(handle: u16) -> Option<usize> {
+    handle.checked_sub(1).map(usize::from)
 }

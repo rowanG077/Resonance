@@ -3,7 +3,18 @@ use crate::menu_data::Element;
 use serde::{Deserialize, Serialize};
 
 /// A carried weapon binding within one actor's model.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(transparent)]
 pub struct WeaponSlot(pub u8);
 
@@ -24,16 +35,16 @@ impl TryFrom<u16> for WeaponSlot {
 }
 
 /// Enemy choices and their resolved contact resources.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"))]
-pub struct EnemyActions<E = EnemyExecution> {
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(bound(deserialize = "E: Deserialize<'de>, A: Deserialize<'de>, I: Deserialize<'de>"))]
+pub struct EnemyActions<E = EnemyExecution, A = crate::battle_voice::Sound, I = u16> {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub rows: Vec<EnemyAction<E>>,
+    pub rows: Vec<EnemyAction<E, A, I>>,
     #[serde(default, skip_serializing_if = "EnemyPolicy::is_empty")]
     pub policy: EnemyPolicy,
 }
 
-impl<E> Default for EnemyActions<E> {
+impl<E, A, I> Default for EnemyActions<E, A, I> {
     fn default() -> Self {
         Self {
             rows: Vec::new(),
@@ -42,7 +53,7 @@ impl<E> Default for EnemyActions<E> {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct EnemyPolicy {
     /// Set current and maximum health after ordinary difficulty scaling.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -79,7 +90,7 @@ impl EnemyPolicy {
 }
 
 /// Return these damage responses to normal when every event flag is set.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct AffinityNormalization {
     pub flags: Vec<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -88,7 +99,7 @@ pub struct AffinityNormalization {
     pub neutral: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyBehavior {
     /// Adopt recoil traits permanently after crossing the health threshold.
@@ -164,7 +175,7 @@ pub enum EnemyBehavior {
 }
 
 /// Equipment knocked loose by a hit at low health, then left on the ground.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct WeaponDrop {
     pub slot: WeaponSlot,
     pub hp_percent: u8,
@@ -173,14 +184,14 @@ pub struct WeaponDrop {
     pub pitch: f32,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct EnemyStation {
     pub position: [f32; 3],
     pub heading: f32,
 }
 
 /// A walking speed and motion adopted at low health and retained after healing.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct EnemyWalkOverride {
     pub hp_percent: u8,
     pub speed: f32,
@@ -192,14 +203,16 @@ pub struct EnemyWalkOverride {
     pub last_enemy_hard_cast_ticks: Option<i16>,
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct EnemyBackRow {
     pub action: u8,
     pub weight: u8,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnemyRequirements {
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(bound(deserialize = "I: Deserialize<'de>"))]
+#[derive(symphonia_script::TryMap)]
+pub struct EnemyRequirements<I = u16> {
     pub difficulty: std::ops::RangeInclusive<u8>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hp_percent: Option<u8>,
@@ -224,13 +237,16 @@ pub struct EnemyRequirements {
     pub followup_requires_hit: bool,
     #[serde(default)]
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub predicates: Vec<EnemyPredicate>,
+    pub predicates: Vec<EnemyPredicate<I>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
-pub enum EnemyPredicate {
-    AllyAbsent(u16),
+#[derive(symphonia_script::TryMap)]
+pub enum EnemyPredicate<I = u16> {
+    AllyAbsent(I),
     DoNotRepeat,
     OriginDistance {
         minimum: Option<u16>,
@@ -243,7 +259,7 @@ pub enum EnemyPredicate {
     TargetAttacking,
 }
 
-impl Default for EnemyRequirements {
+impl<I> Default for EnemyRequirements<I> {
     fn default() -> Self {
         Self {
             difficulty: 0..=2,
@@ -258,8 +274,18 @@ impl Default for EnemyRequirements {
         }
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TargetPolicy {
     Nearest,
@@ -312,7 +338,7 @@ impl TryFrom<u8> for TargetPolicy {
 }
 
 /// Decoded action data, independent of an enemy's catalogue identity.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyExecution<A = EnemyAttack> {
     Attack(A),
@@ -321,14 +347,16 @@ pub enum EnemyExecution<A = EnemyAttack> {
     LeaveArena,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum SpellSlot {
     Primary,
     Secondary,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(bound(deserialize = "E: Deserialize<'de>"))]
 pub struct EnemyAttack<E = EnemyEvent> {
     /// Elapsed gameplay ticks, including animation blend holds.
@@ -351,7 +379,7 @@ pub struct EnemyAttack<E = EnemyEvent> {
 }
 
 /// The retreat selected after this enemy's attack makes contact.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct EnemyContactRecovery {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pose: Option<ActionPose>,
@@ -364,10 +392,12 @@ pub struct EnemyContactRecovery {
     pub expressions: [u8; 4],
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct ActionPose {
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(bound = "M: crate::battle_motion::Label")]
+#[derive(symphonia_script::TryMap)]
+pub struct ActionPose<M = u16> {
     #[serde(with = "crate::battle_motion")]
-    pub clip: u16,
+    pub clip: M,
     /// Positions in the decoded clip's frame units.
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub start: f32,
@@ -381,7 +411,7 @@ pub struct ActionPose {
     pub repeat: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ContactAttachments {
     Groups(Vec<u8>),
@@ -389,7 +419,15 @@ pub enum ContactAttachments {
     BodyCenter {},
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
 pub struct MeleeContact<H = ActionHit> {
     pub duration: u16,
     #[serde(flatten)]
@@ -400,7 +438,7 @@ pub struct MeleeContact<H = ActionHit> {
     pub hit: H,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyEvent {
     Effect(u16),
@@ -528,12 +566,63 @@ pub enum EnemyEvent {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ActionHit {
+impl EnemyExecution {
+    pub fn events(&self) -> &[(u16, EnemyEvent)] {
+        match self {
+            Self::Attack(attack) | Self::Physical { attack, .. } => &attack.events,
+            Self::Spell(_) | Self::LeaveArena => &[],
+        }
+    }
+    /// Native dependencies remain explicit until the selected audio catalogue binds them.
+    pub fn sounds(&self) -> std::collections::BTreeSet<crate::battle_voice::Sound> {
+        use crate::battle_voice::Sound;
+        let mut sounds = std::collections::BTreeSet::new();
+        if let Self::Attack(attack) | Self::Physical { attack, .. } = self {
+            sounds.extend(
+                attack
+                    .contact_recovery
+                    .as_ref()
+                    .and_then(|recovery| recovery.voice),
+            );
+        }
+        for (_, event) in self.events() {
+            let hit = match event {
+                EnemyEvent::Contact(contact) | EnemyEvent::ContinueContact(contact) => {
+                    Some(&contact.hit)
+                }
+                EnemyEvent::Projectile { hit, .. } | EnemyEvent::GroundProjectiles { hit, .. } => {
+                    Some(hit)
+                }
+                _ => None,
+            };
+            sounds.extend(hit.and_then(|hit| hit.sound).map(Sound::Cue));
+            match event {
+                EnemyEvent::Sound(id) => {
+                    sounds.insert(Sound::Cue(*id));
+                }
+                EnemyEvent::Voice { sound, .. } => sounds.extend(sound),
+                EnemyEvent::Projectile {
+                    feedback: Some(feedback),
+                    ..
+                } if feedback.sound != 0 => {
+                    sounds.insert(Sound::Cue(feedback.sound));
+                }
+                _ => {}
+            }
+        }
+        sounds
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(bound(deserialize = "E: Deserialize<'de>, S: Deserialize<'de>"))]
+pub struct ActionHit<E = u16, S = u16> {
     pub kind: crate::battle_projectile::DamageKind,
     /// Additional contact program in the attacking enemy's effect bank.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub effect: Option<u16>,
+    pub effect: Option<E>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub effect_on_guard: bool,
     /// Omit the default blocking sound while retaining the authored contact cue.
@@ -542,7 +631,7 @@ pub struct ActionHit {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub capture: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub sound: Option<u16>,
+    pub sound: Option<S>,
     pub power: Power,
     #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
     pub element: HitElement,
@@ -629,9 +718,12 @@ fn ordinary_cooldown(value: &u8) -> bool {
     *value == cooldown()
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(bound(deserialize = "E: Deserialize<'de>"))]
-pub struct EnemyAction<E = EnemyExecution> {
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(bound(deserialize = "E: Deserialize<'de>, A: Deserialize<'de>, I: Deserialize<'de>"))]
+#[derive(symphonia_script::TryMap)]
+pub struct EnemyAction<E = EnemyExecution, A = crate::battle_voice::Sound, I = u16> {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub physical_arte: bool,
     pub weight: u8,
     /// Saved story flag required when the encounter begins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -643,8 +735,8 @@ pub struct EnemyAction<E = EnemyExecution> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast_armor: Option<u8>,
     #[serde(default)]
-    #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub voices: EnemyActionVoices,
+    #[serde(skip_serializing_if = "EnemyActionVoices::is_empty")]
+    pub voices: EnemyActionVoices<A>,
     /// A follow-up selects from the next numbered group.
     #[serde(default)]
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
@@ -657,7 +749,7 @@ pub struct EnemyAction<E = EnemyExecution> {
     pub target_policy: Option<TargetPolicy>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub target_allies: bool,
-    pub requirements: EnemyRequirements,
+    pub requirements: EnemyRequirements<I>,
     #[serde(
         default = "crate::defaults::enabled",
         skip_serializing_if = "crate::defaults::is_enabled"
@@ -681,45 +773,47 @@ pub struct EnemyAction<E = EnemyExecution> {
     pub unsupported_reason: Option<String>,
 }
 
-impl<E> EnemyAction<E> {
+impl<E, A, I> EnemyAction<E, A, I> {
     pub fn try_map_execution<T, Error>(
         self,
         f: impl FnOnce(E) -> Result<T, Error>,
-    ) -> Result<EnemyAction<T>, Error> {
-        Ok(EnemyAction {
-            weight: self.weight,
-            required_flag: self.required_flag,
-            cast_ticks: self.cast_ticks,
-            cast_armor: self.cast_armor,
-            voices: self.voices,
-            chain_group: self.chain_group,
-            followup_chance: self.followup_chance,
-            target_policy: self.target_policy,
-            target_allies: self.target_allies,
-            requirements: self.requirements,
-            return_to_formation: self.return_to_formation,
-            run_return: self.run_return,
-            approach: self.approach,
-            range: self.range,
-            approach_range: self.approach_range,
-            approach_minimum: self.approach_minimum,
-            guard_chance: self.guard_chance,
-            tp: self.tp,
-            execution: self.execution.map(f).transpose()?,
-            unsupported_reason: self.unsupported_reason,
-        })
+    ) -> Result<EnemyAction<T, A, I>, Error> {
+        self.try_map(f, Ok, Ok)
     }
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct EnemyActionVoices {
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+    symphonia_script::TryMap,
+)]
+pub struct EnemyActionVoices<A = crate::battle_voice::Sound> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub begin: Option<crate::battle_voice::Sound>,
+    pub begin: Option<A>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub release: Option<crate::battle_voice::Sound>,
+    pub release: Option<A>,
+}
+impl<A> Default for EnemyActionVoices<A> {
+    fn default() -> Self {
+        Self {
+            begin: None,
+            release: None,
+        }
+    }
+}
+impl<A> EnemyActionVoices<A> {
+    pub fn is_empty(&self) -> bool {
+        self.begin.is_none() && self.release.is_none()
+    }
 }
 
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum EnemyApproach {
     #[default]
@@ -733,7 +827,17 @@ pub enum EnemyApproach {
     },
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum HitElement {
     #[default]
@@ -742,7 +846,17 @@ pub enum HitElement {
     Element(Element),
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Power {
     #[default]
@@ -755,7 +869,9 @@ pub enum Power {
 
 pub use crate::battle_conditions::Condition;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 pub struct HitCondition {
     pub condition: Condition,
     pub chance: u8,

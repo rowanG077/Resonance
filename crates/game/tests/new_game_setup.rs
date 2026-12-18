@@ -1,31 +1,66 @@
 //! Original setup scenario; all retail dependencies remain in ignored cooked assets.
 mod common;
-use common::{asset_root, cooked};
-use resonance_content::{field::FieldAssets, session::SessionData};
+use resonance_content::session::SessionData;
 use resonance_events::{
-    Actor, EventRuntime, GameWorld, ResourceLibrary, camera::CameraRig, dialogue::ChoiceExit,
-    party::Party,
+    Actor, EventRuntime, GameWorld, camera::CameraRig, dialogue::ChoiceExit, party::Party,
 };
-use std::{fs, sync::Arc};
-use symphonia_script::Program;
+use std::sync::Arc;
 use symphonia_script_vm::Memory;
 
 #[test]
 #[ignore = "requires locally cooked fields; no devices"]
 fn field_entry_has_a_pose_before_the_first_update() {
     use resonance_events::animation::slot;
-    use resonance_game::field::{FieldEntry, FieldSession};
-
+    use resonance_game::field::{FieldEntry, FieldSession, PreparedProgram};
     for map in [7, 332, 481] {
-        let assets: FieldAssets = common::field(map);
-        let script = fs::read(asset_root().join(&assets.script)).unwrap();
-        for idle_animation in [None, Some(slot::WALK)] {
-            let session = FieldSession::enter(
-                &script,
-                vec![],
+        let key = common::original(map);
+        let files = common::scene_files(&key);
+        let assets = files.field(&key).unwrap();
+        let data = Arc::new(SessionData::load(&files).unwrap());
+        let party = Party::new(&data, Default::default()).unwrap();
+        let leader = party.member(party.field_leader.as_ref().unwrap()).unwrap();
+        let costume = files
+            .catalogue::<resonance_content::costumes::Entry>()
+            .unwrap()
+            .get(&leader.costume)
+            .unwrap();
+        let model = files
+            .catalogue::<resonance_content::field::document::Model>()
+            .unwrap()
+            .resolve(costume.field.as_ref().unwrap())
+            .unwrap() as u32;
+        let walk = assets
+            .actors
+            .iter()
+            .find(|actor| actor.resource == model)
+            .unwrap()
+            .parts[0]
+            .clips
+            .iter()
+            .find(|clip| clip.resource_slot == slot::WALK && clip.animation_resource.is_none())
+            .unwrap();
+        let selected = resonance_content::field::ServiceMotionBinding {
+            motion: walk.motion.clone(),
+            slot: walk.resource_slot,
+        };
+        let program = PreparedProgram::new(
+            (*resonance_content::scenario::program(&files, &assets.script).unwrap()).clone(),
+        );
+        for idle_animation in [None, Some(selected)] {
+            let expected = idle_animation
+                .as_ref()
+                .map_or(slot::IDLE, |binding| binding.slot);
+            let session = FieldSession::enter_prepared(
+                &program,
                 &assets,
                 FieldEntry {
                     idle_animation,
+                    data: Some(data.clone()),
+                    menu_files: files.clone(),
+                    persistent: resonance_events::PersistentState {
+                        party: Some(party.clone()),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
             )
@@ -33,8 +68,8 @@ fn field_entry_has_a_pose_before_the_first_update() {
             let world = &session.events.world;
             let actor = &world.actors[&world.controlled_actor];
             let animation = actor.animation.as_ref().expect("entry pose is missing");
-            assert_eq!(animation.resource, actor.resource);
-            assert_eq!(animation.slot, idle_animation.unwrap_or(slot::IDLE));
+            assert_eq!(Some(animation.resource), actor.resource);
+            assert_eq!(animation.slot, expected);
             assert_eq!(animation.blend_weight(world.tick), 1.);
         }
     }
@@ -46,11 +81,14 @@ fn field_entry_binds_only_the_implicit_camera_to_the_restored_player() {
     use resonance_events::{PersistentState, camera::EntryCamera};
     use resonance_game::field::{FieldEntry, FieldSession};
 
-    let assets: FieldAssets = common::field(332);
+    let files = common::scene_files(&common::original(332));
+    let assets = files.field(&common::original(332)).unwrap();
     let data = Arc::new(common::session());
     let mut party = Party::new(&data, Default::default()).unwrap();
-    party.formation = vec![2, 1, 3];
-    party.field_leader = 2;
+    party.formation = [1, 0, 2]
+        .map(|i: usize| party.members[i].character.clone())
+        .to_vec();
+    party.field_leader = Some(party.formation[0].clone());
     let script = [4u16, 0, 0, 0, 0x20ff]
         .into_iter()
         .flat_map(u16::to_be_bytes)
@@ -58,7 +96,6 @@ fn field_entry_binds_only_the_implicit_camera_to_the_restored_player() {
     for target in [resonance_events::CONTROLLED_ACTOR, 1, 20, 2] {
         let field = FieldSession::enter(
             &script,
-            vec![],
             &assets,
             FieldEntry {
                 persistent: PersistentState {
@@ -66,7 +103,10 @@ fn field_entry_binds_only_the_implicit_camera_to_the_restored_player() {
                     ..Default::default()
                 },
                 data: Some(data.clone()),
-                camera: Some(EntryCamera::following(target)),
+                camera: Some(resonance_game::field::CameraEntry::Entrance(
+                    EntryCamera::following(target),
+                )),
+                menu_files: files.clone(),
                 position: [100., 200., 300.],
                 ..Default::default()
             },
@@ -90,22 +130,32 @@ fn field_entry_binds_only_the_implicit_camera_to_the_restored_player() {
 #[test]
 #[ignore = "requires locally cooked GQSEAF setup scenario/session data; no devices"]
 fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
-    let root = asset_root();
-    let assets: FieldAssets = common::field(5);
+    let library = common::library();
+    let field = common::original(5);
+    let classroom = common::original(340);
+    let files = common::scene_files(&field);
+    let assets = files.field(&field).unwrap();
     assets.validate().unwrap();
-    let data: SessionData = common::session();
-    let data = Arc::new(data);
-    let program = Arc::new(Program::decode(&fs::read(root.join(&assets.script)).unwrap()).unwrap());
-    let resources = Arc::new(ResourceLibrary {
-        messages: assets.messages.as_deref().map(cooked).unwrap_or_default(),
-        session_data: Some(data.clone()),
-        fields: [340].into(),
-        ..Default::default()
-    });
+    let data = Arc::new(SessionData::load(&files).unwrap());
+    let program = resonance_content::scenario::program(&files, &assets.script).unwrap();
+    let mut resources = resonance_game::field::prepare_resource(&assets, &files).unwrap();
+    resources.session_data = Some(data.clone());
+    resources.fields = library
+        .catalogue()
+        .unwrap()
+        .select([classroom.clone()])
+        .unwrap();
+    let resources = Arc::new(resources);
+    let character = common::original::<resonance_content::characters::Entry>;
+    let item = common::original::<resonance_content::items::Entry>;
+    let arte = common::original::<resonance_content::arte::document::Entry>;
     for change_settings in [false, true] {
         let mut world = GameWorld::default();
         world.controlled_actor = 1;
-        world.actors.insert(1, Actor::new(1, [0.; 3]));
+        let mut actor = Actor::new(1, [0.; 3]);
+        actor.character = Some(character(1));
+        actor.party_member = true;
+        world.actors.insert(1, actor);
         world.field_camera = Some(CameraRig::default());
         world.party = Some(Party::new(&data, Default::default()).unwrap());
         let mut events =
@@ -146,21 +196,32 @@ fn original_setup_initializes_party_and_both_settings_routes_reach_classroom() {
             .field_transition
             .as_ref()
             .expect("setup did not request the classroom");
-        assert_eq!(transition.map, 340);
+        assert_eq!(transition.map, classroom);
         assert_eq!(transition.position, [-719., -371., 0.]);
         assert_eq!(transition.heading, 0.);
         let party = events.world.party.as_ref().unwrap();
         assert_eq!(party.gald, 500);
         assert_eq!(
-            party.members.iter().map(|m| m.level).collect::<Vec<_>>(),
+            (1..=9)
+                .map(|id| party.member(&character(id)).unwrap().level)
+                .collect::<Vec<_>>(),
             [3, 1, 2, 7, 1, 1, 1, 1, 4]
         );
-        assert_eq!(party.items.get(&1), Some(&3));
-        assert_eq!(party.items.get(&3), Some(&1));
-        assert_eq!(party.items.get(&11), Some(&1));
-        assert_eq!(party.items.get(&121), Some(&3));
-        assert_eq!(party.members[0].equipment[0], 135);
-        assert!(party.members[8].techniques.contains(&34));
+        assert_eq!(party.items.get(&item(1)), Some(&3));
+        assert_eq!(party.items.get(&item(3)), Some(&1));
+        assert_eq!(party.items.get(&item(11)), Some(&1));
+        assert_eq!(party.items.get(&item(121)), Some(&3));
+        assert_eq!(
+            party.member(&character(1)).unwrap().equipment[0].as_ref(),
+            Some(&item(135))
+        );
+        assert!(
+            party
+                .member(&character(9))
+                .unwrap()
+                .techniques
+                .contains(&arte(34))
+        );
         assert_eq!(party.settings.preferences.rumble, !change_settings);
         assert_eq!(party.settings.preferences.stereo, !change_settings);
         assert_eq!(

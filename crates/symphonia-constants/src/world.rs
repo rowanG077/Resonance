@@ -125,6 +125,8 @@ ids! {
         LatheonGorge = 279,
         TowerOfSalvation280 = 280,
         UnknownId281 = 281,
+        /// Niflheim field 0524 uses location 282 in its phase record (0x801E7186).
+        /// The overworld table leaves this slot disabled with the caption "#".
         Niflheim = 282,
         GaoracchiaForest283 = 283,
         GaoracchiaForest284 = 284,
@@ -269,6 +271,7 @@ ids! {
 
 ids! {
     #[cfg_attr(feature = "serde", serde(rename_all = "snake_case"))]
+    #[index_base(0)]
     pub enum WorldId: u8 {
         Sylvarant = 0,
         TetheAlla = 1,

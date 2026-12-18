@@ -1,19 +1,17 @@
 //! Native Grade Shop and crafting tables directly into separate menu documents.
-use crate::{dol, text};
+use crate::{dol, output, text};
 use anyhow::{Context, Result, ensure};
 use resonance_content::{
     grade::{Benefit, Purchase, Shop},
-    library::Mappings,
     menu_data::{
         crafting::{
-            Labels,
-            document::{Document as Crafting, NamedRecipe, NamedVendor},
+            self, Labels, Recipe as NamedRecipe, Vendor as NamedVendor,
+            document::Document as Crafting,
         },
         document::unique_name,
     },
 };
-use std::{collections::BTreeMap, fs, path::Path};
-use symphonia_constants::ItemId;
+use std::{collections::BTreeMap, fs};
 
 const GRADE_OPTIONS: u32 = 0x8019d130;
 const GRADE_LABELS: u32 = 0x8019bdc4;
@@ -49,7 +47,7 @@ fn grade_shop(exe: &[u8]) -> Result<Shop> {
         "no",
     ]
     .into_iter()
-    .zip(dol::slice(exe, GRADE_LABELS, 24)?.chunks_exact(4))
+    .zip(dol::slice(exe, GRADE_LABELS, 24)?.as_chunks::<4>().0)
     .map(|(key, row)| Ok((key.to_owned(), text::string(exe, dol::u32(row, 0)?)?)))
     .collect::<Result<_>>()?;
     for (key, address) in [
@@ -62,7 +60,11 @@ fn grade_shop(exe: &[u8]) -> Result<Shop> {
     }
     let options = Benefit::ALL
         .into_iter()
-        .zip(dol::slice(exe, GRADE_OPTIONS, Benefit::ALL.len() * 12)?.chunks_exact(12))
+        .zip(
+            dol::slice(exe, GRADE_OPTIONS, Benefit::ALL.len() * 12)?
+                .as_chunks::<12>()
+                .0,
+        )
         .map(|(benefit, row)| {
             Ok(Purchase {
                 benefit,
@@ -78,14 +80,14 @@ fn grade_shop(exe: &[u8]) -> Result<Shop> {
     Ok(shop)
 }
 
-fn recipe(row: &[u8], items: &BTreeMap<u16, &str>) -> Result<Option<NamedRecipe>> {
+fn recipe(row: &[u8]) -> Result<Option<NamedRecipe>> {
     let result = u16::try_from(dol::u16(row, 2)? as i16)?;
     let mut ingredients = BTreeMap::<u16, u16>::new();
     let first = dol::u16(row, 0)? as i16;
     if first != 0 {
         ingredients.insert(u16::try_from(first)?, 1);
     }
-    for slot in row[4..].chunks_exact(4) {
+    for slot in row[4..].as_chunks::<4>().0 {
         let id = dol::u16(slot, 0)? as i16;
         if id == 0 {
             break;
@@ -100,22 +102,22 @@ fn recipe(row: &[u8], items: &BTreeMap<u16, &str>) -> Result<Option<NamedRecipe>
     if result == 0 && ingredients.is_empty() {
         return Ok(None);
     }
-    let name = |id| {
-        items
-            .get(&id)
-            .copied()
-            .with_context(|| format!("unnamed crafting item {id}"))
-    };
     Ok(Some(NamedRecipe {
-        result: name(result)?.into(),
+        result: crate::items::source_key(u32::from(result))?,
         ingredients: ingredients
             .into_iter()
-            .map(|(id, count)| Ok((name(id)?.into(), count)))
+            .map(|(id, count)| Ok((crate::items::source_key(u32::from(id))?, count)))
             .collect::<Result<_>>()?,
     }))
 }
 
-fn crafting(exe: &[u8]) -> Result<Crafting> {
+struct NativeCrafting {
+    document: Crafting,
+    recipes: BTreeMap<crafting::RecipeKey, NamedRecipe>,
+    vendors: BTreeMap<crafting::VendorKey, NamedVendor>,
+    bindings: resonance_content::resources::NativeBindings<NamedVendor>,
+}
+fn crafting(exe: &[u8]) -> Result<NativeCrafting> {
     let [
         heading,
         confirmation,
@@ -132,27 +134,35 @@ fn crafting(exe: &[u8]) -> Result<Crafting> {
         missing_materials,
         inventory_full,
     };
-    let items: BTreeMap<_, _> = ItemId::ALL
-        .iter()
-        .filter_map(|id| id.resource_name().map(|name| (id.raw(), name)))
-        .collect();
     let mut recipes = BTreeMap::new();
     let mut names = BTreeMap::new();
     for (id, row) in dol::slice(exe, RECIPES, 151 * 20)?
-        .chunks_exact(20)
+        .as_chunks::<20>()
+        .0
+        .iter()
         .enumerate()
     {
-        if let Some(recipe) = recipe(row, &items)? {
-            let name = unique_name(&recipe.result, &recipes);
-            recipes.insert(name.clone(), recipe);
-            names.insert(id, name);
+        if let Some(recipe) = recipe(row)? {
+            let name = unique_name(
+                recipe.result.as_str().strip_prefix("items/").unwrap(),
+                &recipes,
+            );
+            let key = crafting::RecipeKey::new(format!("crafting/recipes/{name}"))?;
+            recipes.insert(name, (key.clone(), recipe));
+            names.insert(id, key);
         }
     }
     let mut vendors = BTreeMap::new();
     let mut mappings = BTreeMap::new();
-    for (id, row) in dol::slice(exe, VENDORS, 22 * 48)?
-        .chunks_exact(48)
-        .enumerate()
+    for (id, row) in dol::slice(
+        exe,
+        VENDORS,
+        symphonia_constants::NATIVE_CRAFTING_VENDOR_COUNT * 48,
+    )?
+    .as_chunks::<48>()
+    .0
+    .iter()
+    .enumerate()
     {
         let pointer = dol::u32(row, 0)?;
         let name = if pointer == 0 {
@@ -170,48 +180,49 @@ fn crafting(exe: &[u8]) -> Result<Crafting> {
             count <= 20,
             "crafting vendor recipe count exceeds its slots"
         );
-        let offered = row[6..6 + count * 2]
-            .chunks_exact(2)
-            .map(|slot| {
-                let recipe = u16::try_from(dol::u16(slot, 0)? as i16)? as usize;
-                names
-                    .get(&recipe)
-                    .cloned()
-                    .context("vendor requests an empty recipe")
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let key = unique_name(&name, &vendors);
+        let mut offered = BTreeMap::new();
+        for (order, slot) in row[6..6 + count * 2].as_chunks::<2>().0.iter().enumerate() {
+            let id = usize::from(dol::u16(slot, 0)?);
+            let recipe = names.get(&id).context("vendor requests an empty recipe")?;
+            // Azure Waves lists Masamune twice. Keep one offer at its last slot.
+            offered.insert(recipe.clone(), order as i32);
+        }
+        let owner = unique_name(&name, &vendors);
+        let key = crafting::VendorKey::new(format!("crafting/vendors/{owner}"))?;
         vendors.insert(
-            key.clone(),
-            NamedVendor {
-                name,
-                recipes: offered,
-            },
+            owner,
+            (
+                key.clone(),
+                NamedVendor {
+                    name,
+                    recipes: offered,
+                },
+            ),
         );
         mappings.insert(id as u32, key);
     }
-    Ok(Crafting {
-        mappings: Mappings::new(mappings)?,
-        vendors,
-        recipes,
-        labels,
+    Ok(NativeCrafting {
+        document: Crafting { labels },
+        recipes: recipes.into_values().collect(),
+        vendors: vendors.into_values().collect(),
+        bindings: resonance_content::resources::NativeBindings::new(mappings)?,
     })
 }
 
-pub fn cook_menu_catalogues(extracted: &Path, library: &Path) -> Result<()> {
-    let grade_path = library.join("game/menu/grade-shop.json");
-    let crafting_path = library.join("game/menu/crafting.json");
+pub fn cook(destination: &crate::Destination) -> Result<()> {
+    let extracted = destination.extraction()?;
     let exe = fs::read(extracted.join("disc1/sys/main.dol"))?;
     let grade = grade_shop(&exe)?;
     let crafting = crafting(&exe)?;
-    for (path, data) in [
-        (grade_path, resonance_asset_writer::json::encode(&grade)?),
-        (
-            crafting_path,
-            resonance_asset_writer::json::encode(&crafting)?,
-        ),
-    ] {
-        crate::output::write(&path, &data)?;
-    }
-    Ok(())
+    output::Publication::default()
+        .family(crafting.recipes)?
+        .family(crafting.vendors)?
+        .write(
+            destination,
+            [
+                output::json_file("bindings/crafting-vendors.jsonc", &crafting.bindings)?,
+                output::json_file("game/menu/grade-shop.jsonc", &grade)?,
+                output::json_file("game/menu/crafting.jsonc", &crafting.document)?,
+            ],
+        )
 }

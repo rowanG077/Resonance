@@ -1,10 +1,7 @@
 use super::{opening_options, opening_setup};
 use anyhow::{Context, Result, ensure};
 use resonance_battle::Cue;
-use resonance_battle::TechniqueId;
-use resonance_content::menu_data::MenuData;
 use resonance_events::{battle::DefeatPolicy, party::Party};
-use std::sync::Arc;
 
 /// A saved EX29 gem/skill row must retain Fire Ball's spell-charge definition
 /// even when the spell is dormant. The real learning owner activates the
@@ -23,68 +20,56 @@ fn cooked_dormant_ex29_fire_ball_acquires_and_stores_with_prepared_charge() -> R
 fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     use resonance_battle::{BattleInput, ControlInput, Element};
 
-    let root = super::common::asset_root();
-
-    let retained = resonance_content::preparation::capture(
-        &resonance_content::library::Library::open(&root, &[])?,
-        &[],
-        || false,
-        resonance_content::diagnostics::Diagnostics::new(true),
-    )?;
-    let menus: MenuData = resonance_content::menu_data::MenuData::load(&retained)?;
-    let mut data: resonance_content::session::SessionData =
-        resonance_content::session::SessionData::load(&retained)?;
-    data.rules = Some(Arc::new(menus.clone()));
+    let (retained, data, menus) = super::installed_session()?;
     let mut party = Party::new(&data, Default::default()).map_err(anyhow::Error::msg)?;
-    party.formation = vec![character];
-    party.field_leader = character;
+    let owner =
+        super::native_key::<resonance_content::characters::Entry>(&retained, u32::from(character))?;
+    let arte = super::native_key::<resonance_content::arte::document::Entry>(
+        &retained,
+        u32::from(catalogue),
+    )?;
+    let catalogue_id = super::technique_id(&retained, catalogue)?;
+    party.formation = vec![owner.clone()];
+    party.field_leader = Some(owner.clone());
     // Party defaults slot0 to SemiAuto; this fixture explicitly exercises the
     // Manual fresh-Attack store route.
     party.settings.battle_controls[0] = 0;
     party.items.clear();
     for member in &mut party.members {
-        member.assist_shortcuts = [None; 2];
+        member.assist_shortcuts = Default::default();
     }
-    let member_index = usize::from(character - 1);
+    let member_index = party.member_index(&owner).map_err(anyhow::Error::msg)?;
     let member = &mut party.members[member_index];
     member.ex_gems = [0, 0, 0, 4];
-    member.ex_skills = [0, 0, 0, 29];
+    member.ex_skills = [
+        None,
+        None,
+        None,
+        Some(super::native_key::<resonance_content::ex_skills::Skill>(
+            &retained, 29,
+        )?),
+    ];
     member.techniques.clear();
     member.disabled_techniques.clear();
-    member.shortcuts = [0; 4];
+    member.shortcuts = Default::default();
     party.validate(&data)?;
 
-    let (assets, prepared) = {
-        let mut snapshot = (&retained)
-            .library()
-            .context("named library is required")?
-            .snapshot();
-        let catalogue = resonance_content::battle_audio::document::Catalogue::capture(
-            &mut snapshot,
-            &(|| false),
-        )?;
-        let inputs = resonance_game::battle::encounter::Assets::capture(
-            &mut snapshot,
-            &menus,
-            &data,
-            &party,
-            opening_setup(1, DefeatPolicy::GameOver),
-            (&retained).diagnostics().clone(),
-            &(|| false),
-        )?;
-        let (assets, prepared, _) =
-            inputs.prepare_named(&menus, opening_options(0x2345), &catalogue)?;
-        Ok::<_, anyhow::Error>((assets, prepared))
-    }?;
-    let element = usize::from(assets.catalogue.definition(usize::from(catalogue))?.element);
-    assert_eq!(element, 3);
+    let (assets, prepared) = super::prepare_encounter(
+        &retained,
+        &menus,
+        &data,
+        &party,
+        opening_setup(&retained, 1, DefeatPolicy::GameOver)?,
+        opening_options(&retained, 0x2345)?,
+    )?;
+    assert_eq!(
+        assets.catalogue.definition(&arte)?.element,
+        Some(Element::Fire)
+    );
 
     let actor = prepared.results.actors[0].0;
     assert!(
-        prepared
-            .core
-            .technique_is_current(actor, TechniqueId(catalogue))
-            == Some(false),
+        prepared.core.technique_is_current(actor, catalogue_id) == Some(false),
         "Fire Ball must remain dormant until the live learning owner acquires it"
     );
 
@@ -111,7 +96,7 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
     );
     super::enter_battle(&mut active)?;
     assert_eq!(
-        active.technique_is_current(actor, TechniqueId(catalogue)),
+        active.technique_is_current(actor, catalogue_id),
         Some(false)
     );
     assert!(
@@ -122,25 +107,22 @@ fn stores_dormant_fire_ball(character: u8, catalogue: u16) -> Result<()> {
             .all(Option::is_none)
     );
     let random = active.random_state();
-    let action = active.record_technique_acquisition(actor, TechniqueId(catalogue))?;
+    let action = active.record_technique_acquisition(actor, catalogue_id)?;
     assert_eq!(active.random_state(), random);
-    assert_eq!(
-        active.technique_is_current(actor, TechniqueId(catalogue)),
-        Some(true)
-    );
+    assert_eq!(active.technique_is_current(actor, catalogue_id), Some(true));
     let shortcuts = active
         .shortcuts(actor)
         .context("prepared actor shortcuts after acquisition")?;
-    assert_eq!(shortcuts[0], Some(TechniqueId(catalogue)));
+    assert_eq!(shortcuts[0], Some(catalogue_id));
     let event = active
         .technique_acquisitions()
         .last()
         .context("acquisition event")?;
     ensure!(
-        (event.actor, event.catalogue, event.action) == (actor, TechniqueId(catalogue), action),
+        (event.actor, event.catalogue, event.action) == (actor, catalogue_id, action),
         "live acquisition published the wrong dormant action"
     );
-    assert!(!party.members[member_index].techniques.contains(&catalogue));
+    assert!(!party.members[member_index].techniques.contains(&arte));
     assert!(!active.is_diagnostic());
 
     // Entry setup already supplies a retained movement direction. Exercise

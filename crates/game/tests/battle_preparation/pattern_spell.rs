@@ -1,7 +1,7 @@
 //! Exercise cooked Ray through ordinary casting and the independent release lifecycle.
 #![cfg(feature = "test-support")]
 use super::*;
-use resonance_battle::{ActorId, ContactSource, Cue, TechniqueId};
+use resonance_battle::{ActorId, ContactSource, Cue};
 use resonance_events::party::Party;
 
 #[derive(Debug, PartialEq)]
@@ -15,11 +15,17 @@ struct Trace {
 fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
     let mut fixture = super::all_party_encounter::ColdEncounter::load()?;
     let mut party = Party::new(&fixture.session, Default::default())?;
-    party.formation = vec![4, 1];
-    party.field_leader = 4;
+    party.formation = [4, 1]
+        .map(|id| native_key::<resonance_content::characters::Entry>(&fixture.files, id))
+        .into_iter()
+        .collect::<Result<_>>()?;
+    party.field_leader = Some(party.formation[0].clone());
     party.settings.battle_controls = [1; 4];
-    party.members[3].base_stats[1] = 999;
-    party.members[3].tp = 999;
+    let index = party
+        .member_index(&party.formation[0])
+        .map_err(anyhow::Error::msg)?;
+    party.members[index].base_stats[1] = 999;
+    party.members[index].tp = 999;
     let (assets, prepared) = fixture.prepare(&party)?;
     let owner = prepared.results.actors[0].0;
     let mut battle = prepared.core;
@@ -31,7 +37,7 @@ fn run(cancel_before: bool, cancel_after: bool, miss: bool) -> Result<Trace> {
         let (tp, max_tp) = (row.tp, row.equipment.max_tp);
         battle.set_actor_vitals(id, 1_000_000, 1_000_000, tp, max_tp)?;
     }
-    let action = battle.record_technique_acquisition(owner, TechniqueId(114))?;
+    let action = battle.record_technique_acquisition(owner, technique_id(&fixture.files, 114)?)?;
     let target = battle.target(owner).context("Ray target missing")?;
     let cost = battle
         .technique_tp_cost(owner, action)

@@ -37,11 +37,12 @@ fn names_survive_reordering_edits_and_unused_prototypes() -> Result<()> {
 }
 
 #[test]
-fn array_templates_and_numeric_references_are_rejected() {
+fn malformed_effect_metadata_is_rejected() {
     for value in [
         json!({"templates":[]}),
         json!({"templates":{"":{"kind":"unsupported","reason":"empty"}}}),
         json!({"templates":{"spark":{"kind":"unsupported","reason":"test"}},"programs":[[{"kind":"spawn","particle":0}]]}),
+        json!({"artwork":{"models":{"1":"invalid model metadata"}}}),
     ] {
         assert!(serde_json::from_value::<Definition>(value).is_err());
     }

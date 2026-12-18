@@ -4,7 +4,10 @@ use resonance_game::authored::{Entry, PreparedEvent, Resources};
 use std::{collections::BTreeMap, sync::Arc};
 use symphonia_script::Program;
 use symphonia_script_compiler::AssetReference;
-use symphonia_script_tools::PreparationCache;
+use symphonia_script_vm::NativeValue;
+
+#[path = "common/menu_fixture.rs"]
+pub mod label_source;
 
 struct Available;
 impl Resources for Available {
@@ -53,14 +56,12 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
         task: "run",
         arguments: &[],
     };
-    let mut cache = PreparationCache::default();
-    let prepared = PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).unwrap();
+    let prepared = PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
     let mut events = runtime();
     prepared.start(&mut events).unwrap();
     events.step().unwrap();
     sources.insert("field::example".into(), original.replace("41", "42"));
-    let replacement =
-        PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).unwrap();
+    let replacement = PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
     events.step().unwrap();
     events.step().unwrap();
     assert!(events.world.event_flags.contains(&41));
@@ -72,7 +73,7 @@ fn prepare_edit_and_activate_use_immutable_programs_without_recooking() {
     assert!(events.world.event_flags.contains(&42));
     assert!(events.player_has_control());
     sources.insert("field::example".into(), "broken edit".into());
-    assert!(PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).is_err());
+    assert!(PreparedEvent::prepare(&sources, entry(), &mut Available).is_err());
     assert!(events.player_has_control());
 }
 
@@ -82,21 +83,24 @@ fn invalid_entry_or_missing_message_glyph_blocks_preparation() {
         "notice".into(),
         "script field; use game::field; pub task run() { await field::notice(\"Café\"); }".into(),
     )]);
-    let mut cache = PreparationCache::default();
     let entry = |task, arguments| Entry {
         module: "notice",
         task,
         arguments,
     };
-    for bad in [entry("missing", &[]), entry("run", &[1]), entry("run", &[])] {
-        assert!(PreparedEvent::prepare(&mut cache, &sources, bad, &mut Available).is_err());
+    for bad in [
+        entry("missing", &[]),
+        entry("run", &[NativeValue::Scalar(1)]),
+        entry("run", &[]),
+    ] {
+        assert!(PreparedEvent::prepare(&sources, bad, &mut Available).is_err());
     }
     for kind in ["model", "library"] {
         let sources = BTreeMap::from([(
             "notice".into(),
             format!("script {kind}; pub task run() {{}}"),
         )]);
-        let error = PreparedEvent::prepare(&mut cache, &sources, entry("run", &[]), &mut Available)
+        let error = PreparedEvent::prepare(&sources, entry("run", &[]), &mut Available)
             .err()
             .unwrap();
         assert_eq!(error.to_string(), "event entry must declare script field");
@@ -105,7 +109,6 @@ fn invalid_entry_or_missing_message_glyph_blocks_preparation() {
 
 #[test]
 fn external_entry_arguments_are_validated_before_activation() {
-    let mut cache = PreparationCache::default();
     for (ty, valid, invalid) in [
         ("bool", 1, 2),
         ("ticks", 0, -1),
@@ -120,10 +123,10 @@ fn external_entry_arguments_are_validated_before_activation() {
             task: "run",
             arguments,
         };
-        let valid = [valid];
-        let invalid = [invalid];
-        PreparedEvent::prepare(&mut cache, &sources, entry(&valid), &mut Available).unwrap();
-        let error = PreparedEvent::prepare(&mut cache, &sources, entry(&invalid), &mut Available)
+        let valid = [NativeValue::Scalar(valid)];
+        let invalid = [NativeValue::Scalar(invalid)];
+        PreparedEvent::prepare(&sources, entry(&valid), &mut Available).unwrap();
+        let error = PreparedEvent::prepare(&sources, entry(&invalid), &mut Available)
             .err()
             .unwrap();
         assert!(
@@ -136,74 +139,91 @@ fn external_entry_arguments_are_validated_before_activation() {
 
 #[test]
 fn message_preparation_checks_literals_and_typed_label_banks() {
-    let mut cache = PreparationCache::default();
+    struct Labels(resonance_content::library::Library);
+    impl Resources for Labels {
+        fn asset(&mut self, reference: &AssetReference) -> Result<()> {
+            self.0.asset_reference(&reference.kind, &reference.path)?;
+            Ok(())
+        }
+        fn message(&mut self, text: &str) -> Result<()> {
+            Available.message(text)
+        }
+        fn substitution(&mut self, ty: symphonia_script::authored::Type) -> Result<()> {
+            Available.substitution(ty)
+        }
+    }
     let mut sources = BTreeMap::from([("message".into(), "script field; use game::field; message count(value:i32) = \"Count: {value}\"; pub task run() { await field::notice(count(-2)); }".into())]);
     let entry = || Entry {
         module: "message",
         task: "run",
         arguments: &[],
     };
-    PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).unwrap();
-    sources.insert("message".into(), "script field; use game::field; use game::text; message found(value:text::Item) = \"Found: {value}\"; pub task run() { await field::notice(found(text::item(7))); }".into());
-    let error = PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available)
+    PreparedEvent::prepare(&sources, entry(), &mut Available).unwrap();
+    sources.insert("message".into(), "script field; use game::field; use game::text; use game::items; asset Item: items::Item = \"items/test-001\"; message found(value:text::Item) = \"Found: {value}\"; pub task run() { await field::notice(found(text::item(Item))); }".into());
+    let (_root, library) = label_source::library_with(|_| Ok(())).unwrap();
+    let error = PreparedEvent::prepare(&sources, entry(), &mut Labels(library))
         .err()
         .unwrap();
     assert_eq!(error.to_string(), "label glyphs are unavailable");
     sources.insert("message".into(), "script field; use game::field; message count(value:i32) = \"Café {value}\"; pub task run() { await field::notice(count(2)); }".into());
-    assert!(PreparedEvent::prepare(&mut cache, &sources, entry(), &mut Available).is_err());
+    assert!(PreparedEvent::prepare(&sources, entry(), &mut Available).is_err());
 }
 
 #[test]
 fn field_bindings_reload_edits_and_define_restore_timing() {
-    use resonance_game::{authored::FieldScripts, field::EntryKind};
+    use resonance_content::{
+        field::document,
+        library::{Library, Snapshot},
+        preparation,
+    };
+    use resonance_game::{authored::FieldEvent, field::EntryKind};
+    use serde_json::json;
     use std::fs;
-    struct Directory(std::path::PathBuf);
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
-        }
-    }
-    let root = Directory(
-        std::env::temp_dir().join(format!("resonance-field-scripts-{}", std::process::id())),
-    );
-    fs::create_dir(&root.0).unwrap();
-    fs::write(
-        root.0.join("fields.json"),
-        r#"{"340":{"module":"entry","task":"run"}}"#,
-    )
+    let field = document::Key::new("fields/test").unwrap();
+    let other_field = document::Key::new("fields/other").unwrap();
+    let source = "script field; use game::story; use std::flags; pub task run(value:i32) { story::set_flag(flags::First + value, true); }";
+    let standard = "script library; pub const First: i32 = 41; pub const Second: i32 = 42;";
+    let (root, library) = label_source::library_with(|root| {
+        let mut definition: serde_json::Value =
+            serde_json::from_slice(&fs::read(root.join(field.entry_path()))?)?;
+        label_source::write(root, &other_field.entry_path(), &definition)?;
+        definition["entry"] = json!({"module":"entry", "task":"run", "arguments":[0]});
+        label_source::write(root, &field.entry_path(), &definition)?;
+        fs::create_dir_all(root.join("scripts/std"))?;
+        fs::write(root.join("scripts/entry.sym"), source)?;
+        fs::write(root.join("scripts/std/flags.sym"), standard)?;
+        Ok(())
+    })
     .unwrap();
-    let standard = BTreeMap::from([(
-        "std::flags".into(),
-        "script library; pub const First: i32 = 41; pub const Second: i32 = 42;".into(),
-    )]);
-    let source = "script field; use game::story; use std::flags; pub task run() { story::set_flag(flags::First, true); }";
-    fs::write(root.0.join("entry.sym"), source).unwrap();
-    let mut scripts = FieldScripts::new(root.0.clone());
+    let prepare = |snapshot: &mut Snapshot, key: &document::Key| -> Result<Option<FieldEvent>> {
+        let definition = document::Definition::read(snapshot, key)?;
+        let Some(binding) = definition.entry else {
+            return Ok(None);
+        };
+        let sources = preparation::scripts(snapshot, &|| false)?;
+        FieldEvent::prepare(&binding, &sources, &mut Available).map(Some)
+    };
     assert!(
-        scripts
-            .prepare(330, &standard, &mut Available)
+        prepare(&mut library.snapshot(), &other_field)
             .unwrap()
             .is_none()
     );
-    let captured = scripts.capture().unwrap();
-    let original = scripts
-        .prepare_captured(340, &captured, &standard, &mut Available)
-        .unwrap()
-        .unwrap();
+    let mut captured = library.snapshot();
+    let original = prepare(&mut captured, &field).unwrap().unwrap();
     assert!(original.for_entry(EntryKind::Restore).is_none());
     let original = original.for_entry(EntryKind::Arrival).unwrap();
     let mut events = runtime();
     original.start(&mut events).unwrap();
-    fs::write(root.0.join("entry.sym"), source.replace("First", "Second")).unwrap();
     fs::write(
-        root.0.join("fields.json"),
-        r#"{"340":{"module":"entry","task":"run","on":"entry"}}"#,
+        root.path().join("scripts/entry.sym"),
+        source.replace("First", "Second"),
     )
     .unwrap();
-    let frozen = scripts
-        .prepare_captured(340, &captured, &standard, &mut Available)
-        .unwrap()
-        .unwrap();
+    let mut definition: serde_json::Value =
+        serde_json::from_slice(&fs::read(root.path().join(field.entry_path())).unwrap()).unwrap();
+    definition["entry"]["on"] = json!("entry");
+    label_source::write(root.path(), &field.entry_path(), &definition).unwrap();
+    let frozen = prepare(&mut captured, &field).unwrap().unwrap();
     assert!(frozen.for_entry(EntryKind::Restore).is_none());
     let mut frozen_events = runtime();
     frozen
@@ -214,48 +234,77 @@ fn field_bindings_reload_edits_and_define_restore_timing() {
     frozen_events.step().unwrap();
     assert!(frozen_events.world.event_flags.contains(&41));
     assert!(!frozen_events.world.event_flags.contains(&42));
-    let updated = scripts
-        .prepare(340, &standard, &mut Available)
-        .unwrap()
-        .unwrap()
-        .for_entry(EntryKind::Restore)
-        .unwrap();
+    let updated = prepare(
+        &mut Library::open(root.path(), &[]).unwrap().snapshot(),
+        &field,
+    )
+    .unwrap()
+    .unwrap()
+    .for_entry(EntryKind::Restore)
+    .unwrap();
     events.step().unwrap();
     assert!(events.world.event_flags.contains(&41));
     assert!(!events.world.event_flags.contains(&42));
     updated.start(&mut events).unwrap();
     events.step().unwrap();
     assert!(events.world.event_flags.contains(&42));
-    fs::create_dir(root.0.join("std")).unwrap();
-    let override_path = root.0.join("std/flags.sym");
-    fs::write(&override_path, [0xff, 0xfe]).unwrap();
-    let cooked = scripts
-        .prepare(340, &standard, &mut Available)
-        .unwrap()
-        .unwrap()
-        .for_entry(EntryKind::Restore)
-        .unwrap();
+
+    // Unselected files cannot shadow the canonical scripts/std namespace.
+    fs::create_dir(root.path().join("std")).unwrap();
+    fs::write(root.path().join("std/flags.sym"), [0xff, 0xfe]).unwrap();
+    let current = prepare(
+        &mut Library::open(root.path(), &[]).unwrap().snapshot(),
+        &field,
+    )
+    .unwrap()
+    .unwrap()
+    .for_entry(EntryKind::Restore)
+    .unwrap();
     let mut fresh = runtime();
-    cooked.start(&mut fresh).unwrap();
+    current.start(&mut fresh).unwrap();
     fresh.step().unwrap();
     assert!(fresh.world.event_flags.contains(&42));
-    fs::write(
-        &override_path,
-        "script library; pub const Second: i32 = 99;",
+    fs::remove_file(root.path().join("scripts/std/flags.sym")).unwrap();
+    let error = prepare(
+        &mut Library::open(root.path(), &[]).unwrap().snapshot(),
+        &field,
     )
+    .err()
     .unwrap();
-    let error = scripts
-        .prepare(340, &BTreeMap::<String, String>::new(), &mut Available)
-        .err()
-        .unwrap();
     assert!(format!("{error:#}").contains("std::flags"));
-    fs::remove_file(override_path).unwrap();
-    fs::write(root.0.join("entry.sym"), "invalid source").unwrap();
-    assert!(scripts.prepare(340, &standard, &mut Available).is_err());
-    fs::write(
-        root.0.join("fields.json"),
-        r#"{"340":{"module":"entry","task":"run","on":"silently_ignore_errors"}}"#,
-    )
-    .unwrap();
-    assert!(scripts.prepare(340, &standard, &mut Available).is_err());
+    fs::write(root.path().join("scripts/std/flags.sym"), standard).unwrap();
+    fs::write(root.path().join("scripts/entry.sym"), "invalid source").unwrap();
+    assert!(
+        prepare(
+            &mut Library::open(root.path(), &[]).unwrap().snapshot(),
+            &field
+        )
+        .is_err()
+    );
+    fs::write(root.path().join("scripts/entry.sym"), source).unwrap();
+    for (property, value) in [
+        ("on", json!("silently_ignore_errors")),
+        ("module", json!("::entry")),
+        ("task", json!("run::other")),
+    ] {
+        let mut invalid = definition.clone();
+        invalid["entry"][property] = value;
+        label_source::write(root.path(), &field.entry_path(), &invalid).unwrap();
+        assert!(Library::open(root.path(), &[]).is_err());
+    }
+    definition["entry"]["arguments"] =
+        json!([{"family":"item", "key":"items/missing-entry-argument"}]);
+    label_source::write(root.path(), &field.entry_path(), &definition).unwrap();
+    let error = Library::open(root.path(), &[]).err().unwrap();
+    assert!(format!("{error:#}").contains("missing-entry-argument"));
+    definition["entry"]["arguments"] = json!([{"family":"item", "key":label_source::item(1)}]);
+    label_source::write(root.path(), &field.entry_path(), &definition).unwrap();
+    // A present asset is still the wrong parameter type for run(value:i32).
+    assert!(
+        prepare(
+            &mut Library::open(root.path(), &[]).unwrap().snapshot(),
+            &field
+        )
+        .is_err()
+    );
 }

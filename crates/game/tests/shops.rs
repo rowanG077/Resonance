@@ -3,8 +3,7 @@
 mod action;
 mod common;
 use action::Action::{self, *};
-use resonance_content::{menu_data::MenuData, session::SessionData};
-use resonance_events::{EventRuntime, GameWorld, ResourceLibrary, party::Party};
+use resonance_events::{EventRuntime, party::Party};
 use resonance_game::{
     field::shop::{Choice, Focus, Shop},
     menu::Resources,
@@ -12,53 +11,11 @@ use resonance_game::{
 use std::sync::Arc;
 
 fn resources() -> Arc<Resources> {
-    let data: MenuData = common::menu();
-    let mut session: SessionData = common::session();
-    session.rules = Some(Arc::new(data.clone()));
-    Arc::new(Resources {
-        files: Arc::new(resonance_content::prepared::Files::default()),
-        session: Arc::new(session),
-        data: Arc::new(data),
-    })
+    common::menu_resources(common::gameplay(&common::library(), true).unwrap()).unwrap()
 }
 
 fn request(resources: &Arc<Resources>, selector: u16, party: Party) -> EventRuntime {
-    // The real merchant discards OpenMenu's result before continuing its event.
-    let main = [
-        0x0200, selector, 0, 0x3000, 0x4000, 0x2067, 0x3000, 0x0200, 511, 0, 0x3000, 0x4000,
-        0x2068, 0x20ff,
-    ];
-    let words: Vec<u16> = [10, 0, 0, 1, 0, 2, 0, 42, 0, main.len() as u16]
-        .into_iter()
-        .chain(main)
-        .chain([0x20ff])
-        .collect();
-    let program = symphonia_script::Program::decode(
-        &words
-            .into_iter()
-            .flat_map(u16::to_be_bytes)
-            .collect::<Vec<_>>(),
-    )
-    .unwrap();
-    let mut world = GameWorld::default();
-    world.party = Some(party);
-    let mut memory = symphonia_script_vm::Memory::default();
-    for address in [0x20, 0x24, 0x28] {
-        memory
-            .write(address, symphonia_script::Width::S32, 31)
-            .unwrap();
-    }
-    let events = EventRuntime::with_state(
-        Arc::new(program),
-        Arc::new(ResourceLibrary {
-            session_data: Some(resources.session.clone()),
-            menu_data: Some(resources.data.clone()),
-            ..Default::default()
-        }),
-        world,
-        memory,
-    )
-    .unwrap();
+    let events = common::merchant_request(resources, selector, party).unwrap();
     for address in [0x24, 0x28] {
         assert_eq!(
             events
@@ -89,11 +46,15 @@ fn assert_resumed(events: &mut EventRuntime) {
 fn open(resources: &Arc<Resources>, id: u8, party: Party) -> (EventRuntime, Shop) {
     let mut events = request(resources, u16::from(id), party);
     let request = events.world.menu_request.take().unwrap();
-    assert_eq!(request.target, resonance_events::menu::Target::Shop(id));
+    let key = common::original::<resonance_content::menu_data::world_map::Shop>(u32::from(id));
+    assert_eq!(
+        request.target,
+        resonance_events::menu::Target::Shop(key.clone())
+    );
     assert!(request.operation.is_pending());
     assert!(!events.world.event_flags.contains(&511));
     let mut shop = Shop::open(
-        id,
+        key,
         resources.clone(),
         events.world.party.as_mut().unwrap(),
         request.operation,
@@ -119,26 +80,33 @@ fn all_shop_stock_can_be_bought_and_sold_without_losing_native_continuation() {
     let resources = resources();
     assert_eq!(resources.data.world_map.shops.len(), 52);
     let mut stock_count = 0;
-    for (id, stock) in resources.data.world_map.shops.iter().enumerate() {
+    for (key, stock) in &resources.data.world_map.shops {
+        let id = resources
+            .files
+            .library()
+            .unwrap()
+            .document::<resonance_content::resources::NativeBindings<
+                resonance_content::menu_data::world_map::Shop,
+            >>("bindings/shops.jsonc")
+            .unwrap()
+            .original(key)
+            .unwrap();
+        let stock_items = stock.items();
         let mut party = Party::new(&resources.session, Default::default()).unwrap();
         party.gald = 99_999_999;
         let (mut events, mut shop) = open(&resources, id as u8, party);
         let party = events.world.party.as_mut().unwrap();
-        assert!(party.travel.visited_shops.contains(&(id as u8)));
+        assert!(party.travel.visited_shops.contains(key));
         press(&mut shop, party, Accept);
-        assert_eq!(
-            shop.rows.iter().map(|r| r.id).collect::<Vec<_>>(),
-            stock.items
-        );
-        let sale_total: u32 = stock
-            .items
+        assert!(shop.rows.iter().map(|row| &row.id).eq(&stock_items));
+        let sale_total: u32 = stock_items
             .iter()
-            .map(|&id| resources.data.items[usize::from(id)].price)
+            .map(|id| resources.data.items[id].price)
             .sum();
-        for row in 0..stock.items.len() {
+        for row in 0..stock_items.len() {
             assert_eq!(shop.row, row);
             press(&mut shop, party, Right);
-            if row + 1 < stock.items.len() {
+            if row + 1 < stock_items.len() {
                 press(&mut shop, party, Down);
             }
         }
@@ -161,12 +129,11 @@ fn all_shop_stock_can_be_bought_and_sold_without_losing_native_continuation() {
         assert_eq!(party.gald, 99_999_999 - sale_total * 2);
         assert_eq!(party.spent_gald, sale_total * 2);
         assert!(
-            stock
-                .items
+            stock_items
                 .iter()
                 .all(|id| party.items.get(id) == Some(&1) && party.found_items.contains(id))
         );
-        stock_count += stock.items.len();
+        stock_count += stock_items.len();
 
         press(&mut shop, party, Right);
         assert_eq!(shop.choice, Choice::Sell);
@@ -212,7 +179,14 @@ fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data()
             let (events, _) = open(&original, id, party);
             assert_eq!(
                 events.world.party.unwrap().travel.visited_shops,
-                group.iter().copied().collect()
+                group
+                    .iter()
+                    .map(
+                        |&id| common::original::<resonance_content::menu_data::world_map::Shop>(
+                            u32::from(id)
+                        )
+                    )
+                    .collect()
             );
         }
     }
@@ -222,7 +196,15 @@ fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data()
         files: original.files.clone(),
     };
     let mut data = (*changed.data).clone();
-    data.world_map.shop_visit_groups = vec![vec![1, 2, 3]];
+    for shop in data.world_map.shops.values_mut() {
+        shop.visits.clear();
+    }
+    let group: std::collections::BTreeSet<_> = [1, 2, 3]
+        .map(common::original::<resonance_content::menu_data::world_map::Shop>)
+        .into();
+    for key in &group {
+        data.world_map.shops.get_mut(key).unwrap().visits = group.clone();
+    }
     changed.data = Arc::new(data);
     let changed = Arc::new(changed);
     for id in [1, 2, 3, 17] {
@@ -230,9 +212,14 @@ fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data()
         let (events, _) = open(&changed, id, party);
         let party = events.world.party.unwrap();
         let expected = if id == 17 {
-            [17].into()
+            [common::original::<
+                resonance_content::menu_data::world_map::Shop,
+            >(17)]
+            .into()
         } else {
-            [1, 2, 3].into()
+            [1, 2, 3]
+                .map(common::original::<resonance_content::menu_data::world_map::Shop>)
+                .into()
         };
         assert_eq!(party.travel.visited_shops, expected);
         let saved = serde_json::to_vec(&party.travel).unwrap();
@@ -246,13 +233,31 @@ fn shop_visit_groups_follow_content_preserve_saved_ids_and_reject_invalid_data()
         files: changed.files.clone(),
     };
     let mut data = (*invalid.data).clone();
-    data.world_map.shop_visit_groups = vec![vec![1, 52]];
+    data.world_map
+        .shops
+        .get_mut(&common::original::<
+            resonance_content::menu_data::world_map::Shop,
+        >(1))
+        .unwrap()
+        .visits = [
+        common::original::<resonance_content::menu_data::world_map::Shop>(1),
+        resonance_content::menu_data::world_map::ShopKey::new("shops/missing").unwrap(),
+    ]
+    .into();
     invalid.data = Arc::new(data);
     let invalid = Arc::new(invalid);
     let party = Party::new(&invalid.session, Default::default()).unwrap();
     let mut events = request(&invalid, 1, party);
     let operation = events.world.menu_request.take().unwrap().operation;
-    assert!(Shop::open(1, invalid, events.world.party.as_mut().unwrap(), operation).is_err());
+    assert!(
+        Shop::open(
+            common::original::<resonance_content::menu_data::world_map::Shop>(1),
+            invalid,
+            events.world.party.as_mut().unwrap(),
+            operation
+        )
+        .is_err()
+    );
     assert!(events.world.party.unwrap().travel.visited_shops.is_empty());
 }
 
@@ -296,8 +301,8 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     assert_eq!((shop.row, shop.first), (6, 0));
     press(&mut shop, party, PageUp);
     assert_eq!((shop.row, shop.first), (0, 0));
-    let id = shop.rows[0].id;
-    let base = resources.data.items[usize::from(id)].price;
+    let item = shop.rows[0].id.clone();
+    let base = resources.data.items[&item].price;
     let price = base * 2;
     party.gald = price - 1;
     press(&mut shop, party, Accept);
@@ -317,9 +322,9 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
         "re-entering Buy discards the cancelled basket"
     );
     party.gald = 99_999_999;
-    let cap = resources.session.items[usize::from(id)].stack_limit;
+    let cap = resources.session.items[&item].stack_limit;
     party
-        .change_item(&resources.session, id, cap as i8 - 1)
+        .change_item(&resources.session, &item, i32::from(cap) - 1)
         .unwrap();
     press(&mut shop, party, Alternate);
     assert_eq!(
@@ -330,17 +335,20 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     press(&mut shop, party, Down);
     press(&mut shop, party, Accept);
     assert_eq!(
-        party.items[&id],
+        party.items[&item],
         cap - 1,
         "No leaves the inventory unchanged"
     );
     assert_eq!(shop.focus, Focus::Items);
-    party.formation.push(8);
-    party.members[7].ex_skills[0] = 50;
-    assert_eq!(shop.unit_price(id, party), base * 180 / 100);
+    let regal = common::original::<resonance_content::characters::Entry>(8);
+    party.formation.push(regal.clone());
+    let index = party.member_index(&regal).unwrap();
+    party.members[index].ex_skills[0] =
+        Some(common::original::<resonance_content::ex_skills::Skill>(50));
+    assert_eq!(shop.unit_price(&item, party), base * 180 / 100);
     party.formation.pop();
     assert_eq!(
-        shop.unit_price(id, party),
+        shop.unit_price(&item, party),
         price,
         "Personal requires Regal in formation"
     );
@@ -348,17 +356,26 @@ fn basket_limits_personal_discount_equipment_return_and_cancel_are_transactional
     press(&mut shop, party, Right);
     press(&mut shop, party, Accept);
     press(&mut shop, party, Accept);
-    party.formation.push(8);
+    party.members.rotate_right(1);
+    party.formation.push(regal);
     party.gald = 99_999_998;
-    assert_eq!(shop.unit_price(id, party), base * 110 / 100);
+    assert_eq!(shop.unit_price(&item, party), base * 110 / 100);
+    let mut expensive = (*resources.data).clone();
+    expensive.items.get_mut(&item).unwrap().price = u32::MAX;
+    shop.resources = Arc::new(Resources {
+        session: resources.session.clone(),
+        data: Arc::new(expensive),
+        files: resources.files.clone(),
+    });
     press(&mut shop, party, Alternate);
+    assert_eq!(shop.total(party), u32::MAX);
     press(&mut shop, party, Accept);
     press(&mut shop, party, Accept);
     assert_eq!(
         party.gald, 99_999_999,
         "sale proceeds saturate at the currency limit"
     );
-    assert!(!party.items.contains_key(&id));
+    assert!(!party.items.contains_key(&item));
     press(&mut shop, party, Cancel);
     press(&mut shop, party, Right);
     assert_eq!(shop.choice, Choice::Equip);
@@ -387,9 +404,16 @@ fn open_crafting(
     let request = events.world.menu_request.take().unwrap();
     assert_eq!(
         request.target,
-        resonance_events::menu::Target::Crafting(vendor)
+        resonance_events::menu::Target::Crafting(common::original::<
+            resonance_content::menu_data::crafting::Vendor,
+        >(u32::from(vendor)))
     );
-    let mut crafting = Crafting::open(vendor, resources.clone(), request.operation).unwrap();
+    let mut crafting = Crafting::open(
+        common::original::<resonance_content::menu_data::crafting::Vendor>(u32::from(vendor)),
+        resources.clone(),
+        request.operation,
+    )
+    .unwrap();
     for _ in 0..10 {
         crafting
             .step(Default::default(), events.world.party.as_mut().unwrap())
@@ -404,19 +428,13 @@ fn every_recipe_consumes_its_materials_without_charging_gald() {
     let resources = resources();
     let mut party = Party::new(&resources.session, Default::default()).unwrap();
     party.gald = 123;
-    for recipe in resources
-        .data
-        .crafting
-        .recipes
-        .iter()
-        .filter(|r| r.result != 0)
-    {
+    for recipe in resources.data.crafting.recipes.values() {
         party.items.clear();
-        for (&item, &count) in &recipe.ingredients {
-            party.items.insert(item, count.try_into().unwrap());
+        for (item, &count) in &recipe.ingredients {
+            party.items.insert(item.clone(), count.try_into().unwrap());
         }
         party.craft(&resources.session, recipe).unwrap();
-        assert_eq!(party.items, [(recipe.result, 1)].into());
+        assert_eq!(party.items, [(recipe.result.clone(), 1)].into());
         assert!(party.found_items.contains(&recipe.result));
         assert_eq!((party.gald, party.spent_gald), (123, 0));
     }
@@ -430,12 +448,12 @@ fn luin_crafting_checks_capacity_materials_and_confirmation() {
     let (mut events, mut crafting) = open_crafting(&resources, 5);
     let party = events.world.party.as_mut().unwrap();
     let recipe = crafting.selected().unwrap().clone();
-    let material = *recipe.ingredients.keys().next().unwrap();
-    let cap = resources.session.items[usize::from(recipe.result)].stack_limit;
-    for (&item, &count) in &recipe.ingredients {
-        party.items.insert(item, count.try_into().unwrap());
+    let material = recipe.ingredients.keys().next().unwrap().clone();
+    let cap = resources.session.items[&recipe.result].stack_limit;
+    for (item, &count) in &recipe.ingredients {
+        party.items.insert(item.clone(), count.try_into().unwrap());
     }
-    party.items.insert(recipe.result, cap);
+    party.items.insert(recipe.result.clone(), cap);
     crafting.step(Accept.into(), party).unwrap();
     assert_eq!(crafting.focus, Focus::InventoryFull);
     crafting.step(Accept.into(), party).unwrap();
@@ -446,7 +464,7 @@ fn luin_crafting_checks_capacity_materials_and_confirmation() {
     party.items = recipe
         .ingredients
         .iter()
-        .map(|(&item, &count)| (item, count.try_into().unwrap()))
+        .map(|(item, &count)| (item.clone(), count.try_into().unwrap()))
         .collect();
     let before = party.items.clone();
     crafting.step(Accept.into(), party).unwrap();

@@ -5,6 +5,7 @@ use super::test_support::{
 };
 #[cfg(feature = "test-support")]
 use super::test_support::{LoadedFixture, load_fixture, prepared_fixture_with_party};
+use super::test_support::{formation_keys, native_handle, native_key};
 use super::*;
 #[cfg(feature = "test-support")]
 use crate::battle::encounter::PrepareOptions;
@@ -62,7 +63,11 @@ fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
         super::test_support::prepared_fixture_with_party(&[1, 3], 2, &[], |party, _, menus| {
             let mut presets = menus.strategy_presets()?;
             presets[0].name = "Custom".into();
-            presets[0].members = [[2, 1, 6]; 9];
+            presets[0].members = party
+                .members
+                .iter()
+                .map(|member| (member.character.clone(), [2, 1, 6]))
+                .collect();
             party.strategy_presets = Some(presets);
             Ok(())
         })?;
@@ -76,11 +81,11 @@ fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
     assert_eq!(f.lifecycle.order_revision(), 1);
     assert_eq!(f.lifecycle.command_controller(), None);
     assert_eq!(f.candidate.active_order(), QuickOrder::UpperPreset);
-    let opening_choices = f.candidate.menus.strategy.presets[1];
-    for &(actor, character) in &f.candidate.setup.actors {
+    let opening_choices = &f.candidate.menus.strategy.presets[1];
+    for &(actor, ref character) in &f.candidate.setup.actors {
         assert_eq!(
             f.battle.companion_choices(actor),
-            Some(opening_choices[character.index()])
+            Some(opening_choices[character])
         );
     }
     assert!(!frame.combat_active);
@@ -135,11 +140,11 @@ fn quick_orders_apply_on_entry_and_after_the_combat_notice() -> Result<()> {
         },
     )?;
     assert_eq!(f.candidate.active_order(), QuickOrder::Cancel);
-    for &(actor, character) in &f.candidate.setup.actors {
-        let personal = f.field.members[character.index()].strategy;
+    for &(actor, ref character) in &f.candidate.setup.actors {
+        let personal = f.field.member(character).unwrap().strategy;
         assert_eq!(f.battle.companion_choices(actor).unwrap(), personal);
         assert_eq!(
-            f.candidate.party.members[character.index()].strategy,
+            f.candidate.party.member(character).unwrap().strategy,
             personal
         );
     }
@@ -258,7 +263,10 @@ fn edit_setting(f: &mut PreparedFixture, choice: u8) -> Result<()> {
     shared(f, Some(MenuAction::Confirm))?;
     Ok(())
 }
-pub(super) fn field_call(party: Party) -> Result<resonance_events::EventRuntime> {
+pub(super) fn field_call(
+    party: Party,
+    library: resonance_content::library::Library,
+) -> Result<resonance_events::EventRuntime> {
     use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
     use symphonia_script::{NativeCall, Program};
     let mut world = GameWorld::default();
@@ -282,7 +290,10 @@ pub(super) fn field_call(party: Party) -> Result<resonance_events::EventRuntime>
                 .flat_map(u16::to_be_bytes)
                 .collect::<Vec<_>>(),
         )?),
-        Arc::new(ResourceLibrary::default()),
+        Arc::new(ResourceLibrary {
+            library: Some(library),
+            ..Default::default()
+        }),
         world,
         Default::default(),
     )
@@ -299,7 +310,13 @@ fn shared_strategy_holds_real_item_and_chant_then_refreshes_before_strip_return(
             let target = f.battle.target(user).context("missing Fire Ball target")?;
             let action = f
                 .battle
-                .prepared_technique(user, resonance_battle::TechniqueId(66))
+                .prepared_technique(
+                    user,
+                    resonance_battle::TechniqueId(native_handle::<ArteEntry>(
+                        &f.candidate.session,
+                        66,
+                    )?),
+                )
                 .unwrap()
                 .action;
             f.candidate.world_update(
@@ -321,7 +338,7 @@ fn shared_strategy_holds_real_item_and_chant_then_refreshes_before_strip_return(
         f.battle.queue_item(Release {
             user,
             target: user,
-            item: 1,
+            item: super::item_tests::native_item_id(&f.candidate.session, 1)?,
         })?;
         if !casting {
             step(&mut f.candidate, &mut f.battle)?;
@@ -405,12 +422,24 @@ fn shared_strategy_holds_real_item_and_chant_then_refreshes_before_strip_return(
             }
         }
         assert!(f.battle.pending_item().is_none());
-        assert_eq!(f.candidate.items().counts[&1], 1);
+        assert_eq!(
+            f.candidate.party.items
+                [&native_key::<resonance_content::items::Entry>(&f.candidate.session, 1)?],
+            1
+        );
         assert_eq!(f.battle.ledger().items[user.index()], 1);
         assert!(!f.battle.is_diagnostic());
+        let owner = f.candidate.party.members[2].character.clone();
+        let item: ItemKey = native_key(&f.candidate.session, 1)?;
+        let library = f
+            .candidate
+            .session
+            .namespace
+            .clone()
+            .context("fixture namespace is missing")?;
         let outcome = escape(&mut f.candidate, &mut f.battle)?;
         let completed = f.candidate.finish(&f.battle, &outcome)?;
-        let mut events = field_call(f.field.clone())?;
+        let mut events = field_call(f.field.clone(), library)?;
         let request = events
             .world
             .battle_request
@@ -430,8 +459,11 @@ fn shared_strategy_holds_real_item_and_chant_then_refreshes_before_strip_return(
         );
         let reloaded: Party = serde_json::from_slice(&saved)?;
         assert_eq!(reloaded.members[2].strategy, [choice, 2, 3]);
-        assert_eq!(reloaded.battles.items[2], f.field.battles.items[2] + 1);
-        assert_eq!(f.field.items[&1], 2);
+        assert_eq!(
+            reloaded.battles.items[&owner],
+            f.field.battles.items.get(&owner).copied().unwrap_or(0) + 1
+        );
+        assert_eq!(f.field.items[&item], 2);
     }
     Ok(())
 }
@@ -476,14 +508,23 @@ fn failed_strategy_return_precedes_strip_input_and_invalidates_the_lifecycle() -
 
 #[test]
 fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()> {
+    use crate::menu::unison;
     use resonance_battle::ActorAvailability;
     let mut f = super::item_tests::native_fixture(
         &[1, 2, 3, 9],
-        |party, _, _| {
+        |party, session, menus| {
             party.settings.battle_controls = [0, 1, 1, 2];
+            let arte = native_key::<ArteEntry>(session, 1)?;
+            let reserve = &mut party.members[4];
+            menus.unison_members.insert(reserve.character.clone());
+            menus.techniques.get_mut(&arte).unwrap().unison_usable = true;
+            reserve.techniques.insert(arte.clone());
+            reserve.shortcuts[0] = Some(arte.clone());
+            reserve.unison_arte = Some(arte);
             Ok(())
         },
-        |mut actors, _| {
+        |mut actors, setup| {
+            setup.story = unison::UNLOCK_STORY as u32;
             for (slot, actor) in actors.iter_mut().take(4).enumerate() {
                 actor.control_slot = resonance_battle::ControllerPort::from_index(slot).unwrap();
             }
@@ -503,8 +544,14 @@ fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()
         [0, 2, 3]
     );
     assert_eq!(f.candidate.items().roster, &f.candidate.menu_actors);
-    assert_eq!(f.candidate.menu_party().formation, [1, 3, 9]);
-    assert_eq!(f.candidate.persistent_party().formation, [1, 2, 3, 9]);
+    assert_eq!(
+        f.candidate.menu_party().formation,
+        formation_keys(&f.candidate.session, &[1, 3, 9])?
+    );
+    assert_eq!(
+        f.candidate.persistent_party().formation,
+        formation_keys(&f.candidate.session, &[1, 2, 3, 9])?
+    );
     let state = crate::menu::techniques::Tech {
         character: 2,
         ..Default::default()
@@ -523,14 +570,14 @@ fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()
             .strategy_page(&Strategy::opening())
             .party
             .formation,
-        [1, 3, 9]
+        formation_keys(&f.candidate.session, &[1, 3, 9])?
     );
     assert_eq!(
         f.candidate
             .equipment_page(&f.battle, &crate::menu::equipment::Equipment::opening(), 2)
             .party
             .formation,
-        [1, 3, 9]
+        formation_keys(&f.candidate.session, &[1, 3, 9])?
     );
     f.candidate
         .menu_party
@@ -539,7 +586,10 @@ fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()
         .settings
         .battle_controls[1] = 0;
     f.candidate.publish_menu_edits();
-    assert_eq!(f.candidate.persistent_party().formation, [1, 2, 3, 9]);
+    assert_eq!(
+        f.candidate.persistent_party().formation,
+        formation_keys(&f.candidate.session, &[1, 2, 3, 9])?
+    );
     assert_eq!(
         f.candidate.persistent_party().settings.battle_controls,
         [0, 1, 0, 2]
@@ -549,10 +599,34 @@ fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()
         f.battle.actors()[3].availability,
         ActorAvailability::Petrified
     );
-    f.candidate.party.formation.extend([5, 6, 7, 8]);
+    f.candidate
+        .party
+        .formation
+        .extend(formation_keys(&f.candidate.session, &[5, 6, 7, 8])?);
+    // The first reserve appears on the fourth Unison row without a live actor.
+    let mut page = f.candidate.begin_unison(&f.battle, 3)?;
+    let mut step_unison = |page: &mut unison::Unison, action| {
+        f.candidate.step_unison(&mut f.battle, page, Some(action))
+    };
+    step_unison(&mut page, MenuAction::Confirm)?;
+    assert_eq!(page.focus, unison::Focus::List);
+    let list = page.clone();
+    let rejected = step_unison(&mut page, MenuAction::Confirm)?;
+    assert_eq!(rejected.cue, Some(symphonia_constants::ServiceCue::Error));
+    assert!(!rejected.changed && !rejected.closed);
+    assert_eq!(page, list);
+    step_unison(&mut page, MenuAction::Cancel)?;
+    assert!(step_unison(&mut page, MenuAction::Alternate)?.changed);
+    let reserve = &f.candidate.persistent_party().members[4];
+    assert_eq!(reserve.unison_arte, None);
+    assert_eq!(reserve.shortcuts, f.field.members[4].shortcuts);
+
     let (mut equipment, mut character) = f.candidate.begin_equipment(&mut f.battle, 7)?;
     assert_eq!(character, 2);
-    assert_eq!(f.candidate.menu_party().formation, [1, 3, 9]);
+    assert_eq!(
+        f.candidate.menu_party().formation,
+        formation_keys(&f.candidate.session, &[1, 3, 9])?
+    );
     for (action, expected) in [(MenuAction::NextTab, 0), (MenuAction::PreviousTab, 2)] {
         f.candidate
             .step_equipment(&mut f.battle, &mut equipment, &mut character, Some(action))?;
@@ -566,7 +640,7 @@ fn absent_menu_members_do_not_change_actor_ids_or_saved_formation() -> Result<()
     )?;
     assert_eq!(
         f.candidate.persistent_party().formation,
-        [1, 2, 3, 9, 5, 6, 7, 8]
+        formation_keys(&f.candidate.session, &[1, 2, 3, 9, 5, 6, 7, 8])?
     );
     Ok(())
 }

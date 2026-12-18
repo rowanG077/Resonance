@@ -9,7 +9,7 @@ pub fn asset_root() -> PathBuf {
 
 #[allow(dead_code)]
 pub fn library() -> resonance_content::library::Library {
-    // Opening assembles every document; do it once per test binary.
+    // Admit metadata once per test binary.
     static LIBRARY: std::sync::OnceLock<resonance_content::library::Library> =
         std::sync::OnceLock::new();
     LIBRARY
@@ -17,7 +17,26 @@ pub fn library() -> resonance_content::library::Library {
         .clone()
 }
 
-/// Read through the library so granular documents arrive assembled.
+#[allow(dead_code)]
+pub fn mod_library(name: &str, root: &Path) -> anyhow::Result<resonance_content::library::Library> {
+    use resonance_content::library::{Library, Mod};
+    Library::open(
+        &asset_root(),
+        &[Mod {
+            name: name.into(),
+            root: root.into(),
+        }],
+    )
+}
+
+#[allow(dead_code)]
+pub fn original<T: resonance_content::resources::Resource>(
+    id: u32,
+) -> resonance_content::resources::Key<T> {
+    library().native_key::<T>(id).unwrap()
+}
+
+/// Read current files through the admitted library namespace.
 fn read(paths: &[&str]) -> Vec<std::sync::Arc<[u8]>> {
     let library = library();
     let mut snapshot = library.snapshot();
@@ -31,16 +50,13 @@ fn read(paths: &[&str]) -> Vec<std::sync::Arc<[u8]>> {
         .collect()
 }
 
-/// Publish an edited document as a mod's granular owners, with removal
-/// markers for the entries of the base document which the edit dropped.
+/// Publish a complete edited resource through the ordinary filesystem interface.
 #[allow(dead_code)]
 pub fn write_mod(root: &Path, path: &str, document: &impl serde::Serialize) -> anyhow::Result<()> {
-    resonance_content::authoring::publish_over(
-        root,
-        path,
-        &cooked(path),
-        &serde_json::to_value(document)?,
-    )?;
+    resonance_content::library::validate_path(path)?;
+    let physical = root.join(path);
+    std::fs::create_dir_all(physical.parent().unwrap())?;
+    std::fs::write(physical, serde_json::to_vec_pretty(document)?)?;
     Ok(())
 }
 
@@ -54,9 +70,26 @@ pub fn cooked<T: DeserializeOwned>(path: impl AsRef<Path>) -> T {
 #[allow(dead_code)]
 pub fn field(id: u32) -> resonance_content::field::FieldAssets {
     let library = library();
-    resonance_content::field::document::capture_scene(&mut library.snapshot(), id, || false)
+    let key = library
+        .native_key::<resonance_content::field::document::Definition>(id)
+        .unwrap();
+    resonance_content::field::document::capture_scene(&mut library.snapshot(), &key, || false)
         .unwrap()
         .1
+}
+
+#[allow(dead_code)]
+pub fn scene_files(
+    field: &resonance_content::field::document::Key,
+) -> std::sync::Arc<resonance_content::prepared::Files> {
+    resonance_content::preparation::capture(
+        &library(),
+        std::slice::from_ref(field),
+        || false,
+        resonance_content::diagnostics::Diagnostics::new(true),
+    )
+    .unwrap()
+    .into()
 }
 
 #[allow(dead_code)]
@@ -77,6 +110,24 @@ pub fn gameplay(
     Files::from_snapshot(snapshot, || false, diagnostics)
 }
 
+/// Use the menu rules prepared by the session from these exact captured files.
+#[allow(dead_code)]
+pub fn menu_resources(
+    files: resonance_content::prepared::Files,
+) -> anyhow::Result<std::sync::Arc<resonance_game::menu::Resources>> {
+    use anyhow::Context;
+    use std::sync::Arc;
+    let session = Arc::new(resonance_content::session::SessionData::load(&files)?);
+    Ok(Arc::new(resonance_game::menu::Resources {
+        data: session
+            .rules
+            .clone()
+            .context("missing session menu rules")?,
+        session,
+        files: Arc::new(files),
+    }))
+}
+
 #[allow(dead_code)]
 pub fn menu() -> resonance_content::menu_data::MenuData {
     let library = library();
@@ -93,16 +144,8 @@ pub fn checkpoint_camera() -> resonance_events::camera::CameraSettings {
 
 #[allow(dead_code)]
 pub fn game_text() -> resonance_content::session::GameText {
-    let mut files = resonance_content::prepared::Files::default();
-    let paths = [
-        resonance_content::characters::PATH,
-        resonance_content::titles::PATH,
-        resonance_content::items::PATH,
-        resonance_content::arte::PATH,
-    ];
-    for (path, bytes) in paths.into_iter().zip(read(&paths)) {
-        files.insert(path.into(), bytes);
-    }
+    let library = library();
+    let files = gameplay(&library, true).unwrap();
     resonance_content::session::GameText::load(&files).unwrap()
 }
 
@@ -111,4 +154,50 @@ pub fn session() -> resonance_content::session::SessionData {
     let library = library();
     let files = gameplay(&library, true).unwrap();
     resonance_content::session::SessionData::load(&files).unwrap()
+}
+
+/// Main bytecode terminates immediately before the fixture's idle event 42.
+pub fn native_program(main: &[u16]) -> anyhow::Result<std::sync::Arc<symphonia_script::Program>> {
+    let event_pc = u16::try_from(main.len() + 1)?;
+    let bytes = [10, 0, 0, 1, 0, 2, 0, 42, 0, event_pc]
+        .into_iter()
+        .chain(main.iter().copied())
+        .chain([0x20ff, 0x20ff])
+        .flat_map(u16::to_be_bytes)
+        .collect::<Vec<_>>();
+    Ok(std::sync::Arc::new(symphonia_script::Program::decode(
+        &bytes,
+    )?))
+}
+
+/// Enter the native merchant service and retain its real event continuation.
+#[allow(dead_code)]
+pub fn merchant_request(
+    resources: &std::sync::Arc<resonance_game::menu::Resources>,
+    selector: u16,
+    party: resonance_events::party::Party,
+) -> anyhow::Result<resonance_events::EventRuntime> {
+    use resonance_events::{EventRuntime, GameWorld, ResourceLibrary};
+    use std::sync::Arc;
+    let program = native_program(&[
+        0x0200, selector, 0, 0x3000, 0x4000, 0x2067, 0x3000, 0x0200, 511, 0, 0x3000, 0x4000, 0x2068,
+    ])?;
+    let mut world = GameWorld::default();
+    world.party = Some(party);
+    let mut memory = symphonia_script_vm::Memory::default();
+    for address in [0x20, 0x24, 0x28] {
+        memory.write(address, symphonia_script::Width::S32, 31)?;
+    }
+    EventRuntime::with_state(
+        program,
+        Arc::new(ResourceLibrary {
+            library: resources.files.library().cloned(),
+            session_data: Some(resources.session.clone()),
+            menu_data: Some(resources.data.clone()),
+            ..Default::default()
+        }),
+        world,
+        memory,
+    )
+    .map_err(anyhow::Error::msg)
 }

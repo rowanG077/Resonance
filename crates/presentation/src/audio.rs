@@ -102,7 +102,7 @@ impl MusicFrames {
                 .value_at(self.frame + i as u64 * resonance_audio::CONTROL_FRAMES as u64)
                 * self.level
         });
-        for (index, output) in self.pcm.chunks_exact_mut(2).enumerate() {
+        for (index, output) in self.pcm.as_chunks_mut::<2>().0.iter_mut().enumerate() {
             let mut pcm = self.source.next_frame()?.unwrap_or([0.; 2]);
             if self.mono {
                 pcm = [(pcm[0] + pcm[1]) * 0.5; 2];
@@ -239,7 +239,7 @@ mod tests {
             snapshot.json(&startup.cues, resonance_content::preparation::JSON_LIMIT)?;
         let reverbs = match manifest.reverbs {
             Some(reverbs) => reverbs,
-            None => resonance_content::field_audio::mix::Mix::read(&mut snapshot)?.field_reverbs,
+            None => resonance_content::field_audio::mix::Mix::read(&mut snapshot)?.field_reverbs(),
         };
         let mut samples = Default::default();
         for name in ["back", "confirm", "error", "navigate"] {
@@ -249,9 +249,14 @@ mod tests {
             );
         }
         for (name, cue) in manifest.cues {
+            let resonance_content::sound::Definition::Effect { file } =
+                snapshot.capture_resource(&cue)?
+            else {
+                anyhow::bail!("menu cue {name} must be an effect");
+            };
             let program = snapshot
                 .json::<resonance_audio::effect::Definition>(
-                    &cue,
+                    &file,
                     resonance_content::preparation::JSON_LIMIT,
                 )?
                 .into_program(&mut |path, limit| snapshot.read(path, limit))?;
@@ -359,13 +364,18 @@ mod tests {
             snapshot.json(&startup.cues, resonance_content::preparation::JSON_LIMIT)?;
         let reverbs = match manifest.reverbs {
             Some(reverbs) => reverbs,
-            None => resonance_content::field_audio::mix::Mix::read(&mut snapshot)?.field_reverbs,
+            None => resonance_content::field_audio::mix::Mix::read(&mut snapshot)?.field_reverbs(),
         };
         let mut samples = Default::default();
         for (name, cue) in manifest.cues {
+            let resonance_content::sound::Definition::Effect { file } =
+                snapshot.capture_resource(&cue)?
+            else {
+                anyhow::bail!("menu cue {name} must be an effect");
+            };
             let program = snapshot
                 .json::<resonance_audio::effect::Definition>(
-                    &cue,
+                    &file,
                     resonance_content::preparation::JSON_LIMIT,
                 )?
                 .into_program(&mut |path, limit| snapshot.read(path, limit))?;
@@ -509,14 +519,15 @@ mod tests {
             resonance_content::startup::PATH,
             resonance_content::preparation::JSON_LIMIT,
         )?;
-        let song = resonance_content::music::capture(&mut snapshot, &startup.music, &|| false)?;
-        let first_loop = resonance_audio::recording::Prepared::new(song)?
+        let music = snapshot.capture_resource(&startup.music)?;
+        let song = resonance_content::music::capture(&mut snapshot, &music.file, &|| false)?;
+        let first_loop = resonance_audio::recording::Prepared::from_source(song)?
             .repeat()
             .context("title did not loop")?
             .end as usize;
         let second = resonance_audio::SOURCE_RATE as usize;
         let title = TitleMusic {
-            music: Recording::capture(&mut snapshot, &startup.music, &|| false)?,
+            music: Recording::capture(&mut snapshot, &music.file, &|| false)?,
             master_lead_ms: 1185,
         };
         assert!(first_loop >= second);

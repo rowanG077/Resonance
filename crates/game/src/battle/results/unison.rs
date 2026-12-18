@@ -2,6 +2,7 @@
 use super::*;
 use crate::menu::unison::{Input, Page, UNLOCK_STORY, Unison, Visit};
 use resonance_battle::BattlePhase;
+use symphonia_constants::ServiceCue;
 
 impl Candidate {
     pub fn unison_page<'a>(&'a self, state: &'a Unison) -> Page<'a> {
@@ -33,20 +34,14 @@ impl Candidate {
     ) -> Result<Visit> {
         if input == Some(crate::menu::MenuAction::Confirm)
             && state.focus == crate::menu::unison::Focus::List
-            && self.unison_page(state).selection().is_some_and(|selected| {
-                Self::tech_actor(&self.setup, selected.character)
-                    .ok()
-                    .and_then(|actor| {
-                        battle.prepared_technique(
-                            actor,
-                            resonance_battle::TechniqueId(selected.technique),
-                        )
-                    })
-                    .is_none()
-            })
+            && let Some(selected) = self.unison_page(state).selection()
+            && !Self::tech_actor(&self.setup, &selected.character)
+                .ok()
+                .zip(Self::technique_id(&self.session, &selected.technique).ok())
+                .is_some_and(|(actor, id)| battle.can_assign_unison_arte(actor, id))
         {
             return Ok(Visit {
-                cue: Some(4),
+                cue: Some(ServiceCue::Error),
                 changed: false,
                 closed: false,
             });
@@ -59,7 +54,7 @@ impl Candidate {
                 .context("Unison page has no party")?,
             &self.session,
             &self.menus,
-            |party, edit| Self::apply_tech_edit(setup, battle, party, edit),
+            |party, edit| Self::apply_tech_edit(setup, &self.session, battle, party, edit),
         )?;
         if visit.changed {
             self.publish_menu_edits();

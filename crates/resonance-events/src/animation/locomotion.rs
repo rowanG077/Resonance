@@ -22,6 +22,9 @@ impl Actor {
         tick: u32,
         state: Locomotion,
     ) {
+        let Some(resource) = self.model_resource() else {
+            return;
+        };
         let Locomotion {
             movement_speed,
             walking,
@@ -85,7 +88,7 @@ impl Actor {
             && (release.is_some()
                 || self.animation.as_ref().is_none_or(|a| {
                     a.source != crate::animation::AnimationSource::Model
-                        || a.resource != self.resource
+                        || a.resource != resource
                         || a.slot != slot
                 }))
         {
@@ -100,7 +103,7 @@ impl Actor {
                     8
                 },
                 repeat: !matches!(slot, slot::TURN_RIGHT | slot::TURN_LEFT),
-                ..Animation::new(self.resource, slot, model.clips[&slot].duration_ticks, tick)
+                ..Animation::new(resource, slot, model.clips[&slot].duration_ticks, tick)
             });
         }
         if player_controlled

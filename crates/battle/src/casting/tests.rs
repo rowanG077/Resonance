@@ -90,17 +90,14 @@ fn caster_motion(battle: &Battle) -> crate::MainMotionObservation {
 
 #[test]
 fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Result<()> {
-    let mut table = resonance_content::arte::Catalogue {
-        definitions: vec![Default::default(); 3],
-        learning: vec![vec![1, 2]],
-    };
-    for row in &mut table.definitions[1..] {
+    let mut table = crate::tests::learning_catalogue(3, &[1, 2]);
+    for row in &mut table.rules[1..] {
         row.required_level = 1;
         row.capabilities.spell = true;
     }
-    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table));
+    let catalogue = crate::learning::LearningCatalogue::new(Arc::new(table.build()))?;
     let member = catalogue.prepare_member(crate::learning::LearningEntry {
-        character: crate::Character::Lloyd,
+        character: crate::tests::learning_owner(),
         level: 1,
         balance: 0,
         story_unlocked: true,
@@ -423,6 +420,25 @@ fn casting_advances_through_local_hit_stop_but_menu_holds_the_cast() {
     assert_eq!(pulses, [1, 9, 17]);
     assert_eq!(poses, [0, 5, 12]);
     assert_eq!(battle.actors[0].tp, 40);
+    let mut ordinary = prepared_cast(Control::Auto, 1000, CASTER_TP)
+        .finish()
+        .unwrap();
+    let mut hasted = prepared_cast(Control::Auto, 1000, CASTER_TP)
+        .finish()
+        .unwrap();
+    hasted.actors[0].haste = crate::ActionRate::new(20, 1800);
+    ordinary.step(request()).unwrap();
+    hasted.step(request()).unwrap();
+    for _ in 0..20 {
+        let normal = ordinary.step(BattleInput::default()).unwrap();
+        let fast = hasted.step(BattleInput::default()).unwrap();
+        assert_eq!(
+            has_phase(&normal, CastPhase::Chanting),
+            has_phase(&fast, CastPhase::Chanting)
+        );
+    }
+    assert_eq!(cast_remaining(&ordinary) - cast_remaining(&hasted), 4);
+    assert_eq!(hasted.actors[0].haste.remaining(), 1779);
 }
 
 fn start_cast(battle: &mut Battle) -> ActionId {
@@ -1129,6 +1145,7 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         assert!(!paid.cues.contains(&announcement));
         assert_eq!(caster_motion(&battle).clip, 1);
         assert_eq!(caster_motion(&battle).frame, 0.);
+        battle.actors[0].haste = crate::ActionRate::new(100, 1800);
         let held = battle.step(BattleInput {
             paused: true,
             ..Default::default()
@@ -1155,6 +1172,7 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         assert!(battle.spell_active(ActorId(0), crate::SpellSlot::Primary));
         assert_eq!(release.actors[0].tp, CASTER_TP - 7);
         assert_eq!(caster_motion(&battle).clip, 1);
+        battle.actors[0].haste = Default::default();
         let next = battle.step(BattleInput::default())?;
         assert!(!released(&next));
         assert_eq!(next.actors[0].tp, CASTER_TP - 7);
@@ -1193,16 +1211,18 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         assert!(!idle.actors[0].cast_releasing);
         assert_eq!(caster_motion(&battle).clip, 0);
     }
-    for (control, duration, clip_frames, rate, blend, stored, loop_start) in [
-        (Control::Auto, 40u16, 14., 0.5, 4, false, None),
-        (Control::Auto, 45, 38., 0.5, 4, false, Some(15.)),
-        (Control::Enemy, 40, 14., 0.5, 4, false, None),
-        (Control::Enemy, 40, 7., 1., 2, false, None),
-        (Control::Enemy, 40, 14., 0.5, 4, true, None),
-        (Control::Enemy, 40, 7., 1., 2, true, None),
-        (Control::Enemy, 45, 38., 0.5, 4, false, None),
-        (Control::Enemy, 45, 38., 0.5, 4, false, Some(15.)),
-        (Control::Enemy, 1, 7., 1., 2, false, None),
+    for (control, duration, clip_frames, rate, blend, stored, loop_start, authored) in [
+        (Control::Auto, 40u16, 14., 0.5, 4, false, None, false),
+        (Control::Auto, 45, 38., 0.5, 4, false, Some(15.), false),
+        (Control::Enemy, 40, 14., 0.5, 4, false, None, false),
+        (Control::Enemy, 40, 7., 1., 2, false, None, false),
+        (Control::Enemy, 40, 14., 0.5, 4, true, None, false),
+        (Control::Enemy, 40, 7., 1., 2, true, None, false),
+        (Control::Enemy, 45, 38., 0.5, 4, false, None, false),
+        (Control::Enemy, 45, 38., 0.5, 4, false, Some(15.), false),
+        (Control::Enemy, 1, 7., 1., 2, false, None, false),
+        (Control::Manual, 40, 14., 0.5, 4, false, None, true),
+        (Control::Enemy, 40, 14., 0.5, 4, false, None, true),
     ] {
         let mut prepared = prepared_cast(control, duration, CASTER_TP);
         if control == Control::Enemy {
@@ -1223,9 +1243,14 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
             repeat: loop_start.is_some(),
         };
         let cast = casting_definition(&mut prepared);
-        cast.release_pose = CastReleasePose::Anticipated {
-            release: Some(pose),
-            release_loop_start: loop_start.unwrap_or(0.),
+        cast.release_voice = authored.then_some(crate::Sound::Cue(0));
+        cast.release_pose = if authored {
+            CastReleasePose::Authored(Some(pose))
+        } else {
+            CastReleasePose::Anticipated {
+                release: Some(pose),
+                release_loop_start: loop_start.unwrap_or(0.),
+            }
         };
         if stored {
             let release = Arc::make_mut(&mut cast.release);
@@ -1240,21 +1265,25 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
         model.idle_motions = [Some(0); 2];
         model.reactions.chant = Some(0);
         model.reactions.chant_rate = 0.5;
-        model.reactions.cast = Some(1);
+        model.reactions.cast = (!authored).then_some(1);
         battle.set_models(crate::tests::models(
             battle.actors(),
             [Some(Arc::new(model)), None],
         )?);
         battle.step(request())?;
         let lead = (clip_frames / rate) as u16 + u16::from(blend);
-        let anticipated = control == Control::Auto || stored;
+        let anticipated = !authored && (control == Control::Auto || stored);
         let pose_start = if anticipated {
             duration.saturating_sub(lead) + 1
         } else {
             duration + 1
         };
-        let pose_frame = if anticipated { pose.start } else { 0. };
-        let pose_blend = if anticipated {
+        let pose_frame = if anticipated || authored {
+            pose.start
+        } else {
+            0.
+        };
+        let pose_blend = if anticipated || authored {
             blend
         } else {
             crate::Pose::default().blend
@@ -1277,7 +1306,14 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
                     CASTER_TP - 7
                 }
             );
-            assert_eq!(motion.clip, if clock < pose_start { 0 } else { 1 });
+            assert_eq!(
+                motion.clip,
+                if clock < pose_start { 0 } else { 1 },
+                "control={control:?}, authored={authored}, duration={duration}, clock={clock}, pose_start={pose_start}, stored={stored}, remaining={:?}, cues={:?}, requests={:?}",
+                battle.casting_remaining(ActorId(0)),
+                frame.cues,
+                frame.model_requests
+            );
             if clock == pose_start {
                 assert_eq!(motion.frame, pose_frame);
             }
@@ -1287,6 +1323,20 @@ fn resident_cast_pays_once_then_waits_for_its_release_pose_endpoint() -> anyhow:
                     .iter()
                     .any(|cue| matches!(cue, Cue::Released { .. })),
                 clock == release_clock
+            );
+            assert_eq!(
+                frame
+                    .cues
+                    .iter()
+                    .filter(|cue| matches!(
+                        cue,
+                        Cue::Voice {
+                            sound: crate::Sound::Cue(0),
+                            ..
+                        }
+                    ))
+                    .count(),
+                usize::from(authored && clock == release_clock)
             );
             if clock == duration + 1 {
                 assert!(frame.actors[0].cast_releasing);
@@ -1334,7 +1384,7 @@ fn trained_cast_replacement_releases_once_and_pays_for_the_selected_spell() -> a
         setup.cast_replacement = Some(crate::CastReplacement {
             input: CAST,
             output: ALTERNATE,
-            required_uses: &[(TechniqueId(SONG), 50), (TechniqueId(JUDGMENT), 50)],
+            required_uses: vec![(TechniqueId(SONG), 50), (TechniqueId(JUDGMENT), 50)],
             trigger: crate::CastReplacementTrigger::Chance { one_in: 16 },
         });
         let mut battle = prepared
@@ -1408,7 +1458,7 @@ fn overlimit_cast_replacement_requires_training_tp_and_active_overlimit() -> any
         setup.cast_replacement = Some(crate::CastReplacement {
             input: CAST,
             output: ALTERNATE,
-            required_uses: &[(TechniqueId(INDIGNATION), 50)],
+            required_uses: vec![(TechniqueId(INDIGNATION), 50)],
             trigger: crate::CastReplacementTrigger::Overlimit,
         });
         if active {

@@ -6,35 +6,38 @@ use std::collections::BTreeMap;
 #[derive(Debug, Clone, Serialize)]
 pub struct Package {
     pub script: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub messages: Option<String>,
     pub movement: MovementParameters,
     pub encounters: EncounterTables,
     pub landmarks: Landmarks,
     /// Row-major terrain, both variants prepared even before their story trigger.
     pub worlds: [Vec<TerrainTile>; 2],
     pub visuals: Visuals,
+    pub rheairds_item: Option<crate::items::Key>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Visuals {
     /// Four dust sprites used by footsteps on sand and snow.
     pub dust: [String; 4],
-    /// Native world actor IDs: party 1..9, encounters 100/101, vehicles 200..216.
-    pub actors: BTreeMap<u16, Vec<ScenePart>>,
-    pub markers: [BTreeMap<u8, Vec<ScenePart>>; 2],
+    pub models: BTreeMap<document::ModelKey, Vec<ScenePart>>,
+    /// Selectors used only by original vehicle and encounter recipes.
+    pub native_actors: crate::resources::NativeBindings<document::Model>,
     /// Original normal and late-story sky models.
-    pub skies: [Vec<ScenePart>; 2],
+    pub skies: [document::ModelKey; 2],
     /// Numbered original presentations, selected by native command 0x4c.
     #[serde(default)]
-    pub cinematics: BTreeMap<u16, Cinematic>,
+    pub cinematics: BTreeMap<document::cinematics::Key, Cinematic>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Cinematic {
     pub world: World,
+    pub return_state: Option<TravelState>,
+    pub sky: bool,
+    pub camera_shake: Option<u32>,
+    pub completion: document::cinematics::Completion,
     pub presentation: CinematicPresentation,
     /// Resource frames at 30 Hz. The native camera advances twice by 0.25
     /// on each 60 Hz world update; actor clips use the same authored clock.
@@ -45,13 +48,13 @@ pub struct Cinematic {
     pub dialogue: Vec<CinematicDialogue>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
-pub struct CinematicDialogue {
+pub struct CinematicDialogue<V = crate::sound::Key, S = crate::characters::Key> {
     pub tick: u32,
     pub duration: u16,
-    pub speaker: u8,
-    pub voice: u32,
+    pub speaker: S,
+    pub voice: V,
     pub text: String,
 }
 impl Cinematic {
@@ -81,7 +84,6 @@ impl Cinematic {
                 line.tick > 0
                     && line.tick as f32 <= self.camera.duration_frames() * 2.
                     && (1..=255).contains(&line.duration)
-                    && (1..=9).contains(&line.speaker)
                     && !line.text.is_empty()
                     && line.text.len() <= 512,
                 "invalid cinematic dialogue"
@@ -111,15 +113,11 @@ impl Package {
     /// resources. Named documents have no cooker inventory or provenance gate.
     pub fn validate_content(&self, contains: impl Fn(&str) -> bool + Copy) -> Result<()> {
         crate::library::validate_path(&self.script)?;
-        if let Some(path) = &self.messages {
-            crate::library::validate_path(path)?;
-        }
         ensure!(
-            contains(&self.script) && self.messages.as_deref().is_none_or(contains),
+            contains(&self.script),
             "world event dependencies are incomplete"
         );
         self.movement.validate()?;
-        self.encounters.validate()?;
         self.landmarks.validate()?;
         for floor in self
             .landmarks
@@ -158,40 +156,21 @@ impl Package {
                 }
             }
         }
-        for id in (1..=9).chain([99, 100, 101]).chain(200..=214) {
-            ensure!(
-                self.visuals
-                    .actors
-                    .get(&id)
-                    .is_some_and(|parts| !parts.is_empty()),
-                "missing world actor {id}"
-            );
-        }
         ensure!(
-            self.visuals.skies.iter().all(|sky| !sky.is_empty()),
+            self.visuals
+                .skies
+                .iter()
+                .all(|key| self.visuals.models.contains_key(key)),
             "world sky models are missing"
         );
         for path in &self.visuals.dust {
             crate::validate_asset_path(path)?;
             ensure!(contains(path), "world dust texture is missing");
         }
-        for part in self
-            .visuals
-            .actors
-            .values()
-            .chain(self.visuals.markers.iter().flat_map(|world| world.values()))
-            .flatten()
-            .chain(self.visuals.skies.iter().flatten())
-        {
+        for part in self.visuals.models.values().flatten() {
             part.validate(contains)?;
         }
-        ensure!(
-            self.visuals.cinematics.len() == 14
-                && (513..=526).all(|id| self.visuals.cinematics.contains_key(&id)),
-            "incomplete world cinematics"
-        );
-        for (&id, scene) in &self.visuals.cinematics {
-            ensure!((513..=526).contains(&id), "invalid world cinematic ID");
+        for scene in self.visuals.cinematics.values() {
             scene.validate(contains)?;
         }
         Ok(())

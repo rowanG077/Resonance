@@ -18,7 +18,7 @@ pub use recipe::Recipe;
 pub const MAX_FLAC_BYTES: usize = 65 * 1024 * 1024;
 const MAX_SAMPLES: usize = 16_000_000;
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Definition {
     Synthesized(Recipe),
@@ -26,7 +26,7 @@ pub enum Definition {
     Silence(Silence),
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Silence {
     pub frames: u32,
@@ -57,14 +57,14 @@ impl Silence {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Loop {
     pub start_frame: u32,
     pub end_frame: u32,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Wave {
     pub audio: String,
@@ -103,8 +103,8 @@ impl Definition {
             }))
         } else {
             ensure!(
-                path.ends_with(".json"),
-                "effect must be a FLAC or JSON recipe"
+                path.ends_with(".jsonc"),
+                "effect must be a FLAC or JSONC recipe"
             );
             Ok(serde_json::from_slice(&read(path, 16 * 1024 * 1024)?)?)
         }
@@ -225,7 +225,7 @@ impl Wave {
             bytes.len() <= MAX_FLAC_BYTES,
             "recorded effect exceeds read budget"
         );
-        let reader = resonance_content::flac::Reader::from_bytes(&bytes)
+        let reader = crate::flac::Reader::from_bytes(&bytes)
             .with_context(|| format!("decode effect {}", self.audio))?;
         let spec = reader.format();
         let frames = spec.frames;
@@ -256,7 +256,7 @@ impl Wave {
 
 pub enum Stream {
     Synthesized(crate::sequence::stream::Stream),
-    Wave(WaveStream),
+    Wave(Box<WaveStream>),
 }
 impl Stream {
     pub fn in_synthesizer(effect: impl Into<Prepared>, synth: &Synthesizer) -> Result<Self> {
@@ -264,11 +264,11 @@ impl Stream {
             Prepared::Synthesized(program) => Self::Synthesized(
                 crate::sequence::stream::Stream::in_synthesizer(program, false, synth)?,
             ),
-            Prepared::Wave(recording) => Self::Wave(WaveStream {
+            Prepared::Wave(recording) => Self::Wave(Box::new(WaveStream {
                 recording,
                 synth: synth.clone(),
                 state: Mutex::new(WaveState::default()),
-            }),
+            })),
         })
     }
     pub fn set_shared_controls(&self, controls: [LiveControls; CONTROLS_PER_BLOCK]) -> Result<()> {

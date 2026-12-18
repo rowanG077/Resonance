@@ -1334,7 +1334,8 @@ mod tests {
         use resonance_content::{animation::Skeleton, field::document, library::Library};
         let root = std::path::PathBuf::from(std::env::var_os("RESONANCE_TEST_ASSETS").unwrap());
         let library = Library::open(&root, &[])?;
-        let (_, field) = document::capture_scene(&mut library.snapshot(), 9, || false)?;
+        let key = library.native_key::<document::Definition>(9)?;
+        let (_, field) = document::capture_scene(&mut library.snapshot(), &key, || false)?;
         let skeleton = Skeleton::from_glb(&std::fs::read(root.join(&field.parts[0].mesh))?)?;
         // The platform and both teleporters must rise together.
         let targets = ["aqu_d03_base00", "aqu_d03_po00", "aqu_d03_po01"]
@@ -1511,33 +1512,23 @@ mod tests {
                             bind: Default::default(),
                             translation: Some(Channel {
                                 interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.03333333333333333],
+                                times: vec![0.0, 0.033_333_335],
                                 values: vec![[3.0, 4.0, 5.0], [6.0, 7.0, 8.0]],
                             }),
                             rotation: Some(Channel {
                                 interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.03333333333333333],
+                                times: vec![0.0, 0.033_333_335],
                                 values: vec![
-                                    [
-                                        0.6686189942740389,
-                                        0.23010571591330087,
-                                        0.23010571591330087,
-                                        0.6686189942740389,
-                                    ],
-                                    [
-                                        0.6686189942740389,
-                                        -0.23010571591330087,
-                                        -0.23010571591330087,
-                                        0.6686189942740389,
-                                    ],
+                                    [0.668_619, 0.230_105_71, 0.230_105_71, 0.668_619],
+                                    [0.668_619, -0.230_105_71, -0.230_105_71, 0.668_619],
                                 ],
                             }),
                             scale: Some(Channel {
                                 interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.03333333333333333],
+                                times: vec![0.0, 0.033_333_335],
                                 values: vec![
-                                    [1.2807764064044151, 1.0, 0.7807764064044151],
-                                    [1.2807764064044151, 1.0, 0.7807764064044151],
+                                    [1.280_776_4, 1.0, 0.780_776_4],
+                                    [1.280_776_4, 1.0, 0.780_776_4],
                                 ],
                             }),
                         }),
@@ -1545,30 +1536,20 @@ mod tests {
                             bind: Default::default(),
                             translation: Some(Channel {
                                 interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.03333333333333333],
+                                times: vec![0.0, 0.033_333_335],
                                 values: vec![[0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
                             }),
                             rotation: Some(Channel {
                                 interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.03333333333333333],
+                                times: vec![0.0, 0.033_333_335],
                                 values: vec![
-                                    [
-                                        -0.6354943369933826,
-                                        -0.3100757127692221,
-                                        -0.3100757127692221,
-                                        0.6354943369933828,
-                                    ],
-                                    [
-                                        -0.6354943369933826,
-                                        0.3100757127692221,
-                                        0.3100757127692221,
-                                        0.6354943369933828,
-                                    ],
+                                    [-0.635_494_35, -0.310_075_7, -0.310_075_7, 0.635_494_35],
+                                    [-0.635_494_35, 0.310_075_7, 0.310_075_7, 0.635_494_35],
                                 ],
                             }),
                             scale: Some(Channel {
                                 interpolation: Interpolation::Step,
-                                times: vec![0.0, 0.03333333333333333],
+                                times: vec![0.0, 0.033_333_335],
                                 values: vec![[1.0, 1.0, 1.0], [1.0, 1.0, 1.0]],
                             }),
                         }),
@@ -1588,16 +1569,16 @@ mod tests {
                                 interpolation: Interpolation::Step,
                                 times: vec![0.0],
                                 values: vec![[
-                                    -0.2867902889042155,
-                                    0.6463368550455998,
-                                    0.6463368550455998,
-                                    -0.28679028890421554,
+                                    -0.286_790_28,
+                                    0.646_336_85,
+                                    0.646_336_85,
+                                    -0.286_790_28,
                                 ]],
                             }),
                             scale: Some(Channel {
                                 interpolation: Interpolation::Step,
                                 times: vec![0.0],
-                                values: vec![[1.104987562112089, 1.0, 0.9049875621120891]],
+                                values: vec![[1.104_987_6, 1.0, 0.904_987_6]],
                             }),
                         }),
                         std::sync::Arc::new(NodeTrack {
@@ -1611,10 +1592,10 @@ mod tests {
                                 interpolation: Interpolation::Step,
                                 times: vec![0.0],
                                 values: vec![[
-                                    -0.2542378150709102,
-                                    0.6598205311961501,
-                                    0.65982053119615,
-                                    0.2542378150709102,
+                                    -0.254_237_8,
+                                    0.659_820_56,
+                                    0.659_820_56,
+                                    0.254_237_8,
                                 ]],
                             }),
                             scale: Some(Channel {

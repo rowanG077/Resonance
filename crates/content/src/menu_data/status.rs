@@ -1,6 +1,17 @@
 use super::*;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Element {
     Water,
@@ -26,7 +37,18 @@ impl Element {
 }
 
 /// Ailment groups applied or prevented by equipment.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EquipmentAilment {
     Poison,
@@ -39,7 +61,19 @@ pub enum EquipmentAilment {
     PhysicalAilments,
 }
 
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Serialize,
+    Deserialize,
+    symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum TpDiscount {
     #[default]
@@ -57,16 +91,24 @@ impl TpDiscount {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum EquipmentRescue {
     Chance,
     Consumable,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
+    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    pub combo_damage: ComboDamage,
+    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    pub free_arte_chance: u8,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub attack_element: Option<Element>,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
@@ -125,21 +167,38 @@ pub struct EquipmentProperties {
     pub kills_damage: bool,
     /// Named status-page descriptions; these never select gameplay effects.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
-    pub descriptions: Vec<String>,
+    pub descriptions: Vec<crate::items::DescriptionKey>,
     /// A selected item whose behavior is unavailable cannot enter battle.
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub unsupported_modifier: bool,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EquipmentEffect {
-    pub suppresses: Vec<String>,
+
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
+)]
+#[serde(deny_unknown_fields)]
+pub struct ComboDamage {
+    /// Percent per prior hit, rounded to the nearest hundredth of a percent.
+    pub per_hit: f64,
+    pub limit: u8,
 }
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+impl ComboDamage {
+    pub fn bonus_basis_points(self, previous_hits: u32) -> u32 {
+        previous_hits
+            .saturating_mul((self.per_hit * 100.0).round() as u32)
+            .min(u32::from(self.limit) * 100)
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+pub struct EquipmentEffect {
+    pub suppresses: Vec<crate::items::DescriptionKey>,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct StatusData {
-    pub equipment_effects: BTreeMap<String, EquipmentEffect>,
+    pub equipment_effects: BTreeMap<crate::items::DescriptionKey, EquipmentEffect>,
 }
 impl StatusData {
-    pub fn validate(&self, items: &[Item]) -> Result<()> {
+    pub fn validate(&self, items: &super::MenuItems) -> Result<()> {
         ensure!(
             self.equipment_effects
                 .iter()
@@ -147,7 +206,7 @@ impl StatusData {
                     && e.suppresses
                         .iter()
                         .all(|i| self.equipment_effects.contains_key(i)))
-                && items.iter().all(|i| i
+                && items.values().all(|i| i
                     .properties
                     .descriptions
                     .iter()

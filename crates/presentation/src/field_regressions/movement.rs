@@ -1,3 +1,4 @@
+use super::native_field;
 use super::*;
 use resonance_events::input::Button;
 
@@ -334,8 +335,11 @@ fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> 
             .memory
             .write(0xe0, symphonia_script::Width::S32, 3200)?;
         let party = entry.persistent.party.as_mut().unwrap();
-        party.formation = vec![5, 2, 3];
-        party.field_leader = 5;
+        party.formation = [5, 2, 3]
+            .into_iter()
+            .map(native::<resonance_content::characters::Entry>)
+            .collect::<Result<_>>()?;
+        party.field_leader = Some(native(5)?);
         Ok(())
     })?;
     field.advance_until(FieldSession::player_has_control)?;
@@ -371,8 +375,8 @@ fn asgard_crates_can_be_pushed_and_pulled_to_reach_the_backdoor() -> Result<()> 
         }
     }
     assert_eq!(
-        field.events.world.field_transition.as_ref().map(|t| t.map),
-        Some(215)
+        field.events.world.field_transition.as_ref().map(|t| &t.map),
+        Some(&native_field(215)?)
     );
     Ok(())
 }

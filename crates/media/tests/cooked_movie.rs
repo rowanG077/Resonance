@@ -27,7 +27,14 @@ fn h4m_delivers_reordered_pictures_in_display_order() {
                 video += 1;
             }
             Some(MovieEvent::Audio(chunk)) => {
-                assert!(chunk.samples.chunks_exact(2).all(|s| s == [0.5, -0.25]));
+                assert!(
+                    chunk
+                        .samples
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .all(|&s| s == [0.5, -0.25])
+                );
                 audio += chunk.samples.len() / 2;
             }
             Some(MovieEvent::End) => break,
@@ -46,11 +53,13 @@ fn cancellation_after_admission_releases_active_decoders() {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets")
         });
     let library = Library::open(&root, &[]).unwrap();
+    let key = library.document::<resonance_content::resources::NativeBindings<resonance_content::movie::Definition>>(
+        resonance_content::movie::BINDINGS).unwrap().target(1).unwrap().clone();
     // Admission probes the retained stream before starting workers. Exercise
     // immediate cancellation and cancellation at different decode positions.
     for delay in [0, 1, 2, 4, 8, 16] {
         for _ in 0..8 {
-            let decoder = MovieDecoder::load(&mut library.snapshot(), 1).unwrap();
+            let decoder = MovieDecoder::load(&mut library.snapshot(), &key).unwrap();
             thread::sleep(Duration::from_millis(delay));
             let started = Instant::now();
             drop(decoder);
@@ -78,6 +87,8 @@ fn check_movie(id: u32) {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../local/all-assets")
         });
     let library = Library::open(&root, &[]).unwrap();
+    let key = library.document::<resonance_content::resources::NativeBindings<resonance_content::movie::Definition>>(
+        resonance_content::movie::BINDINGS).unwrap().target(id).unwrap().clone();
     let extracted = std::env::var_os("RESONANCE_EXTRACTED_TEST_ROOT")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
@@ -105,13 +116,13 @@ fn check_movie(id: u32) {
     let mut expected = Sha256::new();
     while let Some(pcm) = source.next_block().unwrap() {
         source_audio_frames += pcm.len() as u64 / 2;
-        for frame in pcm.chunks_exact(2) {
+        for frame in pcm.as_chunks::<2>().0 {
             for sample in frame.iter().rev() {
                 expected.update(sample.to_le_bytes());
             }
         }
     }
-    let decoder = MovieDecoder::load(&mut library.snapshot(), id).unwrap();
+    let decoder = MovieDecoder::load(&mut library.snapshot(), &key).unwrap();
     let times = decoder.video_timestamps().unwrap();
     assert_eq!(times.len(), source_frames as usize);
     let started = Instant::now();
@@ -128,7 +139,14 @@ fn check_movie(id: u32) {
                 assert_eq!(video.index, frames);
                 assert_eq!(video.timestamp, times[frames as usize]);
                 assert_eq!(video.rgba.len(), width * height * 4);
-                assert!(video.rgba.chunks_exact(4).all(|pixel| pixel[3] == 255));
+                assert!(
+                    video
+                        .rgba
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .all(|pixel| pixel[3] == 255)
+                );
                 if id == 0 && video.index == 1137 {
                     // YUV (34, 128, 73) has a negative red contribution. It
                     // must clip to black in that channel without wrapping.

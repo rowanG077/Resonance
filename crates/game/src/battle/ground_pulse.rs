@@ -1,84 +1,118 @@
-//! One authored contact volume shares the spell's retained point.
+//! Native spells whose contacts fire on a fixed schedule about one scene origin.
 use super::{
-    ActionResources, EffectResource, recoil,
-    stored_spells::{self, ACTIVE_START_TICKS, CONTACT_INITIALIZATION_TICKS, TRANSITION_TICKS},
+    ActionResources, EffectResource,
+    encounter::EncounterScene,
+    recoil,
+    stored_spells::{self, TRANSITION_TICKS},
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use resonance_battle::{PreparedSpell, SpellOrigin, SpellStartup};
-use resonance_content::{battle_scene::Scene, prepared::Files};
-
-pub const SPREAD: u16 = 63;
-pub const AIR_THRUST: u16 = 71;
-pub const CYCLONE: u16 = 72;
-pub const AIR_BLADE: u16 = 73;
-pub const GROUND_DASHER: u16 = 76;
-pub const RAGING_MIST: u16 = 85;
-pub const GRAVITY_WELL: u16 = 90;
-pub const KNIGHT_AIR_THRUST: u16 = 216;
+use resonance_content::prepared::Files;
+use std::sync::Arc;
+use symphonia_constants::TechniqueId;
 
 pub(super) fn prepare(
     files: &Files,
-    catalogue: u16,
-    scene: &Scene,
-    bank: &EffectResource,
+    recoil: &recoil::Parameters,
+    catalogue: TechniqueId,
+    selected: &EncounterScene<EffectResource>,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let (lifetime, pulse_tick) = match catalogue {
-        SPREAD => (170, 45),
-        GRAVITY_WELL => (225, 45),
-        AIR_THRUST | KNIGHT_AIR_THRUST => (150, 30),
-        CYCLONE => (220, 50),
-        AIR_BLADE => (160, 30),
-        GROUND_DASHER => (190, 40),
-        RAGING_MIST => (220, 20),
-        _ => bail!("unknown ground pulse spell {catalogue}"),
+    // Callback age, scene projectile, and optional hit variant (None uses the primary hit).
+    let (lifetime, contacts): (_, &[(u16, usize, Option<usize>)]) = match catalogue {
+        TechniqueId::Spread => (170, &[(45, 1, None)]),
+        TechniqueId::TidalWave => (210, &[(25, 1, None)]),
+        TechniqueId::AquaLaser | TechniqueId::AirBlade => (160, &[(30, 1, None)]),
+        TechniqueId::EruptionGenis => {
+            (210, &[(30, 2, Some(0)), (60, 3, Some(1)), (90, 2, Some(0))])
+        }
+        TechniqueId::AirThrustGenis => (150, &[(30, 1, None)]),
+        TechniqueId::Cyclone => (220, &[(50, 1, None)]),
+        TechniqueId::Stalagmite => (245, &[(44, 0, Some(0)), (60, 1, Some(1)), (90, 2, Some(2))]),
+        TechniqueId::GroundDasher => (190, &[(40, 1, None)]),
+        TechniqueId::GraveGenis => (
+            215,
+            &[
+                (34, 0, Some(0)),
+                (78, 1, Some(1)),
+                (88, 1, Some(1)),
+                (98, 1, Some(1)),
+                (108, 1, Some(1)),
+            ],
+        ),
+        TechniqueId::RagingMist => (220, &[(20, 1, None)]),
+        TechniqueId::DreadedWave => (180, &[(35, 1, None)]),
+        TechniqueId::GravityWell => (225, &[(45, 1, None)]),
+        TechniqueId::Atlas => (170, &[(30, 1, None)]),
+        TechniqueId::EarthBite => (265, &[(30, 1, None), (100, 2, None), (110, 2, None)]),
+        TechniqueId::Photon | TechniqueId::DarkSphere => {
+            (165, &[(10, 1, Some(0)), (60, 2, Some(1))])
+        }
+        _ => bail!("unknown pulse spell {catalogue}"),
     };
-    let source = scene
-        .projectiles
-        .get(1)
-        .context("missing ground pulse contact")?;
-    let rule = source.hit()?;
-    let projectile = resources.scene_projectile(
+    let origin = match catalogue {
+        TechniqueId::TidalWave => SpellOrigin::SceneFixed { position: [0.; 3] },
+        TechniqueId::AirThrustGenis => SpellOrigin::SceneTarget {
+            minimum_height: 176.,
+        },
+        TechniqueId::AquaLaser | TechniqueId::AirBlade => SpellOrigin::SceneCasterAhead {
+            distance: 80.,
+            height: 100.,
+        },
+        TechniqueId::Spread | TechniqueId::GravityWell | TechniqueId::GraveGenis => {
+            SpellOrigin::GroundAtRelease { toward_caster: 1. }
+        }
+        TechniqueId::Atlas => SpellOrigin::SceneTargetPlane {
+            height: 192.,
+            toward_caster: 0.,
+            body_center: true,
+        },
+        TechniqueId::EarthBite => SpellOrigin::SceneTargetPlane {
+            height: 125.,
+            toward_caster: 1.,
+            body_center: false,
+        },
+        TechniqueId::Photon | TechniqueId::DarkSphere => SpellOrigin::FollowingTarget,
+        _ => SpellOrigin::SceneGround { toward_caster: 1. },
+    };
+    let bank = &selected.bank;
+    let banks: &[(u8, &EffectResource)] = match catalogue {
+        TechniqueId::AquaLaser
+        | TechniqueId::Photon
+        | TechniqueId::DarkSphere
+        | TechniqueId::EruptionGenis
+        | TechniqueId::Stalagmite
+        | TechniqueId::GraveGenis => &[(0, bank)],
+        _ => &[(0, bank), (6, bank)],
+    };
+    let mut projectiles = selected.scheduled_projectiles(
         files,
-        &source.projectile,
-        rule,
-        &recoil::Parameters::load(files)?,
-        bank,
-        &[(0, bank), (6, bank)],
+        recoil,
+        resources,
+        contacts.iter().copied(),
+        banks,
     )?;
-    let startup = resources.effect_member(bank, 1)?;
-    Ok(PreparedSpell {
-        projectiles: vec![resonance_battle::SpellProjectile::new(
-            TRANSITION_TICKS + ACTIVE_START_TICKS + pulse_tick + CONTACT_INITIALIZATION_TICKS,
-            projectile,
-        )],
-        startup: Some((
+    if catalogue == TechniqueId::EarthBite {
+        // The second and third pulses erupt below the retained target plane.
+        for pulse in &mut projectiles[1..] {
+            Arc::make_mut(&mut pulse.definition).offset[1] -= 125.;
+        }
+    }
+    let mut spell = stored_spells::scene_spell(&selected.choreography, origin, lifetime)?;
+    spell.projectiles = projectiles;
+    if catalogue != TechniqueId::AquaLaser {
+        let startup = resources.effect_member(bank, 1)?;
+        spell.startup = Some((
             TRANSITION_TICKS + 1,
-            if matches!(
-                catalogue,
-                SPREAD | GROUND_DASHER | RAGING_MIST | GRAVITY_WELL
-            ) {
-                SpellStartup::DeferredEffect(startup)
-            } else {
-                SpellStartup::Effect(startup)
-            },
-        )),
-        ..stored_spells::scene_spell(
-            scene,
             match catalogue {
-                AIR_THRUST | KNIGHT_AIR_THRUST => SpellOrigin::SceneTarget {
-                    minimum_height: 176.,
-                },
-                AIR_BLADE => SpellOrigin::SceneCasterAhead {
-                    distance: 80.,
-                    height: 100.,
-                },
-                CYCLONE | GROUND_DASHER | RAGING_MIST => {
-                    SpellOrigin::SceneGround { toward_caster: 1. }
-                }
-                _ => SpellOrigin::GroundAtRelease { toward_caster: 1. },
+                TechniqueId::AirThrustGenis
+                | TechniqueId::Cyclone
+                | TechniqueId::AirBlade
+                | TechniqueId::EarthBite
+                | TechniqueId::GraveGenis => SpellStartup::Effect(startup),
+                _ => SpellStartup::DeferredEffect(startup),
             },
-            lifetime,
-        )?
-    })
+        ));
+    }
+    Ok(spell)
 }

@@ -2,8 +2,9 @@
 use super::{PreparedAttack, Technique};
 use crate::battle::encounter::resources::Resources;
 use anyhow::{Context, Result};
-use resonance_battle::{AttackEvent, EffectAppearance, HitShape};
+use resonance_battle::{AttackEvent, HitShape};
 use std::sync::Arc;
+use symphonia_constants::TechniqueEffect;
 
 impl Technique {
     pub(super) fn prepare_hurricane_thrust(
@@ -17,9 +18,7 @@ impl Technique {
             .take()
             .context("missing Hurricane Thrust burst hit")?;
         let recoil = resources.recoil;
-        const BURST_EFFECT: u16 = 107;
         const BURST_TICK: u16 = 29;
-        resources.effect(true, &[BURST_EFFECT])?;
         let mut definition = self.prepare_authored_attack(resources, model, timeline)?;
         definition.events.push((
             BURST_TICK,
@@ -31,10 +30,7 @@ impl Technique {
                     HitShape::Cylinder,
                     [100., 50.],
                 )?),
-                appearance: Some(EffectAppearance {
-                    resource: resources.techniques.resource,
-                    member: BURST_EFFECT,
-                }),
+                appearance: Some(resources.technique_effect(TechniqueEffect::ImpactBurst)?),
             },
         ));
         definition.events.sort_by_key(|(at, _)| *at);

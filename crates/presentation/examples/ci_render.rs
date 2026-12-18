@@ -212,7 +212,7 @@ fn setup(
         Backends::from(adapter.backend),
         smoke.backend,
         "unexpected rendering backend: {:?}",
-        &**adapter
+        **adapter
     );
     if smoke.require_cpu {
         assert_eq!(
@@ -222,7 +222,7 @@ fn setup(
             &**adapter
         );
     }
-    println!("Render smoke adapter: {:?}", &**adapter);
+    println!("Render smoke adapter: {:?}", **adapter);
     std::fs::write(
         smoke.directory.join("adapter.json"),
         serde_json::to_vec_pretty(&serde_json::json!({

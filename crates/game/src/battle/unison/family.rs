@@ -1,6 +1,7 @@
 //! Family policies use measured scene placement and the authored participant tracks.
 use super::*;
 use resonance_battle::{AttackOrigin, UnisonPlacement, UnisonRole};
+use symphonia_constants::{BattleCue, BattleSequenceId, BattleStream, UnisonRecipeId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Family {
@@ -25,24 +26,24 @@ enum Family {
 
 impl Family {
     fn from_id(id: u16) -> Option<Self> {
-        Some(match id {
-            301 => Self::PowBlade,
-            302 => Self::CrossThrust,
-            303 => Self::MirageThrust,
-            304 => Self::DarkSerpent,
-            305 => Self::StardustRain,
-            307 => Self::LPunishment,
-            308 => Self::ArchWind,
-            309 => Self::PhotonTempest,
-            310 => Self::Mjollnir,
-            311 => Self::PrismStars,
-            312 => Self::PowDevastation,
-            313 => Self::LTigerBlade,
-            314 => Self::PowSpear,
-            315 => Self::FieryBeast,
-            316 => Self::PhotonBlast,
-            317 => Self::TTigerBlade,
-            318 => Self::PlasmaBlade,
+        Some(match BattleSequenceId::try_from(id).ok()? {
+            BattleSequenceId::PowBlade => Self::PowBlade,
+            BattleSequenceId::CrossThrust => Self::CrossThrust,
+            BattleSequenceId::MirageThrustAndPowerThrust => Self::MirageThrust,
+            BattleSequenceId::DarkSerpent => Self::DarkSerpent,
+            BattleSequenceId::StardustRain => Self::StardustRain,
+            BattleSequenceId::LPunishment => Self::LPunishment,
+            BattleSequenceId::ArchWind => Self::ArchWind,
+            BattleSequenceId::PhotonTempest => Self::PhotonTempest,
+            BattleSequenceId::Mjollnir => Self::Mjollnir,
+            BattleSequenceId::PrismStars => Self::PrismStars,
+            BattleSequenceId::PowDevastation => Self::PowDevastation,
+            BattleSequenceId::LTigerBlade => Self::LTigerBlade,
+            BattleSequenceId::PowSpear => Self::PowSpear,
+            BattleSequenceId::FieryBeast => Self::FieryBeast,
+            BattleSequenceId::PhotonBlast => Self::PhotonBlast,
+            BattleSequenceId::TTigerBlade => Self::TTigerBlade,
+            BattleSequenceId::PlasmaBlade => Self::PlasmaBlade,
             _ => return None,
         })
     }
@@ -160,14 +161,14 @@ pub(super) fn has_pair(native: u16, participants: &[Participant<'_>]) -> bool {
 }
 
 pub(super) fn prepare(
-    combination: &Combination,
+    native: resonance_content::battle_rules::unison::NativeFamily,
     scene: &Scene,
     bank: &EffectResource,
     participants: &[Participant<'_>],
     resources: &mut Resources<'_>,
     actions: &mut ActionDefinitions,
 ) -> Result<Option<UnisonCombination>> {
-    let Some(family) = Family::from_id(combination.native_id) else {
+    let Some(family) = Family::from_id(native.scene) else {
         return Ok(None);
     };
     let candidates: [Vec<_>; 2] = std::array::from_fn(|role| {
@@ -196,7 +197,7 @@ pub(super) fn prepare(
             action::remove_empty_blends(&mut source, actor.null_motions)?;
             let mut attack = action::prepare(&source, actor, bank, resources)?;
             decorate(
-                combination,
+                native,
                 family,
                 role,
                 actor,
@@ -243,18 +244,22 @@ pub(super) fn prepare(
                 let mut pair = [first.character, second.character];
                 pair.sort_unstable();
                 let (voice, speaker) = match (family, pair, first.character) {
-                    (CrossThrust, [Character::Lloyd, Character::Zelos], _) => (0x87a8, first.actor),
+                    (CrossThrust, [Character::Lloyd, Character::Zelos], _) => {
+                        (BattleStream::CrossThrustLloydZelos, first.actor)
+                    }
                     (CrossThrust, [Character::Lloyd, Character::Kratos], _) => {
-                        (0x87a9, first.actor)
+                        (BattleStream::CrossThrustLloydKratos, first.actor)
                     }
                     (CrossThrust, [Character::Zelos, Character::Kratos], _) => {
-                        (0x87aa, first.actor)
+                        (BattleStream::CrossThrustZelosKratos, first.actor)
                     }
-                    (ArchWind, _, Character::Zelos) => (0x87c1, second.actor),
-                    (ArchWind, _, Character::Kratos) => (0x87c2, second.actor),
+                    (ArchWind, _, Character::Zelos) => (BattleStream::ArchWindZelos, second.actor),
+                    (ArchWind, _, Character::Kratos) => {
+                        (BattleStream::ArchWindKratos, second.actor)
+                    }
                     _ => continue,
                 };
-                if let Some(sound) = (resources.sound)(Sound::Stream(voice & 0x7fff))? {
+                if let Some(sound) = (resources.sound)(Sound::from(voice))? {
                     voices.push(([first.actor, second.actor], speaker, sound));
                 }
             }
@@ -269,7 +274,7 @@ pub(super) fn prepare(
 
 #[allow(clippy::too_many_arguments)]
 fn decorate(
-    combination: &Combination,
+    native: resonance_content::battle_rules::unison::NativeFamily,
     family: Family,
     role: usize,
     actor: &Participant<'_>,
@@ -325,7 +330,7 @@ fn decorate(
         }
         attack.events.push((
             attack.end_at,
-            AttackEvent::Sound((resources.sound)(Sound::Cue(126))?),
+            AttackEvent::Sound((resources.sound)(Sound::from(BattleCue::IceImpact))?),
         ));
         for name in settings.end_bones {
             let bone = actor
@@ -352,20 +357,26 @@ fn decorate(
         }
     }
     let voice = match (family, role) {
-        (MirageThrust, 1) => Some(if combination.id == 3 { 0x879e } else { 0x879f }),
-        (DarkSerpent, 1) => Some(0x87a4),
-        (StardustRain, 0) => Some(0x87bb),
-        (LPunishment, 1) => Some(0x87b1),
-        (PhotonTempest, 1) => Some(0x879a),
-        (Mjollnir, 0) => Some(0x87ba),
-        (PrismStars, 0) => Some(0x87c3),
-        (PhotonBlast | PlasmaBlade, 1) => Some(0x87b3),
+        (MirageThrust, 1) => Some(
+            if UnisonRecipeId::try_from(native.recipe) == Ok(UnisonRecipeId::MirageThrust) {
+                BattleStream::MirageThrust
+            } else {
+                BattleStream::PowerThrust
+            },
+        ),
+        (DarkSerpent, 1) => Some(BattleStream::DarkSerpent),
+        (StardustRain, 0) => Some(BattleStream::StardustRain),
+        (LPunishment, 1) => Some(BattleStream::LPunishment),
+        (PhotonTempest, 1) => Some(BattleStream::PhotonTempest),
+        (Mjollnir, 0) => Some(BattleStream::Mjollnir),
+        (PrismStars, 0) => Some(BattleStream::PrismStars),
+        (PhotonBlast | PlasmaBlade, 1) => Some(BattleStream::PhotonBlastOrPlasmaBlade),
         _ => None,
     };
     if let Some(voice) = voice
         && let Some(sound) = resources.voices.absolute(
-            crate::battle::model::ModelSource::Party(actor.character),
-            Some(Sound::Stream(voice & 0x7fff)),
+            crate::battle::model::ModelSource::Party(actor.owner.clone()),
+            Some(Sound::from(voice)),
             &mut resources.sound,
         )?
     {

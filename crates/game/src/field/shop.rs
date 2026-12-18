@@ -4,8 +4,8 @@ use crate::{
     DirectionRepeat,
     menu::{DESCRIPTION_FADE_START, Resources, fade_description, items::Description},
 };
-use anyhow::{Result, ensure};
-use resonance_content::{field_audio::ServiceCue, menu_data::ShopTrade};
+use anyhow::{Context, Result, ensure};
+use resonance_content::{field_audio::ServiceCue, items, menu_data::ShopTrade};
 use resonance_events::input::Button;
 use resonance_events::{Operation, party::Party};
 use std::sync::Arc;
@@ -13,7 +13,6 @@ use std::sync::Arc;
 pub const VISIBLE_ITEMS: usize = 7;
 pub(super) const SLIDE_STEP: u8 = 25;
 pub(super) const OPENING_FADE: u8 = 231;
-const REGAL: u8 = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +43,7 @@ pub enum Focus {
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct Row {
-    pub id: u16,
+    pub id: items::Key,
     pub quantity: u8,
 }
 
@@ -57,7 +56,7 @@ enum Exit {
 #[derive(Clone)]
 pub struct Shop {
     pub resources: Arc<Resources>,
-    pub id: u8,
+    pub id: resonance_content::menu_data::world_map::ShopKey,
     pub choice: Choice,
     pub focus: Focus,
     pub rows: Vec<Row>,
@@ -87,25 +86,27 @@ impl Shop {
         next
     }
     pub fn open(
-        id: u8,
+        id: resonance_content::menu_data::world_map::ShopKey,
         resources: Arc<Resources>,
         party: &mut Party,
         operation: Operation,
     ) -> Result<Self> {
-        ensure!(
-            usize::from(id) < resources.data.world_map.shops.len(),
-            "shop {id} is not cooked"
-        );
-        resources.data.world_map.shops[usize::from(id)].validate(resources.data.items.len())?;
+        let shop = resources
+            .data
+            .world_map
+            .shops
+            .get(&id)
+            .context("shop is not prepared")?;
+        shop.validate(&resources.data.items)?;
         resources.data.world_map.validate_shop_visits()?;
         resources.data.items_text()?;
-        resources.data.shop_text(id)?;
+        resources.data.shop_text(&id)?;
         ensure!(!party.formation.is_empty(), "shop requires a party");
-        party.travel.visited_shops.insert(id);
+        party.travel.visited_shops.insert(id.clone());
         party
             .travel
             .visited_shops
-            .extend(resources.data.world_map.shop_visit_group(id));
+            .extend(shop.visits.iter().cloned());
         Ok(Self {
             resources,
             id,
@@ -132,15 +133,22 @@ impl Shop {
         })
     }
 
-    pub fn selected_item(&self) -> Option<u16> {
-        self.rows.get(self.row).map(|r| r.id)
+    pub fn selected_item(&self) -> Option<&items::Key> {
+        self.rows.get(self.row).map(|r| &r.id)
     }
     pub fn description(&self) -> Description {
         match self.focus {
             Focus::Categories => Description::Category(self.category + 1),
-            Focus::Items | Focus::Characters | Focus::Equipment => self
-                .selected_item()
-                .map_or(Description::None, Description::Item),
+            Focus::Items | Focus::Characters | Focus::Equipment => {
+                self.selected_item().map_or(Description::None, |key| {
+                    Description::Item(
+                        self.resources
+                            .data
+                            .item_ui_handle(key)
+                            .expect("prepared shop item"),
+                    )
+                })
+            }
             _ => Description::None,
         }
     }
@@ -151,18 +159,18 @@ impl Shop {
             ShopTrade::Sell
         }
     }
-    pub fn unit_price(&self, id: u16, party: &Party) -> u32 {
-        let personal = party.has_ex_skill(
-            REGAL,
-            resonance_content::menu_data::ex_effect::SHOP_DISCOUNT,
-        );
-        self.resources.data.items[usize::from(id)].shop_price(self.trade(), personal)
+    pub fn unit_price(&self, key: &items::Key, party: &Party) -> u32 {
+        let personal = party.has_ex_effect(resonance_content::menu_data::ex_effect::SHOP_DISCOUNT);
+        self.resources.data.items[key].shop_price(self.trade(), personal)
     }
     pub fn total(&self, party: &Party) -> u32 {
         self.rows
             .iter()
-            .map(|r| self.unit_price(r.id, party) * u32::from(r.quantity))
-            .sum()
+            .map(|r| {
+                self.unit_price(&r.id, party)
+                    .saturating_mul(u32::from(r.quantity))
+            })
+            .fold(0, u32::saturating_add)
     }
     pub fn take_equipment_request(&mut self) -> bool {
         std::mem::take(&mut self.equipment_requested)
@@ -175,25 +183,26 @@ impl Shop {
     fn rebuild(&mut self, party: &Party) {
         let data = &self.resources.data;
         let mut ids = if self.choice == Choice::Buy {
-            data.world_map.shops[usize::from(self.id)].items.clone()
+            data.world_map.shops[&self.id].items()
         } else {
             party
                 .items
                 .keys()
-                .copied()
-                .filter(|id| {
-                    let item = &data.items[usize::from(*id)];
+                .filter(|key| {
+                    let item = &data.items[*key];
                     item.price != 0 && item.inventory_category() == Some(self.category + 1)
                 })
+                .cloned()
                 .collect()
         };
         if self.choice == Choice::Sell {
-            ids.sort_by_key(|&id| {
-                let item = &data.items[usize::from(id)];
+            ids.sort_by_key(|key| {
+                let item = &data.items[key];
                 (
                     self.category == 0 && !item.field_usable,
                     item.category,
-                    data.item_text(id).ok().map(|text| text.name.as_str()),
+                    data.item_text(key).ok().map(|text| text.name.as_str()),
+                    item.sort_priority(),
                 )
             });
         }
@@ -206,7 +215,7 @@ impl Shop {
         self.category = (self.category + if previous { 6 } else { 1 }) % 7;
         self.rebuild(party);
     }
-    fn adjust_quantity(&mut self, party: &Party, delta: i8) -> bool {
+    fn adjust_quantity(&mut self, party: &Party, delta: i16) -> bool {
         let Some(row) = self.rows.get(self.row) else {
             return false;
         };
@@ -214,9 +223,9 @@ impl Shop {
         let owned = party.items.get(&row.id).copied().unwrap_or(0);
         let maximum = if self.choice == Choice::Buy {
             let capacity = party
-                .item_limit(&self.resources.session.items[usize::from(row.id)])
+                .item_limit(&self.resources.session.items[&row.id])
                 .saturating_sub(owned);
-            let price = self.unit_price(row.id, party);
+            let price = self.unit_price(&row.id, party);
             let affordable = party
                 .gald
                 .saturating_sub(self.total(party))
@@ -226,14 +235,18 @@ impl Shop {
         } else {
             owned
         };
-        let next = (i16::from(quantity) + i16::from(delta)).clamp(0, i16::from(maximum)) as u8;
+        let next = (i16::from(quantity) + delta).clamp(0, i16::from(maximum)) as u8;
         self.rows[self.row].quantity = next;
         next != quantity
     }
 
+    fn basket_empty(&self) -> bool {
+        self.rows.iter().all(|row| row.quantity == 0)
+    }
+
     fn checkout(&mut self, party: &mut Party) -> Result<()> {
+        ensure!(!self.basket_empty(), "shop checkout has an empty basket");
         let total = self.total(party);
-        ensure!(total != 0, "shop checkout has an empty basket");
         ensure!(
             self.choice != Choice::Buy || total <= party.gald,
             "shop basket exceeds available gald"
@@ -244,9 +257,7 @@ impl Shop {
             ensure!(
                 if self.choice == Choice::Buy {
                     u16::from(owned) + u16::from(row.quantity)
-                        <= u16::from(
-                            party.item_limit(&self.resources.session.items[usize::from(row.id)]),
-                        )
+                        <= u16::from(party.item_limit(&self.resources.session.items[&row.id]))
                 } else {
                     row.quantity <= owned
                 },
@@ -255,10 +266,11 @@ impl Shop {
         }
         for row in &mut self.rows {
             if row.quantity != 0 {
-                let delta = row.quantity as i8 * if self.choice == Choice::Buy { 1 } else { -1 };
+                let delta =
+                    i32::from(row.quantity) * if self.choice == Choice::Buy { 1 } else { -1 };
                 ensure!(
                     party
-                        .change_item(&self.resources.session, row.id, delta)
+                        .change_item(&self.resources.session, &row.id, delta)
                         .map_err(anyhow::Error::msg)?,
                     "shop item transfer failed"
                 );
@@ -268,7 +280,7 @@ impl Shop {
         party.add_gald(if self.choice == Choice::Buy {
             -(total as i32)
         } else {
-            total as i32
+            i32::try_from(total).unwrap_or(i32::MAX)
         });
         party.spent_gald = party.spent_gald.min(999_999_999);
         if self.choice == Choice::Buy {
@@ -443,10 +455,7 @@ impl Shop {
                     if self.focus == Focus::Equipment {
                         return Ok(self.adjust_quantity(party, 1).then_some(Navigate));
                     }
-                    if self.total(party) == 0 {
-                        self.adjust_quantity(party, 1);
-                    }
-                    if self.total(party) == 0 {
+                    if self.basket_empty() && !self.adjust_quantity(party, 1) {
                         return Ok(Some(Error));
                     }
                     self.focus = Focus::Confirm { yes: true };
@@ -466,7 +475,7 @@ impl Shop {
                             .then_some(Navigate));
                     }
                     if input.pressed(Button::Ring) {
-                        let changed = self.adjust_quantity(party, i8::MAX);
+                        let changed = self.adjust_quantity(party, i16::from(u8::MAX));
                         return Ok((changed || self.choice == Choice::Buy).then_some(Navigate));
                     }
                 }

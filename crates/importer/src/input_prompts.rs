@@ -1,4 +1,5 @@
 //! Initial engine input icons are exported beside the other editable UI assets.
+use crate::output;
 use anyhow::Result;
 use resonance_content::input_prompts as prompts;
 use std::path::Path;
@@ -7,14 +8,14 @@ const DEFAULT_KTX2: &[u8] = include_bytes!("../../../resources/input-prompts/atl
 const DEFAULT_JSON: &[u8] = include_bytes!("../../../resources/input-prompts/atlas.json");
 const LICENSE: &[u8] = include_bytes!("../../../resources/input-prompts/License.txt");
 
-pub fn cook_input_prompts(library: &Path) -> Result<()> {
+pub fn cook(library: &Path) -> Result<()> {
     let pixels = resonance_asset_writer::texture::ktx2(DEFAULT_KTX2)?;
-    crate::output::write(
+    output::write(
         &library.join(prompts::IMAGE_PATH),
         &resonance_asset_writer::gpu::encode(&pixels)?,
     )?;
-    crate::output::write(&library.join(prompts::MANIFEST_PATH), DEFAULT_JSON)?;
-    crate::output::write(&library.join(prompts::LICENSE_PATH), LICENSE)?;
+    output::write(&library.join(prompts::MANIFEST_PATH), DEFAULT_JSON)?;
+    output::write(&library.join(prompts::LICENSE_PATH), LICENSE)?;
     Ok(())
 }
 
@@ -24,7 +25,7 @@ mod tests {
     #[test]
     fn cooking_exports_the_entire_atlas_and_manifest_and_overwrites_existing_files() -> Result<()> {
         let library = tempfile::tempdir()?;
-        cook_input_prompts(library.path())?;
+        cook(library.path())?;
         let image = std::fs::read(library.path().join(prompts::IMAGE_PATH))?;
         assert!(resonance_asset_writer::gpu::is_native_compressed(&image)?);
         let atlas: prompts::Atlas =
@@ -38,7 +39,7 @@ mod tests {
             atlas.size
         );
         std::fs::write(library.path().join(prompts::IMAGE_PATH), b"old output")?;
-        cook_input_prompts(library.path())?;
+        cook(library.path())?;
         assert_eq!(
             std::fs::read(library.path().join(prompts::IMAGE_PATH))?,
             image

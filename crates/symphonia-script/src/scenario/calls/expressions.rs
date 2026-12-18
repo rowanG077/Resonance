@@ -1,164 +1,190 @@
-//! Block-local expression values; no initial values are assumed for event memory.
+//! Conservative expression values; no initial event-memory values are assumed.
 use crate::{
     NativeCall, Op, Program, Width, scenario,
-    semantics::{self, NativeRegistry},
+    semantics::{self, NativeProcedure},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Default)]
+/// Unknown operands cannot prove a resource identity. Assignment only reads
+/// its right operand; division by zero never establishes a resource identity.
+fn binary(op: u8, left: Slot, right: Slot) -> Option<Value> {
+    if op == 0x10 {
+        return right.value;
+    }
+    let right = right.scalar()?;
+    if matches!(op, 0x14 | 0x15 | 0x34 | 0x35) && right == 0 {
+        return None;
+    }
+    semantics::calculator_binary_value(op, left.scalar()?, right).map(Value::Scalar)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Value {
-    Constant(i32),
-    #[default]
-    Unknown,
+    Scalar(i32),
+    Asset,
 }
 
-impl Value {
-    fn number(self) -> Option<i32> {
-        match self {
-            Self::Constant(value) => Some(value),
-            Self::Unknown => None,
-        }
-    }
-
-    fn unary(self, op: u8) -> Self {
-        let Self::Constant(value) = self else {
-            return Self::Unknown;
-        };
-        Self::Constant(match op {
-            1 | 2 | 6 => value,
-            3 => value.wrapping_add(1),
-            4 => value.wrapping_sub(1),
-            5 => value.wrapping_neg(),
-            7 => !value,
-            8 => i32::from(value == 0),
-            _ => unreachable!(),
-        })
-    }
-
-    fn binary(self, op: u8, right: Self) -> Self {
-        if op == 0x10 {
-            return right;
-        }
-        let (Self::Constant(a), Self::Constant(b)) = (self, right) else {
-            return Self::Unknown;
-        };
-        // Compound assignments calculate the same value, then store through
-        // the left reference.
-        let op = if (0x11..=0x1a).contains(&op) {
-            op + 0x20
-        } else {
-            op
-        };
-        Self::Constant(match op {
-            0x20 => i32::from(a == b),
-            0x21 => i32::from(a != b),
-            0x22 => i32::from(a <= b),
-            0x23 => i32::from(a >= b),
-            0x24 => i32::from(a > b),
-            0x25 => i32::from(a < b),
-            0x26 => i32::from(a != 0 && b != 0),
-            0x27 => i32::from(a != 0 || b != 0),
-            0x31 => a.wrapping_add(b),
-            0x32 => a.wrapping_sub(b),
-            0x33 => a.wrapping_mul(b),
-            0x34 | 0x35 if b == 0 => return Self::Unknown,
-            0x34 => a.wrapping_div(b),
-            0x35 => a.wrapping_rem(b),
-            0x36 => a & b,
-            0x37 => a | b,
-            0x38 => a ^ b,
-            // PowerPC shifts use six count bits and saturate beyond 31.
-            0x39 => a.checked_shl(b as u32 & 63).unwrap_or(0),
-            0x3a => a.checked_shr(b as u32 & 63).unwrap_or(a >> 31),
-            _ => unreachable!(),
-        })
-    }
+// Named cells survive a control-flow merge only if all their bytes agree on
+// the same cell boundaries. The program's asset table covers every named key.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Byte {
+    Scalar(u8),
+    Asset(Width, u8),
 }
+pub(super) type Memory = BTreeMap<u16, Byte>;
 
 #[derive(Clone, Copy)]
 enum Reference {
-    Scalar,
+    Immediate,
     Memory(u16, Width),
     Unknown,
 }
 
 #[derive(Clone, Copy)]
 struct Slot {
-    value: Value,
+    value: Option<Value>,
     reference: Reference,
 }
 
 impl Slot {
     // A value arriving from another block may carry an event-memory reference.
     const UNKNOWN: Self = Self {
-        value: Value::Unknown,
+        value: None,
         reference: Reference::Unknown,
     };
+
+    fn scalar(self) -> Option<i32> {
+        match self.value? {
+            Value::Scalar(value) => Some(value),
+            Value::Asset => None,
+        }
+    }
 }
 
 #[derive(Clone, Default)]
 pub(super) struct Expressions {
     values: Vec<Slot>,
-    arguments: Vec<Value>,
-    result: Value,
-    // Enabled only inside a proved pure lookup. Missing bytes remain unknown.
-    memory: Option<BTreeMap<u16, u8>>,
+    arguments: Vec<Slot>,
+    result: Option<Slot>,
+    // Block-local writes only; missing initial bytes and unproved edges stay unknown.
+    memory: Memory,
+    writes: BTreeSet<u16>,
+    unknown_writes: bool,
 }
 
 impl Expressions {
-    fn load(&self, reference: Reference) -> Value {
+    pub(super) fn with_memory(memory: Memory) -> Self {
+        Self {
+            memory,
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn memory(&self) -> &Memory {
+        &self.memory
+    }
+
+    fn load(&self, reference: Reference) -> Option<Value> {
         let Reference::Memory(offset, width) = reference else {
-            return Value::Unknown;
+            return None;
         };
-        let read = || {
-            let memory = self.memory.as_ref()?;
-            let mut value = 0u32;
-            for byte in 0..width.bytes() {
-                value = (value << 8) | u32::from(*memory.get(&offset.checked_add(byte as u16)?)?);
+        let byte = |i: usize| self.memory.get(&offset.checked_add(i as u16)?).copied();
+        let mut value = match byte(0)? {
+            Byte::Scalar(part) => u32::from(part),
+            Byte::Asset(size, 0) if size == width => {
+                return (1..width.bytes())
+                    .all(|i| byte(i) == Some(Byte::Asset(width, i as u8)))
+                    .then_some(Value::Asset);
             }
-            Some(match width {
-                Width::S8 => i32::from(value as i8),
-                Width::S16 => i32::from(value as i16),
-                Width::S32 => value as i32,
-            })
+            _ => return None,
         };
-        read().map_or(Value::Unknown, Value::Constant)
+        for i in 1..width.bytes() {
+            let Byte::Scalar(part) = byte(i)? else {
+                return None;
+            };
+            value = (value << 8) | u32::from(part);
+        }
+        Some(Value::Scalar(match width {
+            Width::S8 => i32::from(value as i8),
+            Width::S16 => i32::from(value as i16),
+            Width::S32 => value as i32,
+        }))
     }
 
     fn store(&mut self, slot: Slot) {
-        let Some(memory) = &mut self.memory else {
-            return;
-        };
+        let memory = &mut self.memory;
         match slot.reference {
-            Reference::Scalar => {}
-            Reference::Unknown => memory.clear(),
+            Reference::Immediate => {}
+            Reference::Unknown => {
+                memory.clear();
+                self.unknown_writes = true;
+            }
             Reference::Memory(offset, width) => {
-                let bytes = slot.value.number().map(i32::to_be_bytes);
                 for byte in 0..width.bytes() {
                     let Some(address) = offset.checked_add(byte as u16) else {
                         memory.clear();
+                        self.unknown_writes = true;
                         return;
                     };
-                    if let Some(bytes) = bytes {
-                        memory.insert(address, bytes[4 - width.bytes() + byte]);
-                    } else {
-                        memory.remove(&address);
-                    }
+                    self.writes.insert(address);
+                    let part = match slot.value {
+                        Some(Value::Scalar(value)) => {
+                            Byte::Scalar(value.to_be_bytes()[4 - width.bytes() + byte])
+                        }
+                        Some(Value::Asset) => Byte::Asset(width, byte as u8),
+                        None => {
+                            memory.remove(&address);
+                            continue;
+                        }
+                    };
+                    memory.insert(address, part);
                 }
             }
         }
     }
 
-    pub(super) fn arguments(&self, count: usize) -> Option<Vec<Option<i32>>> {
-        let start = self.arguments.len().checked_sub(count)?;
-        Some(self.arguments[start..].iter().map(|v| v.number()).collect())
+    pub(super) fn writes(&self) -> Option<&BTreeSet<u16>> {
+        (!self.unknown_writes).then_some(&self.writes)
     }
 
-    pub(super) fn step(&mut self, op: Op, registry: &NativeRegistry) {
+    pub(super) fn forget(&mut self, writes: Option<&BTreeSet<u16>>) {
+        match writes {
+            Some(writes) => self.memory.retain(|address, _| !writes.contains(address)),
+            None => self.memory.clear(),
+        }
+    }
+
+    pub(super) fn arguments(&self, count: usize) -> Option<Vec<Option<i32>>> {
+        let start = self.arguments.len().checked_sub(count)?;
+        Some(
+            self.arguments[start..]
+                .iter()
+                .map(|slot| slot.scalar())
+                .collect(),
+        )
+    }
+
+    pub(super) fn named_argument(&self, count: usize, index: usize) -> bool {
+        self.arguments
+            .len()
+            .checked_sub(count)
+            .and_then(|start| self.arguments.get(start + index))
+            .is_some_and(|slot| slot.value == Some(Value::Asset))
+    }
+
+    pub(super) fn step(&mut self, op: Op) {
+        self.step_with_effects(op, None);
+    }
+
+    pub(super) fn step_with_effects(&mut self, op: Op, effects: Option<&BTreeSet<u16>>) {
         match op {
+            Op::Asset(_) => self.values.push(Slot {
+                value: Some(Value::Asset),
+                reference: Reference::Immediate,
+            }),
             Op::Push(value) => self.values.push(Slot {
-                value: Value::Constant(value),
-                reference: Reference::Scalar,
+                value: Some(Value::Scalar(value)),
+                reference: Reference::Immediate,
             }),
             Op::Load(offset, width) => {
                 let reference = Reference::Memory(offset, width);
@@ -167,17 +193,23 @@ impl Expressions {
                     reference,
                 });
             }
-            Op::Argument => self.arguments.push(self.result),
-            Op::Calculate(0) => self.result = self.values.pop().unwrap_or(Slot::UNKNOWN).value,
+            Op::Argument => self.arguments.push(self.result.unwrap_or(Slot::UNKNOWN)),
+            Op::Calculate(0) => self.result = self.values.pop(),
             Op::Calculate(op @ 1..=8) => {
                 if let Some(mut slot) = self.values.pop() {
+                    let changed = slot
+                        .scalar()
+                        .and_then(|value| semantics::calculator_unary_value(op, value))
+                        .map(Value::Scalar);
                     if op <= 4 {
                         self.store(Slot {
-                            value: slot.value.unary(if op % 2 == 1 { 3 } else { 4 }),
+                            value: changed,
                             ..slot
                         });
                     }
-                    slot.value = slot.value.unary(op);
+                    if op > 2 {
+                        slot.value = changed;
+                    }
                     self.values.push(slot);
                 }
             }
@@ -190,12 +222,11 @@ impl Expressions {
                 };
                 left.value = if op == 0x0f {
                     match left.reference {
-                        Reference::Scalar => left.value,
-                        Reference::Unknown => Value::Unknown,
+                        Reference::Immediate => left.value,
+                        Reference::Unknown => None,
                         Reference::Memory(offset, width) => {
                             left.reference = right
-                                .value
-                                .number()
+                                .scalar()
                                 .and_then(|index| {
                                     u16::try_from(
                                         i64::from(offset) + i64::from(index) * width.bytes() as i64,
@@ -209,7 +240,7 @@ impl Expressions {
                         }
                     }
                 } else {
-                    left.value.binary(op, right.value)
+                    binary(op, left, right)
                 };
                 if (0x10..=0x1a).contains(&op) {
                     self.store(left);
@@ -217,12 +248,33 @@ impl Expressions {
                 self.values.push(left);
             }
             Op::Native(op) => {
-                if let Some(memory) = &mut self.memory {
-                    memory.clear();
-                }
-                let Some(signature) = registry.get(op) else {
+                let Some(signature) = NativeProcedure::get(op) else {
                     *self = Self::default();
+                    self.unknown_writes = true;
                     return;
+                };
+                let arguments = self
+                    .arguments(signature.arguments.len())
+                    .unwrap_or_default();
+                let declared = signature.memory_effect(&arguments).map(|words| {
+                    words
+                        .iter()
+                        .flat_map(|offset| (0..4).filter_map(|byte| offset.checked_add(byte)))
+                        .collect::<BTreeSet<_>>()
+                });
+                if let Some(writes) = effects.or(declared.as_ref()) {
+                    self.forget(Some(writes));
+                    self.writes.extend(writes);
+                } else {
+                    self.memory.clear();
+                    self.unknown_writes = true;
+                }
+                // The portrait loader returns the selected resource unchanged.
+                // Preserve this identity through the actual argument/value stacks.
+                let returned = if op == NativeCall::LoadPortrait as u8 {
+                    self.arguments.last().and_then(|slot| slot.value)
+                } else {
+                    None
                 };
                 self.arguments.truncate(
                     self.arguments
@@ -230,17 +282,23 @@ impl Expressions {
                         .saturating_sub(signature.arguments.len()),
                 );
                 match signature.returns_value {
-                    Some(true) => self.values.push(Slot {
-                        value: Value::Unknown,
-                        reference: Reference::Scalar,
-                    }),
+                    Some(true) => {
+                        self.store(Slot {
+                            value: returned,
+                            reference: Reference::Memory(0x20, Width::S32),
+                        });
+                        self.values.push(Slot {
+                            value: returned,
+                            reference: Reference::Immediate,
+                        });
+                    }
                     Some(false) => {}
                     None => self.values.clear(),
                 }
-                self.result = Value::Unknown;
+                self.result = None;
             }
-            // This analysis only observes decoded legacy programs. Authored
-            // operations do not expose legacy stack or memory facts.
+            // This analysis only observes decoded scenario programs. Authored
+            // operations do not expose scenario stack or memory facts.
             _ => {
                 *self = Self::default();
             }
@@ -254,29 +312,16 @@ struct Flow {
 }
 
 impl Flow {
-    fn read(program: &Program, analysis: &scenario::Analysis) -> Self {
+    fn read(analysis: &scenario::Analysis) -> Self {
         let mut incoming = BTreeMap::<_, BTreeSet<_>>::new();
-        for &pc in analysis.instructions.keys() {
-            let (op, next) = program.instruction(pc).unwrap();
-            let targets = match op {
-                Op::Jump(target) => [Some(target), None],
-                Op::Call(target) | Op::BranchFalse(target) => [Some(target), Some(next)],
-                Op::Return | Op::End => [None, None],
-                _ => [Some(next), None],
-            };
-            for target in targets.into_iter().flatten() {
+        for (&pc, instruction) in analysis.instructions.iter() {
+            for target in instruction.successors() {
                 incoming.entry(target).or_default().insert(pc);
             }
         }
         Self {
             incoming,
-            entries: analysis
-                .records
-                .iter()
-                .filter(|r| r.active())
-                .map(|r| r.pc)
-                .chain([program.entry()])
-                .collect(),
+            entries: analysis.roots.clone(),
         }
     }
 
@@ -312,7 +357,6 @@ struct Run {
 /// effects and cyclic paths cannot establish a resource declaration.
 fn run(
     program: &Program,
-    registry: &NativeRegistry,
     mut pc: u32,
     mut expressions: Expressions,
     query: Option<(u32, i32)>,
@@ -333,7 +377,7 @@ fn run(
                 continue;
             }
             Op::BranchFalse(target) => {
-                pc = if expressions.result.number()? == 0 {
+                pc = if expressions.result?.scalar()? == 0 {
                     target
                 } else {
                     next
@@ -353,11 +397,11 @@ fn run(
                     && opcode == NativeCall::SelectPartyMember as u8
                     && expressions.arguments(1)? == [Some(-1)]
                 {
-                    expressions.step(op, registry);
-                    expressions.values.last_mut()?.value = Value::Constant(member);
+                    expressions.step(op);
+                    expressions.values.last_mut()?.value = Some(Value::Scalar(member));
                     expressions.store(Slot {
                         reference: Reference::Memory(PARTY_QUERY_RESULT, Width::S32),
-                        value: Value::Constant(member),
+                        value: Some(Value::Scalar(member)),
                     });
                 } else if opcode == call as u8 {
                     break Stop::Argument(pc, expressions.arguments(1)?[0]?);
@@ -369,9 +413,9 @@ fn run(
                 if expressions.values.len() < usize::from(semantics::calculator(opcode)?.inputs) {
                     return None;
                 }
-                expressions.step(op, registry);
+                expressions.step(op);
             }
-            _ => expressions.step(op, registry),
+            _ => expressions.step(op),
         }
         pc = next;
     };
@@ -402,8 +446,7 @@ pub fn finite_arguments(
     analysis: &scenario::Analysis,
     call: NativeCall,
 ) -> BTreeMap<u32, BTreeSet<i32>> {
-    let registry = NativeRegistry::gqseaf();
-    let flow = Flow::read(program, analysis);
+    let flow = Flow::read(analysis);
     let mut output = BTreeMap::new();
     for &entry in analysis.instructions.keys() {
         if !matches!(program.instruction(entry), Some((Op::Load(..), _))) {
@@ -435,12 +478,8 @@ pub fn finite_arguments(
             .map(|member| {
                 run(
                     program,
-                    &registry,
                     entry,
-                    Expressions {
-                        memory: Some(BTreeMap::new()),
-                        ..Expressions::default()
-                    },
+                    Expressions::default(),
                     Some((query, member)),
                     call,
                 )
@@ -480,7 +519,7 @@ pub fn finite_arguments(
             }
             let callers = runs
                 .iter()
-                .map(|r| run(program, &registry, next, r.expressions.clone(), None, call))
+                .map(|r| run(program, next, r.expressions.clone(), None, call))
                 .collect::<Option<Vec<_>>>();
             if let Some(callers) = callers
                 && flow.covers(next, &callers)
@@ -491,4 +530,86 @@ pub fn finite_arguments(
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn portrait_identity_survives_indexed_store_but_not_unproved_native_writes() {
+        fn argument(state: &mut Expressions, value: i32) {
+            for op in [Op::Push(value), Op::Calculate(0), Op::Argument] {
+                state.step(op);
+            }
+        }
+        fn portrait(state: &mut Expressions) -> Option<i32> {
+            for index in 0..13 {
+                if index == 1 {
+                    for op in [
+                        Op::Load(0x100, Width::S32),
+                        Op::Push(2),
+                        Op::Calculate(0x0f),
+                        Op::Calculate(0),
+                        Op::Argument,
+                    ] {
+                        state.step(op);
+                    }
+                } else {
+                    argument(state, 0);
+                }
+            }
+            let resource = state.arguments(13).unwrap()[1];
+            state.step(Op::Native(NativeCall::CreatePortrait as u8));
+            resource
+        }
+        let mut state = Expressions::default();
+        assert_eq!(state.load(Reference::Memory(0x108, Width::S32)), None);
+        for op in [
+            Op::Load(0x100, Width::S32),
+            Op::Push(2),
+            Op::Calculate(0x0f),
+        ] {
+            state.step(op);
+        }
+        argument(&mut state, 0xd0000);
+        for op in [
+            Op::Native(NativeCall::LoadPortrait as u8),
+            Op::Calculate(0x10),
+            Op::Calculate(0),
+        ] {
+            state.step(op);
+        }
+        argument(&mut state, 1);
+        argument(&mut state, 0xd0000);
+        state.step(Op::Native(NativeCall::YieldCommand as u8));
+        assert_eq!(portrait(&mut state), Some(0xd0000));
+        // Choice completion writes 0x24..0x28, invalidating overlapping byte facts.
+        state.store(Slot {
+            value: Some(Value::Scalar(7)),
+            reference: Reference::Memory(0x23, Width::S32),
+        });
+        for value in [0, 1, 2, 0, 0] {
+            argument(&mut state, value);
+        }
+        state.step(Op::Native(NativeCall::ShowChoice as u8));
+        assert_eq!(state.load(Reference::Memory(0x23, Width::S32)), None);
+        assert_eq!(portrait(&mut state), Some(0xd0000));
+        for op in [
+            Op::Asset(0),
+            Op::Calculate(0),
+            Op::Argument,
+            Op::Native(NativeCall::LoadPortrait as u8),
+            Op::Calculate(0),
+        ] {
+            state.step(op);
+        }
+        let result = Reference::Memory(0x20, Width::S32);
+        assert_eq!(state.load(result), Some(Value::Asset));
+        argument(&mut state, 0);
+        state.step(Op::Native(NativeCall::SpawnEvent as u8));
+        assert_eq!(state.load(result), None);
+        assert_eq!(portrait(&mut state), None);
+        assert_eq!(portrait(&mut Expressions::default()), None);
+    }
 }

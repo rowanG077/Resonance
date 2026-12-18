@@ -2,11 +2,18 @@
 use crate::ScenePart;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub type Key = crate::resources::Key<ModelPreview>;
+impl crate::resources::Resource for ModelPreview {
+    const FAMILY: &'static str = "preview_model";
+    const ROOT: &'static str = "models/previews";
+    const ENTRY: &'static str = "model.jsonc";
+    fn validate(&self) -> anyhow::Result<()> {
+        self.validate_definition()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct ModelPreview {
-    /// Captured authoring entry point; never serialized as part of the model.
-    #[serde(skip)]
-    pub document: Option<String>,
     #[serde(
         default = "crate::defaults::unit",
         skip_serializing_if = "crate::defaults::is_unit"
@@ -27,7 +34,7 @@ pub mod document;
 #[cfg(test)]
 mod metadata_tests;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct PreviewPart {
     #[serde(flatten)]
     pub scene: ScenePart,
@@ -87,24 +94,9 @@ impl ModelPreview {
                     "invalid preview animation"
                 );
             }
-            crate::validate_asset_path(&part.scene.mesh)?;
-            for texture in part
-                .scene
-                .textures
-                .iter()
-                .chain(part.scene.clips.iter().map(|clip| &clip.motion))
-            {
-                crate::validate_asset_path(texture)?;
-            }
+            part.scene.validate_definition(|_| true)?;
             anyhow::ensure!(
-                part.scene.translation.iter().all(|v| v.is_finite())
-                    && part.scene.materials.iter().all(|m| m
-                        .color
-                        .iter()
-                        .chain(&m.multiply)
-                        .all(|b| b.texture < part.scene.textures.len()))
-                    && (part.uv_offsets.is_empty()
-                        || part.uv_offsets.len() == part.scene.materials.len())
+                (part.uv_offsets.is_empty() || part.uv_offsets.len() == part.scene.materials.len())
                     && part.uv_offsets.iter().flatten().all(|v| v.is_finite()),
                 "invalid preview part"
             );
@@ -143,7 +135,6 @@ mod tests {
     #[test]
     fn preview_selects_resource_slots_without_pruning_shared_clips() {
         let mut model = ModelPreview {
-            document: None,
             scale: 1.,
             elevation: 0.,
             hidden_geometry: vec![],

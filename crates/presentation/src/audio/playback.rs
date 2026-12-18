@@ -58,11 +58,9 @@ impl PlaybackAssets {
         diagnostics: Diagnostics,
     ) -> Result<Self> {
         let mut snapshot = library.snapshot();
-        let definition: resonance_content::startup::Definition = snapshot.json(
+        let definition = snapshot.document_arc::<resonance_content::startup::Definition>(
             resonance_content::startup::PATH,
-            resonance_content::preparation::JSON_LIMIT,
         )?;
-        definition.validate()?;
         Self::capture(&mut snapshot, &definition, diagnostics, &|| false)
     }
 
@@ -73,84 +71,62 @@ impl PlaybackAssets {
         cancelled: &impl Fn() -> bool,
     ) -> Result<Self> {
         use anyhow::ensure;
-        use resonance_content::{preparation::JSON_LIMIT, startup};
-        let mut samples = resonance_audio::package::SampleCache::default();
-        let result = super::Recording::capture(snapshot, &definition.music, cancelled);
+        use resonance_content::{sound, startup};
         ensure!(!cancelled(), "title audio preparation cancelled");
-        let music = diagnostics
-            .attempt("title music preparation", result)?
-            .map(|music| TitleMusic {
-                music,
-                master_lead_ms: 1185,
-            });
-        // Read cue structure independently so a bad optional music recording does
-        // not hide healthy menu sounds under the existing tolerant policy.
-        let result = (|| -> Result<_> {
-            let cues: startup::Cues<serde_json::Value> =
-                snapshot.json(&definition.cues, JSON_LIMIT)?;
+        let music = snapshot.capture_resource(&definition.music)?;
+        let music = Some(TitleMusic {
+            music: super::Recording::capture(snapshot, &music.file, cancelled)?,
+            master_lead_ms: 1185,
+        });
+        let bank = snapshot
+            .document::<startup::Cues>(&definition.cues)?
+            .clone();
+        ensure!(
+            bank.version == startup::VERSION && !bank.cues.is_empty() && bank.cues.len() <= 1024,
+            "invalid title cue bank"
+        );
+        for required in ["navigate", "confirm", "back", "error"] {
             ensure!(
-                cues.version == startup::VERSION
-                    && !cues.cues.is_empty()
-                    && cues.cues.len() <= 1024,
-                "invalid title cue bank"
+                bank.cues.contains_key(required),
+                "missing required menu cue {required}"
             );
-            let reverbs = match cues.reverbs {
-                Some(reverbs) => reverbs,
-                None => resonance_content::field_audio::mix::Mix::read(snapshot)?.field_reverbs,
-            };
-            for parameters in reverbs {
-                resonance_audio::reverb::validate_parameters(parameters)?;
-            }
-            Ok((cues, reverbs))
-        })();
-        ensure!(!cancelled(), "title audio preparation cancelled");
-        let bank = diagnostics.attempt("title cue preparation", result)?;
-        let cues = if let Some((bank, reverbs)) = bank {
-            let mut cues = std::collections::BTreeMap::new();
-            let mut names = std::collections::BTreeSet::new();
-            for (name, path) in bank.cues {
-                names.insert(name.clone());
-                let result = (|| -> Result<_> {
-                    ensure!(
-                        !name.is_empty() && name.len() <= 128,
-                        "invalid title cue name"
-                    );
-                    let path: String = serde_json::from_value(path)?;
-                    let loaded =
-                        capture_program(snapshot, &path, reverbs, &mut samples, cancelled)?;
-                    ensure!(
-                        loaded.reverbs() == reverbs,
-                        "cue uses a different effects studio"
-                    );
-                    Ok(loaded)
-                })();
-                ensure!(!cancelled(), "title audio preparation cancelled");
-                if let Some(cue) = diagnostics.attempt(&format!("title cue {name}"), result)? {
-                    cues.insert(name, cue);
-                }
-            }
-            for name in ["navigate", "confirm", "back", "error"] {
-                if !names.contains(name) {
-                    diagnostics.report(
-                        &format!("title cue {name}"),
-                        anyhow::anyhow!("missing required menu cue"),
-                    )?;
-                }
-            }
-            (!cues.is_empty()).then(|| {
-                Arc::new(Bank {
-                    sample_rate: resonance_audio::SOURCE_RATE,
-                    reverbs,
-                    cues,
-                })
-            })
-        } else {
-            None
+        }
+        let reverbs = match bank.reverbs {
+            Some(reverbs) => reverbs,
+            None => resonance_content::field_audio::mix::Mix::read(snapshot)?.field_reverbs(),
         };
+        for parameters in reverbs {
+            resonance_audio::reverb::validate_parameters(parameters)?;
+        }
+        let mut samples = resonance_audio::package::SampleCache::default();
+        let mut cues = std::collections::BTreeMap::new();
+        for (name, key) in bank.cues {
+            ensure!(!cancelled(), "title audio preparation cancelled");
+            ensure!(
+                !name.is_empty() && name.len() <= 128,
+                "invalid title cue name"
+            );
+            let definition = snapshot.capture_resource(&key)?;
+            definition.require(sound::Role::Effect)?;
+            let sound::Definition::Effect { file } = definition else {
+                unreachable!()
+            };
+            let loaded = capture_program(snapshot, &file, reverbs, &mut samples, cancelled)
+                .with_context(|| format!("title cue {name}: {key}"))?;
+            ensure!(
+                loaded.reverbs() == reverbs,
+                "cue uses a different effects studio"
+            );
+            cues.insert(name, loaded);
+        }
         ensure!(!cancelled(), "title audio preparation cancelled");
         Ok(Self {
             music,
-            cues,
+            cues: Some(Arc::new(Bank {
+                sample_rate: resonance_audio::SOURCE_RATE,
+                reverbs,
+                cues,
+            })),
             diagnostics,
         })
     }
@@ -526,12 +502,31 @@ mod tests {
             serde_json::to_vec(&program.tables).unwrap(),
         )
         .unwrap();
-        for path in ["cue.json", "back.json"] {
+        for path in [
+            "audio/sounds/test/cue/recipe.jsonc",
+            "audio/sounds/test/back/recipe.jsonc",
+        ] {
+            fs::create_dir_all(root.path().join(path).parent().unwrap()).unwrap();
             fs::write(
                 root.path().join(path),
                 serde_json::to_vec(&resonance_audio::effect::Definition::Synthesized(
                     resonance_audio::effect::Recipe::from_program(&program).unwrap(),
                 ))
+                .unwrap(),
+            )
+            .unwrap();
+        }
+        for (owner, file) in [
+            ("cue", "audio/sounds/test/cue/recipe.jsonc"),
+            ("back", "audio/sounds/test/back/recipe.jsonc"),
+        ] {
+            let folder = root.path().join(format!("audio/sounds/test/{owner}"));
+            fs::create_dir_all(&folder).unwrap();
+            fs::write(
+                folder.join("sound.jsonc"),
+                serde_json::to_vec(&resonance_content::sound::Definition::Effect {
+                    file: file.into(),
+                })
                 .unwrap(),
             )
             .unwrap();
@@ -544,18 +539,18 @@ mod tests {
                 .map(|name| {
                     (
                         name.into(),
-                        if name == "back" {
-                            "back.json"
+                        resonance_content::sound::Key::new(if name == "back" {
+                            "audio/sounds/test/back"
                         } else {
-                            "cue.json"
-                        }
-                        .into(),
+                            "audio/sounds/test/cue"
+                        })
+                        .unwrap(),
                     )
                 })
                 .collect(),
         };
         fs::write(
-            root.path().join("cues.json"),
+            root.path().join("audio/menu.jsonc"),
             serde_json::to_vec(&cues).unwrap(),
         )
         .unwrap();
@@ -569,38 +564,34 @@ mod tests {
 
     #[test]
     fn menu_inherits_the_shared_mix_and_can_override_its_acoustics() -> Result<()> {
-        use resonance_content::field_audio::{
-            MusicReverbs,
-            mix::{Mix, PATH},
-        };
+        use resonance_content::field_audio::mix::{Mix, PATH};
         let root = disk_assets();
         let reverbs = [[0.5, 0.5, 3., 0.5, 0.]; 2];
-        let mix = Mix {
-            music_reverbs: MusicReverbs {
-                presets: reverbs.to_vec(),
-                selectors: vec![],
-            },
-            voice_gains: (0..128).map(|v| v as f32 / 127.).collect(),
-            field_reverbs: reverbs,
-            battle_reverbs: [[0.5, 0.5, 2., 0.5, 0.]; 2],
-        };
+        let mix = Mix::from_native(
+            (0..128).map(|v| v as f32 / 127.).collect(),
+            reverbs,
+            [[0.5, 0.5, 2., 0.5, 0.]; 2],
+        )?;
         fs::write(root.path().join(PATH), serde_json::to_vec(&mix)?)?;
-        for path in ["cue.json", "back.json"] {
+        for path in [
+            "audio/sounds/test/cue/recipe.jsonc",
+            "audio/sounds/test/back/recipe.jsonc",
+        ] {
             let path = root.path().join(path);
             let mut program: serde_json::Value = serde_json::from_slice(&fs::read(&path)?)?;
             program.as_object_mut().unwrap().remove("reverbs");
             fs::write(path, serde_json::to_vec(&program)?)?;
         }
-        let path = root.path().join("cues.json");
+        let path = root.path().join("audio/menu.jsonc");
         let mut cues: resonance_content::startup::Cues = serde_json::from_slice(&fs::read(&path)?)?;
         cues.reverbs = None;
         fs::write(&path, serde_json::to_vec(&cues)?)?;
         let inherited = PlaybackAssets::load(root.path(), Diagnostics::new(true))?;
         assert_eq!(inherited.cues.unwrap().reverbs, reverbs);
-        cues.reverbs = Some(mix.battle_reverbs);
+        cues.reverbs = Some(mix.battle_reverbs());
         fs::write(&path, serde_json::to_vec(&cues)?)?;
         let local = PlaybackAssets::load(root.path(), Diagnostics::new(true))?;
-        assert_eq!(local.cues.unwrap().reverbs, mix.battle_reverbs);
+        assert_eq!(local.cues.unwrap().reverbs, mix.battle_reverbs());
         Ok(())
     }
 
@@ -626,7 +617,7 @@ mod tests {
             resonance_asset_writer::flac::encode(2, 48000, &[12000, -6000].repeat(480), None)?,
         )?;
         fs::write(
-            root.path().join("cue.json"),
+            root.path().join("audio/sounds/test/cue/recipe.jsonc"),
             br#"{
             "kind":"wave", "audio":"replacement.flac"
         }"#,
@@ -644,7 +635,9 @@ mod tests {
         assert_eq!(samples.len(), 1600);
         assert!(
             samples
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .any(|frame| frame[0] > 0. && frame[1] < 0.)
         );
         assert!(samples[1400..].iter().all(|sample| *sample == 0.));

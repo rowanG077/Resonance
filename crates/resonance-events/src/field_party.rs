@@ -1,32 +1,50 @@
 //! Switching the playable character preserves the field position and follow view.
 use crate::{Actor, GameWorld, ResourceLibrary, animation::slot};
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result};
 
 impl GameWorld {
     pub(crate) fn select_party_member(
         &mut self,
         resources: &ResourceLibrary,
-        id: i32,
+        owner: &resonance_content::characters::Key,
     ) -> Result<()> {
-        if id == self.controlled_actor {
-            let actor = self
-                .actors
-                .get(&id)
-                .context("controlled actor is missing")?;
-            if actor.resource == id as u32 {
-                return Ok(());
-            }
+        if self
+            .actors
+            .get(&self.controlled_actor)
+            .is_some_and(|actor| {
+                actor.party_member
+                    && actor.costume_override.is_none()
+                    && actor.character.as_ref() == Some(owner)
+            })
+        {
+            return Ok(());
         }
-        self.replace_party_member(resources, id)
+        self.replace_party_member(resources, owner)
     }
-
     pub(crate) fn replace_party_member(
         &mut self,
         resources: &ResourceLibrary,
-        id: i32,
+        owner: &resonance_content::characters::Key,
     ) -> Result<()> {
-        ensure!((1..=9).contains(&id), "invalid playable party member {id}");
-        self.replace_controlled_model(resources, id, id as u32)
+        let member = self
+            .party
+            .as_ref()
+            .and_then(|party| party.member(owner))
+            .context("selected character is not initialized")?;
+        let model = resources
+            .costume_model(&member.costume)
+            .map_err(anyhow::Error::msg)?;
+        let id = self
+            .party_actor_slot(resources, owner)
+            .map_err(anyhow::Error::msg)?;
+        self.replace_controlled_model(resources, id, model)?;
+        let actor = self
+            .actors
+            .get_mut(&id)
+            .context("selected party actor is missing")?;
+        actor.character = Some(owner.clone());
+        actor.party_member = true;
+        Ok(())
     }
 
     pub(crate) fn replace_controlled_model(
@@ -47,6 +65,9 @@ impl GameWorld {
             .get_mut(&self.controlled_actor)
             .context("controlled actor is missing")?;
         let mut actor = Actor::new(resource, previous.position);
+        actor.character = previous.character.clone();
+        actor.party_member = previous.party_member;
+        actor.native_resource = model.native_resource;
         actor.interaction_disabled = true;
         actor.autonomy = Some(crate::Autonomy::new(crate::Behavior::Player, 0., [0.; 3]));
         // Model initialization evaluates its default clip before the first

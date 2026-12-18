@@ -1,181 +1,320 @@
-//! Image owners, tile coordinate sizes and shared, named portrait tracks.
+//! Named portrait artwork with explicit native-copy adapters.
 use super::*;
+use crate::{
+    font::UiTexture,
+    resources::{Catalogue, NativeBindings, Resource},
+};
+mod copy;
+pub use copy::{
+    NativeCopy, PixelRun, TileRun, copy_named_tiles, copy_tiles, initial_tiles, pixel_runs,
+};
+pub const PATH: &str = "bindings/portraits.jsonc";
+pub const TRACKS: &str = "bindings/portrait-tracks.jsonc";
+pub const COPIES: &str = "bindings/portrait-copies.jsonc";
+pub type Key = crate::resources::Key<Document>;
 
-pub const PATH: &str = "skits/portraits.json";
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Portraits {
-    pub mappings: BTreeMap<u32, String>,
-    pub images: BTreeMap<String, Vec<crate::font::UiTexture>>,
-    pub animations: BTreeMap<String, Animation>,
+#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Document {
+    States {
+        size: [u32; 2],
+        initial: String,
+        states: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        tracks: BTreeMap<String, NamedTrack>,
+    },
+    Layered {
+        base: String,
+        images: BTreeMap<String, UiTexture>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        tracks: BTreeMap<String, NamedTrack>,
+    },
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Animation {
-    pub ids: Vec<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub eyes: Option<Track>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub mouth: Option<Track>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub extra: Option<Track>,
-}
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Track {
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+pub struct NamedTrack {
+    #[serde(default)]
     pub repeat: bool,
-    pub frames: Vec<Frame>,
+    pub frames: Vec<NamedFrame>,
 }
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct Frame {
-    pub duration_ticks: u16,
+pub struct NamedFrame {
+    pub duration_ticks: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<u16>,
-    #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
-    pub position: [i16; 2],
+    pub action: Option<Action>,
 }
-impl Animation {
-    pub fn from_recipe(ids: Vec<u16>, recipe: &PortraitRecipe) -> Result<Self> {
-        let mut tracks = Vec::new();
-        for (frames, repeat) in recipe.tracks.iter().zip(recipe.repeat) {
-            tracks.push(if frames.is_empty() {
-                None
-            } else {
-                Some(Track {
-                    repeat,
-                    frames: frames
-                        .iter()
-                        .map(|frame| {
-                            Ok(Frame {
-                                duration_ticks: u16::try_from(i32::from(frame.ticks) + 1)?,
-                                image: frame.image,
-                                position: frame.position,
-                            })
-                        })
-                        .collect::<Result<_>>()?,
-                })
-            });
+#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    State(String),
+    Layer { image: String, position: [i16; 2] },
+}
+impl Resource for Document {
+    const FAMILY: &'static str = "portrait";
+    const ROOT: &'static str = "portraits";
+    const ENTRY: &'static str = "portrait.jsonc";
+    fn validate(&self) -> Result<()> {
+        let valid_name = |name: &str| !name.is_empty() && !name.chars().any(char::is_control);
+        let (size, tracks) = match self {
+            Self::States {
+                size,
+                initial,
+                states,
+                tracks,
+            } => {
+                ensure!(
+                    !states.is_empty()
+                        && states.contains_key(initial)
+                        && states.keys().all(|name| valid_name(name)),
+                    "portrait initial state is absent"
+                );
+                for path in states.values() {
+                    crate::validate_asset_path(path)?;
+                }
+                (*size, tracks)
+            }
+            Self::Layered {
+                base,
+                images,
+                tracks,
+            } => {
+                let image = images.get(base).context("portrait base layer is absent")?;
+                ensure!(
+                    images.keys().all(|name| valid_name(name)),
+                    "invalid portrait layer name"
+                );
+                for image in images.values() {
+                    image.validate()?;
+                    ensure!(
+                        image.width % TILE_SIZE == 0 && image.height % TILE_SIZE == 0,
+                        "portrait layer dimensions must use the tile grid"
+                    );
+                }
+                ([image.width, image.height], tracks)
+            }
+        };
+        ensure!(
+            size.iter().all(|&v| v > 0 && v <= 1024),
+            "invalid portrait logical size"
+        );
+        ensure!(
+            tracks.keys().all(|name| valid_name(name)),
+            "invalid portrait track name"
+        );
+        for track in tracks.values() {
+            ensure!(!track.frames.is_empty(), "portrait track is empty");
+            for frame in &track.frames {
+                ensure!(
+                    (1..=i32::MAX as u32).contains(&frame.duration_ticks),
+                    "invalid portrait frame duration"
+                );
+                match (&frame.action, self) {
+                    (Some(Action::State(name)), Self::States { states, .. }) => {
+                        ensure!(states.contains_key(name), "unknown portrait state {name}")
+                    }
+                    (Some(Action::Layer { image, position }), Self::Layered { images, .. }) => {
+                        ensure!(images.contains_key(image), "unknown portrait layer {image}");
+                        ensure!(
+                            position
+                                .iter()
+                                .all(|v| i32::from(*v) % TILE_SIZE as i32 == 0),
+                            "portrait layer position must use the tile grid"
+                        );
+                    }
+                    (None, _) => {}
+                    _ => anyhow::bail!(
+                        "portrait track action is incompatible with its representation"
+                    ),
+                }
+            }
         }
-        let [eyes, mouth, extra] = tracks.try_into().unwrap();
+        Ok(())
+    }
+}
+
+/// Only this adapter contains original image/recipe selectors. Native cutouts
+/// remain a complete declared representation for arbitrary valid native calls;
+/// full images override explicitly mapped known structural states.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Bindings {
+    #[serde(skip)]
+    pub portraits: Arc<NativeBindings<Document>>,
+    #[serde(rename = "portrait_recipes")]
+    pub recipes: Arc<BTreeMap<u16, PortraitRecipe>>,
+    #[serde(skip)]
+    pub copies: Arc<BTreeMap<Key, CopySource>>,
+}
+#[derive(symphonia_script::AssetSchema, Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CopySource {
+    pub images: Vec<String>,
+    pub copy: NativeCopy,
+}
+
+fn image(
+    path: &str,
+    size: [u32; 2],
+    read: &mut impl FnMut(&str, usize) -> Result<Option<Arc<[u8]>>>,
+) -> Result<(
+    PortraitImage,
+    [u32; 2],
+    resonance_asset_writer::ktx2::Format,
+)> {
+    crate::validate_asset_path(path)?;
+    let bytes = required(read, path, 64 << 20)?;
+    let physical = resonance_asset_writer::texture::dimensions(&bytes)?;
+    ensure!(
+        physical.iter().all(|&v| v > 0),
+        "empty portrait image {path}"
+    );
+    let format = resonance_asset_writer::gpu::upload_format(&bytes, true)?;
+    Ok((
+        PortraitImage {
+            texture: path.into(),
+            size,
+        },
+        physical,
+        format,
+    ))
+}
+
+fn tile_scale(physical: [u32; 2], logical: [u32; 2]) -> Result<[u32; 2]> {
+    let scale = [physical[0] / logical[0], physical[1] / logical[1]];
+    ensure!(
+        scale.iter().all(|&v| v > 0) && physical == [logical[0] * scale[0], logical[1] * scale[1]],
+        "portrait tile sources need a whole-number physical scale"
+    );
+    Ok(scale)
+}
+
+impl Bindings {
+    pub fn capture(snapshot: &mut Snapshot) -> Result<Self> {
         Ok(Self {
-            ids,
-            eyes,
-            mouth,
-            extra,
+            portraits: captured_document(snapshot, PATH)?,
+            recipes: captured_document(snapshot, TRACKS)?,
+            copies: captured_document(snapshot, COPIES)?,
         })
     }
-    pub fn recipe(&self) -> Result<PortraitRecipe> {
-        ensure!(
-            !self.ids.is_empty(),
-            "portrait animation needs selector IDs"
-        );
-        let mut result = PortraitRecipe::default();
-        for (index, track) in [&self.eyes, &self.mouth, &self.extra]
-            .into_iter()
-            .enumerate()
-        {
-            if let Some(track) = track {
-                ensure!(
-                    !track.frames.is_empty() && track.frames.len() <= 255,
-                    "portrait track needs 1–255 frames"
-                );
-                result.repeat[index] = track.repeat;
-                result.tracks[index] = track
-                    .frames
-                    .iter()
-                    .map(|frame| {
-                        ensure!(
-                            (1..=32767).contains(&frame.duration_ticks),
-                            "portrait frame duration must be 1–32767 ticks"
-                        );
-                        Ok(PortraitFrame {
-                            ticks: (frame.duration_ticks - 1) as i16,
-                            image: frame.image,
-                            position: frame.position,
-                        })
-                    })
-                    .collect::<Result<_>>()?;
-            }
-        }
-        Ok(result)
+    pub fn read(files: &Files) -> Result<Self> {
+        Ok(Self {
+            portraits: resident_document(files, PATH)?,
+            recipes: resident_document(files, TRACKS)?,
+            copies: resident_document(files, COPIES)?,
+        })
     }
-}
-impl Portraits {
-    pub fn resolve(
+    pub fn prepare_selected<'a>(
         &self,
-        mut read: impl FnMut(&str, usize) -> Result<Option<Arc<[u8]>>>,
-    ) -> Result<(BTreeMap<u32, PortraitAsset>, BTreeMap<u16, PortraitRecipe>)> {
-        let mut owners = BTreeMap::new();
-        for (name, paths) in &self.images {
-            validate_path(name)?;
-            let mut images = Vec::new();
-            let mut scale = None;
-            let mut compressed = None;
-            for source in paths {
-                source.validate()?;
-                let path = &source.path;
-                let bytes = required(&mut read, path, 64 * 1024 * 1024)?;
-                let size = [source.width, source.height];
-                let physical = resonance_asset_writer::texture::dimensions(&bytes)?;
-                let image_scale = [physical[0] / size[0], physical[1] / size[1]];
-                ensure!(
-                    physical == [size[0] * image_scale[0], size[1] * image_scale[1]]
-                        && *scale.get_or_insert(image_scale) == image_scale,
-                    "portrait {name}: every image needs the same whole-number resolution scale ({path})"
-                );
-                // Tiles are copied between textures as stored.
-                let blocks = resonance_asset_writer::gpu::is_native_compressed(&bytes)?;
-                ensure!(
-                    *compressed.get_or_insert(blocks) == blocks,
-                    "portrait {name}: every image needs the same texture format ({path})"
-                );
-                images.push(PortraitImage {
-                    texture: path.clone(),
-                    size,
-                });
-            }
-            let size = images
-                .first()
-                .with_context(|| format!("portrait {name} has no base image"))?
-                .size;
-            owners.insert(
-                name.clone(),
-                PortraitAsset {
-                    size,
-                    scale: scale.unwrap_or([1; 2]),
-                    images,
-                },
+        catalogue: &Catalogue<Document>,
+        selected: impl IntoIterator<Item = &'a Key>,
+        read: &mut impl FnMut(&str, usize) -> Result<Option<Arc<[u8]>>>,
+    ) -> Result<BTreeMap<u32, PortraitAsset>> {
+        for (_, key) in self.portraits.iter() {
+            catalogue.get(key)?;
+            ensure!(
+                self.copies.contains_key(key),
+                "native portrait {key} needs declared copy sources"
             );
         }
-        let portraits = self
-            .mappings
-            .iter()
-            .map(|(id, name)| {
-                Ok((
-                    *id,
-                    owners
-                        .get(name)
-                        .with_context(|| format!("unknown portrait {name}"))?
-                        .clone(),
-                ))
-            })
-            .collect::<Result<_>>()?;
-        let mut recipes = BTreeMap::new();
-        for (name, animation) in &self.animations {
-            validate_path(name)?;
-            let recipe = animation
-                .recipe()
-                .with_context(|| format!("portrait animation {name}"))?;
-            for id in &animation.ids {
-                ensure!(
-                    recipes.insert(*id, recipe.clone()).is_none(),
-                    "portrait selector {id} belongs to multiple animations"
-                );
-            }
+        for key in self.copies.keys() {
+            catalogue.get(key)?;
         }
-        Ok((portraits, recipes))
+        let mut portraits = BTreeMap::new();
+        for key in selected {
+            let index = catalogue.resolve(key)?;
+            let (_, document) = catalogue.entry(index)?;
+            document.validate()?;
+            let (size, initial, tracks) = match document {
+                Document::States {
+                    size,
+                    initial,
+                    tracks,
+                    ..
+                } => (*size, initial, tracks),
+                Document::Layered {
+                    base,
+                    images,
+                    tracks,
+                } => ([images[base].width, images[base].height], base, tracks),
+            };
+            let mut asset = PortraitAsset {
+                size,
+                initial: initial.clone(),
+                tracks: tracks.clone(),
+                scale: [1; 2],
+                states: BTreeMap::new(),
+                images: Vec::new(),
+                native_states: BTreeMap::new(),
+                layers: BTreeMap::new(),
+            };
+            if let Document::States { states, .. } = document {
+                for (name, path) in states {
+                    asset
+                        .states
+                        .insert(name.clone(), image(path, size, read)?.0);
+                }
+            }
+            let mut layout = None;
+            let mut add_source = |path: &str, size| -> Result<usize> {
+                let (image, physical, format) = image(path, size, read)?;
+                let scale = tile_scale(physical, size)?;
+                ensure!(
+                    *layout.get_or_insert((scale, format)) == (scale, format),
+                    "portrait {key} tile sources need matching formats/scales"
+                );
+                let index = asset.images.len();
+                asset.images.push(image);
+                asset.scale = scale;
+                Ok(index)
+            };
+            if let Document::Layered { base, images, .. } = document {
+                ensure!(
+                    !self.copies.contains_key(key),
+                    "native copy adapter requires full-state portrait"
+                );
+                for (name, source) in std::iter::once((base, &images[base]))
+                    .chain(images.iter().filter(|(name, _)| *name != base))
+                {
+                    let index = add_source(&source.path, [source.width, source.height])?;
+                    asset.layers.insert(name.clone(), u16::try_from(index)?);
+                }
+            } else if let Some(source) = self.copies.get(key) {
+                asset.native_states = source.copy.tile_states(size)?;
+                ensure!(
+                    source.images.len() == source.copy.images.len(),
+                    "native portrait source paths/shapes differ"
+                );
+                for (path, size) in source.images.iter().zip(&source.copy.images) {
+                    add_source(path, *size)?;
+                }
+                for name in asset.native_states.values() {
+                    ensure!(
+                        asset.states.contains_key(name),
+                        "native portrait {key} full state {name} is absent"
+                    );
+                }
+            }
+            let shapes: Vec<_> = asset.images.iter().map(|image| image.size).collect();
+            for track in asset.tracks.values() {
+                for frame in &track.frames {
+                    if let Some(Action::Layer { image, position }) = &frame.action {
+                        let mut tiles = initial_tiles(asset.size);
+                        copy_named_tiles(
+                            asset.size,
+                            &shapes,
+                            &mut tiles,
+                            &PortraitFrame {
+                                image: Some(asset.layers[image]),
+                                position: *position,
+                                ticks: 0,
+                            },
+                        )?;
+                    }
+                }
+            }
+            portraits.insert(u32::try_from(index)?, asset);
+        }
+        Ok(portraits)
     }
 }
 

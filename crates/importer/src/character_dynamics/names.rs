@@ -1,7 +1,7 @@
 //! Source labels become short editing names; source tags stay importer-only.
 use std::collections::BTreeSet;
 
-pub(super) fn name(source: &str, used: &mut BTreeSet<String>) -> String {
+pub(crate) fn chain_name(source: &str, used: &mut BTreeSet<String>) -> String {
     let source = source
         .split(['_'])
         .take_while(|part| {

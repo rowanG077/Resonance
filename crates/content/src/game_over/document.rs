@@ -2,7 +2,7 @@ use super::Art;
 use crate::{library::Snapshot, preparation};
 use anyhow::{Context, Result, ensure};
 
-pub const PATH: &str = "ui/game-over/game-over.json";
+pub const PATH: &str = "ui/game-over/game-over.jsonc";
 
 impl Art {
     pub fn prepare<B: AsRef<[u8]>>(
@@ -32,7 +32,7 @@ pub fn capture(
     cancelled: &impl Fn() -> bool,
 ) -> Result<()> {
     ensure!(!cancelled(), "game-over preparation cancelled");
-    let art: Art = snapshot.json(PATH, preparation::JSON_LIMIT)?;
+    let art = snapshot.document::<Art>(PATH)?.clone();
     let art = art.prepare(
         |path| snapshot.read(path, preparation::ASSET_LIMIT),
         diagnostics,
