@@ -196,7 +196,40 @@ impl Effects {
             .collect()
     }
 
-    pub fn model_pass(
+    pub fn apply_models(
+        &self,
+        pool: &mut super::model_particles::Pool,
+        particles: &[ParticleFrame],
+        order: &ActorOrder,
+        light: [f32; 3],
+        commands: &mut Commands,
+        surfaces: &mut Assets<TitleSurface>,
+    ) -> Result<()> {
+        pool.retain(particles, commands, surfaces);
+        pool.clear_pose();
+        for (index, particle) in particles.iter().enumerate() {
+            if particle.model.is_none() {
+                continue;
+            }
+            let result = (|| {
+                let (style, pass) = self.model_pass(particle, order)?;
+                pool.apply(particle, style, pass, index, light, commands, surfaces)
+            })();
+            if result.is_err() {
+                pool.hide(particle.id, commands);
+            }
+            self.diagnostics.attempt(
+                &format!(
+                    "battle model particle {}:{}",
+                    particle.resource, particle.member
+                ),
+                result,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn model_pass(
         &self,
         particle: &ParticleFrame,
         actors: &ActorOrder,

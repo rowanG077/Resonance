@@ -1150,35 +1150,14 @@ impl View {
                 surfaces,
             )?;
         }
-        self.model_particles.retain(particles, commands, surfaces);
-        self.model_particles.clear_pose();
-        for (index, particle) in particles.iter().enumerate() {
-            if particle.model.is_none() {
-                continue;
-            }
-            let result = (|| {
-                let (style, pass) = self.effects.model_pass(particle, &order)?;
-                self.model_particles.apply(
-                    particle,
-                    style,
-                    pass,
-                    index,
-                    self.stage.light_position,
-                    commands,
-                    surfaces,
-                )
-            })();
-            if result.is_err() {
-                self.model_particles.hide(particle.id, commands);
-            }
-            self.diagnostics.attempt(
-                &format!(
-                    "battle model particle {}:{}",
-                    particle.resource, particle.member
-                ),
-                result,
-            )?;
-        }
+        self.effects.apply_models(
+            &mut self.model_particles,
+            particles,
+            &order,
+            self.stage.light_position,
+            commands,
+            surfaces,
+        )?;
         let mut actor_shadows = Vec::new();
         for model in frame
             .models
