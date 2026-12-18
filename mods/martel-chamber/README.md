@@ -28,11 +28,12 @@ directions. Disabling the mod while saved here returns you to the world
 map. Enabling it again restores any Glass Orb you were carrying.
 
 The Glass Golem rushes through the front line and calls down crystals on
-the farthest party member. Once its HP falls to 60%, watch the floor.
+the farthest party member. Up close, watch for the second fist as it
+finishes its spin. Once its HP falls to 60%, watch the floor.
 The four puzzle colors return in turn, each followed by a wave of glass.
 The hollow rings leave room to fight at its feet. Back away or guard
-when the center fills in. Watch for a gold mark when it slips past you
-afterward. The mark bursts just before the Golem swings back.
+when the center fills in. If the Golem leaves a gold mark behind as it
+slips past you, step off the mark before it bursts.
 
 The Glass Golem always drops the [Momentum Ring](items/momentum-ring/item.jsonc).
 Anyone can equip it. Each prior hit in the target's current combo adds
