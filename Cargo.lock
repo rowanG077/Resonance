@@ -133,15 +133,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ahx-rs"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "02c9b8d1fab24c57b17922741208cdc44aedb53483a5529872358262c8aa8c8f"
-dependencies = [
- "libm",
-]
-
-[[package]]
 name = "allocator-api2"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2853,12 +2844,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "h4m"
-version = "0.4.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f3d9d059df0b50390cf8d09dbbc924c41f9868a854e025b63603e0985b55bcea"
-
-[[package]]
 name = "half"
 version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4816,21 +4801,18 @@ dependencies = [
 name = "resonance-importer"
 version = "0.7.0"
 dependencies = [
- "ahx-rs",
  "anyhow",
  "cab",
  "encoding_rs",
  "glam 0.34.1",
- "h4m",
+ "nod",
  "resonance-asset-writer",
  "resonance-audio",
- "resonance-audio-cook",
  "resonance-content",
  "resonance-script-content",
  "same-file",
  "serde",
  "serde_json",
- "sha2",
  "symphonia-constants",
  "symphonia-script",
  "symphonia-script-compiler",
