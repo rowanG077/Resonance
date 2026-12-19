@@ -43,6 +43,7 @@ pub(crate) fn entry_lines<A>(
 type Key = resonance_content::sound::Key;
 type Profile = battle_profile::Profile<Key>;
 pub struct Resolver<'a> {
+    transformed: std::collections::BTreeSet<resonance_content::characters::Key>,
     party: &'a battle_profile::Table,
     enemies: BTreeMap<u8, &'a Profile>,
     sounds: resonance_content::resources::Catalogue<resonance_content::sound::Definition>,
@@ -57,6 +58,7 @@ impl<'a> Resolver<'a> {
     ) -> Result<Self> {
         Ok(Self {
             party,
+            transformed: Default::default(),
             colette: ColetteState::Normal,
             enemies: enemies.into_iter().collect(),
             sounds: files
@@ -71,6 +73,29 @@ impl<'a> Resolver<'a> {
     pub fn with_colette_state(mut self, state: ColetteState) -> Self {
         self.colette = state;
         self
+    }
+
+    pub(super) fn with_battle_forms(mut self, members: &[resonance_events::party::Member]) -> Self {
+        self.transformed = members
+            .iter()
+            .filter(|m| m.battle_form().is_some())
+            .map(|m| m.character.clone())
+            .collect();
+        self
+    }
+
+    /// Only the original cast can speak fixed character lines. A form's own
+    /// profile and authored attack cues are already bound to the new speaker.
+    pub(super) fn original_voice(
+        &self,
+        actor: ModelSource,
+        line: Option<Sound>,
+        resolve: impl FnMut(Sound) -> Result<Option<Sound>>,
+    ) -> Result<Option<Sound>> {
+        if matches!(&actor, ModelSource::Party(id) if self.transformed.contains(id)) {
+            return Ok(None);
+        }
+        self.absolute(actor, line, resolve)
     }
 
     pub fn party_table(&self) -> &battle_profile::Table {

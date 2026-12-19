@@ -139,6 +139,7 @@ impl Resources<'_> {
         character: &resonance_content::characters::Key,
         model: Option<&ModelDefinition>,
         null_motions: &BTreeSet<u16>,
+        form: Option<&resonance_content::menu_data::BattleForm>,
         bindings: &mut battle::ActionDefinitions,
     ) -> Result<PartyActions> {
         use resonance_content::{action::Execution, battle_normal::document::Role};
@@ -207,6 +208,11 @@ impl Resources<'_> {
                 .with_context(|| format!("uncaptured arte action {}", entry.action))?;
             let cost = u16::from(entry.rules.tp_cost);
             let core = u16::try_from(entries.resolve(key)?)?;
+            let form_guard = form.is_some_and(|f| &f.guard == key);
+            anyhow::ensure!(
+                !form_guard || matches!(selected.definition.execution, Execution::Martial(_)),
+                "battle form guard {key} must be a martial action"
+            );
             let (action, special_guard) = match selected.definition.execution {
                 Execution::NativeRecipe { original_arte } => {
                     let original =
@@ -290,34 +296,58 @@ impl Resources<'_> {
                 Execution::Martial(_) | Execution::Spell(_) => {
                     let mut action =
                         self.authored(&entry.action, &selected.definition, model, cost)?;
-                    let feedback =
-                        if let battle::ActionExecution::Casting(cast) = &mut action.execution {
-                            let (mut feedback, lead) = self.casting_feedback(
-                                source.clone(),
-                                key,
-                                cast.release.transition_ticks,
-                            )?;
-                            let cast = Arc::make_mut(cast);
-                            cast.incantation_lead = lead;
-                            cast.threat = Some(resonance_battle::CastingThreat {
-                                offensive: entry.rules.capabilities.offensive,
-                                element: entry.rules.element,
-                            });
-                            if cast.release_voice.is_some() {
-                                feedback.release_voice = None;
+                    let feedback = if let battle::ActionExecution::Casting(cast) =
+                        &mut action.execution
+                    {
+                        let (mut feedback, lead) = self.casting_feedback(
+                            source.clone(),
+                            key,
+                            cast.release.transition_ticks,
+                        )?;
+                        let cast = Arc::make_mut(cast);
+                        cast.incantation_lead = lead;
+                        cast.threat = Some(resonance_battle::CastingThreat {
+                            offensive: entry.rules.capabilities.offensive,
+                            element: entry.rules.element,
+                        });
+                        if cast.release_voice.is_some() {
+                            feedback.release_voice = None;
+                        }
+                        Some(feedback)
+                    } else {
+                        if let battle::ActionExecution::Attack(attack) = &mut action.execution {
+                            if form_guard {
+                                attack
+                                    .events
+                                    .insert(0, (0, resonance_battle::AttackEvent::SpecialGuard));
                             }
-                            Some(feedback)
-                        } else {
-                            if let battle::ActionExecution::Attack(attack) = &mut action.execution {
-                                attack.events.insert(0, battle::martial::ARTE_NOTICE);
+                            if let Some(cutin) = form.and_then(|f| f.cutins.get(key)) {
+                                anyhow::ensure!(
+                                    cutin.duration > 0 && cutin.at < attack.end_at,
+                                    "invalid cut-in timing for {key}"
+                                );
+                                let index =
+                                    attack.events.partition_point(|(at, _)| *at <= cutin.at);
+                                attack.events.insert(
+                                    index,
+                                    (
+                                        cutin.at,
+                                        resonance_battle::AttackEvent::Cutin {
+                                            catalogue: resonance_battle::TechniqueId(core),
+                                            duration: cutin.duration,
+                                        },
+                                    ),
+                                );
                             }
-                            None
-                        };
+                            attack.events.insert(0, battle::martial::ARTE_NOTICE);
+                        }
+                        None
+                    };
                     let action = bindings.insert(action);
                     if let Some(feedback) = feedback {
                         self.feedback.casting.insert(action, feedback);
                     }
-                    (action, false)
+                    (action, form_guard)
                 }
                 _ => anyhow::bail!("arte action is not an ordinary martial or spell recipe"),
             };

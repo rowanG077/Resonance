@@ -229,6 +229,10 @@ pub struct TechniqueCapabilities {
     pub revives: bool,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub healing: bool,
+    #[serde(skip_serializing_if = "crate::defaults::is_default")]
+    pub requires_overlimit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hp_below_percent: Option<u8>,
 }
 
 #[derive(
@@ -316,6 +320,21 @@ impl Catalogue {
             .with_context(|| format!("missing arte {key}"))?
             .rules)
     }
+    /// Override a single combatant's repertoire in an encounter-local catalogue.
+    pub fn set_repertoire(
+        &mut self,
+        owner: crate::characters::Key,
+        keys: &[document::Key],
+    ) -> Result<()> {
+        ensure!(
+            keys.iter().collect::<BTreeSet<_>>().len() == keys.len()
+                && keys.iter().all(|key| self.entries.resolve(key).is_ok()),
+            "invalid battle form repertoire for {owner}"
+        );
+        self.learning.insert(owner, keys.to_vec());
+        Ok(())
+    }
+
     pub fn learned_by(&self, owner: &crate::characters::Key) -> Result<&[document::Key]> {
         self.learning
             .get(owner)

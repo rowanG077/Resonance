@@ -166,6 +166,11 @@ impl From<Arc<Prepared>> for Prepared {
     }
 }
 impl Prepared {
+    /// Silent timing placeholders also use the wave player.
+    pub fn is_recording(&self) -> bool {
+        matches!(self, Self::Wave(wave) if !wave.pcm.is_empty())
+    }
+
     pub fn reverbs(&self) -> [[f32; 5]; 2] {
         match self {
             Self::Synthesized(program) => program.reverbs(),

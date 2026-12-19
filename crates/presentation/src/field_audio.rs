@@ -1626,6 +1626,9 @@ impl Frames {
         if !self.stereo {
             output = [(output[0] + output[1]) * 0.5; 2];
         }
+        if let Some(battle) = &mut self.battle {
+            battle.limit_output(&mut output);
+        }
         let output = output.map(|value| {
             if self.movie_active {
                 0.

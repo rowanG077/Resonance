@@ -168,6 +168,37 @@ Bonus rolls follow all ordinary victory rolls. Monsters go first in roster
 order, followed by formations. Entries on each owner roll in item-path order.
 Bonus items leave the Monster Book discovery slots unchanged.
 
+## Narikiri Dolls and battle forms
+
+Create an item at `items/<name>/item.jsonc` with category `doll`, a
+`stack_limit` of 1 and a `properties.battle_form` definition. Set
+`characters` to the allowed wearers. A battle form adds a separate slot to
+the field Equip menu. The wearer keeps their field appearance, equipment
+and stats. Each encounter uses the form equipped at its start.
+
+Use full resource paths in the [battle form definition](../crates/content/src/menu_data/status.rs).
+
+- Set `model` to a battle party model and `profile` to its combat profile.
+  Set a positive `normal_combo_limit`. An optional `weapon` supplies the
+  displayed weapon.
+- List the form's artes in `artes`, including its `guard`. Supply four
+  `shortcuts`, using `null` for empty slots. The guard and starting shortcuts
+  must be base artes.
+- For an elemental variant, set `menu.elemental` to true,
+  `menu.elemental_base` to the base arte path and `rules.element` to the
+  triggering element. Include both artes in the form with matching TP costs
+  and target types.
+- Set `ex_skills.name`, `ex_skills.board` and `ex_skills.initial`. Choose one
+  starting skill from each of the board's four gem levels in ascending order.
+- List eligible Unison artes in `unison_artes`. The first entry is the default
+  and must be a base arte. Use `unison` for the form's participant events in
+  combined attacks and `battle/unison.patch.sym` for new combinations.
+
+To grant the doll at the start of a new game, patch the starting inventory
+in `game/party.patch.sym`. Keep the item, arte and skill paths stable across
+versions. Learned variants, use counts, shortcuts, the Unison selection and
+EX skill progress follow the doll between wearers.
+
 ## Start from a working example
 
 Browse the [example mods](../mods/README.md) to see what each changes and where

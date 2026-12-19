@@ -67,7 +67,8 @@ impl Unison {
         if !capabilities.offensive || capabilities.target != arte::TechniqueTarget::Enemy {
             return None;
         }
-        self.ingredient(entry.menu.elemental_base.as_ref().unwrap_or(key))
+        self.ingredient(key)
+            .or_else(|| self.ingredient(entry.menu.elemental_base.as_ref()?))
     }
 
     /// Resolve the recipe identity while keeping this arte's own placement.

@@ -3,7 +3,10 @@ use resonance_content::menu_data::{Element, Ingredient};
 use resonance_events::party::Party;
 use resonance_game::{
     field::shop::{Choice, Focus, Shop, VISIBLE_ITEMS},
-    menu::items::Description,
+    menu::{
+        equipment::{has_battle_forms, has_distinct_thrust},
+        items::Description,
+    },
 };
 use symphonia_constants::InventoryTab;
 use symphonia_constants::ItemCategory;
@@ -420,12 +423,13 @@ impl Drawing<'_> {
             .items
             .get(key)
             .context("shop equipment rules are not prepared")?;
-        let split_attack = data
-            .items
-            .get(key)
-            .context("shop equipment is not prepared")?
-            .category
-            == ItemCategory::DualBlades;
+        let split_attack = character.battle_form().is_some()
+            || data
+                .items
+                .get(key)
+                .context("shop equipment is not prepared")?
+                .category
+                == ItemCategory::DualBlades;
         if let Some(slot) = definition
             .equipment_kind
             .map(|kind| character.preferred_equipment_slot(kind))
@@ -433,7 +437,7 @@ impl Drawing<'_> {
         {
             let next = self
                 .stats
-                .preview_equipment(data, character, slot, Some(key));
+                .member(data, &party.preview_loadout(member, slot, Some(key)));
             for (row, (key, old, new)) in [
                 (
                     if split_attack {
@@ -568,7 +572,8 @@ impl Drawing<'_> {
             .context("item statistics rules are not prepared")?;
         let character = character.filter(|owner| definition.allowed_characters.contains(owner));
         let stats = self.stats.equipment(item, character);
-        let split_attack = item.category == ItemCategory::DualBlades;
+        let split_attack = item.category == ItemCategory::DualBlades
+            || has_battle_forms(session) && has_distinct_thrust(item);
         self.catalogue_sprite(
             Sprite::ItemImages,
             usize::from(id),

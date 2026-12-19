@@ -1236,6 +1236,33 @@ impl Battle {
         (sequence.age >= window.opens_at).then_some(window)
     }
 
+    /// Links are in priority order. Only a player can hold Attack.
+    pub(crate) fn overlimit_finisher(&self, actor: ActorId) -> Option<crate::ActionKey> {
+        let index = actor.index();
+        let owner = &self.actors[index];
+        let auto = owner.control == Control::Auto;
+        if !owner.overlimit.is_active() || !self.runtime[index].combo.confirmed_contact {
+            return None;
+        }
+        let current = self.combo_technique(actor)?;
+        let held = !auto
+            && self.runtime[index]
+                .control
+                .as_ref()
+                .is_some_and(|control| control.combo_input.attack.held);
+        for link in &self.prepared.actor_setup[index].overlimit_links {
+            if (!link.hold_attack || held)
+                && link.after.contains(&current.catalogue)
+                && let Some(next) = self.prepared_technique(actor, link.finisher)
+                && (!auto || self.technique_enabled(actor, next.action))
+                && self.technique_ready(actor, next.action)
+            {
+                return Some(next.action);
+            }
+        }
+        None
+    }
+
     pub(crate) fn chain_normal(
         &mut self,
         id: ActionId,
@@ -1264,6 +1291,8 @@ impl Battle {
             {
                 return Ok(false);
             }
+        } else if let Some(action) = self.overlimit_finisher(actor) {
+            self.runtime[index].combo.buffered = Some(BufferedAction::Technique(action));
         }
         let Some(pending) = self.runtime[index].combo.buffered.take() else {
             return Ok(false);

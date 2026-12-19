@@ -41,6 +41,27 @@ fn compact_particles_keep_required_geometry_and_explicit_overrides() -> Result<(
 }
 
 #[test]
+fn quad_edits_retain_legacy_corners_and_share_motion_draws() -> Result<()> {
+    let legacy = json!({"vertices":[[1., null, null], [null, null, null], [null, null, null]]});
+    let mut birth: ParticleBirth = serde_json::from_value(legacy.clone())?;
+    assert_eq!(birth.vertices[3], [None; 3]);
+    assert_eq!(serde_json::to_value(&birth)?, legacy);
+    let sample = ValueRange {
+        max: 4.,
+        draw: Some(0),
+        ..ValueRange::fixed(0.)
+    };
+    birth.random_draws = 1;
+    birth.vertices[3][2] = Some(sample);
+    birth.vertex_velocity[3][0] = Some(sample);
+    let mut loaded: ParticleBirth = serde_json::from_value(serde_json::to_value(&birth)?)?;
+    assert_eq!(loaded, birth);
+    loaded.map_draws(|index| Ok(index + 5))?;
+    assert_eq!(loaded.draw_references().collect::<Vec<_>>(), [5, 5]);
+    Ok(())
+}
+
+#[test]
 fn fixed_birth_values_do_not_erase_zero_assignments_or_random_draws() -> Result<()> {
     let event: ScheduledEvent = serde_json::from_value(json!({"at":2,"operation":{
         "kind":"spawn","particle":3,"birth":{"velocity":[null,0,null],"lifetime":30,

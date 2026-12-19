@@ -3,7 +3,92 @@ use super::*;
 use resonance_content::menu_data::{MenuData, Technique, TechniqueUse};
 use symphonia_constants::ServiceCue;
 
+fn forms(data: &SessionData) -> impl Iterator<Item = &resonance_content::menu_data::BattleForm> {
+    data.rules
+        .iter()
+        .flat_map(|rules| rules.items.values())
+        .filter_map(|item| item.properties.battle_form.as_ref())
+}
+
+pub(super) fn is_form_arte(data: &SessionData, id: &ArteKey) -> bool {
+    forms(data).any(|form| form.artes.contains(id))
+}
+
 impl Member {
+    pub fn battle_form(&self) -> Option<&resonance_content::menu_data::BattleForm> {
+        self.form_in(&self.rules.as_ref()?.items)
+    }
+
+    pub(super) fn form_in<'a>(
+        &self,
+        items: &'a resonance_content::menu_data::MenuItems,
+    ) -> Option<&'a resonance_content::menu_data::BattleForm> {
+        items
+            .get(self.narikiri_doll.as_ref()?)?
+            .properties
+            .battle_form
+            .as_ref()
+    }
+
+    /// A variant becomes independently selectable only after permanent learning.
+    pub fn active_arte(&self, id: &ArteKey) -> bool {
+        if let Some(rules) = &self.rules
+            && let Some(form) = self.form_in(&rules.items)
+        {
+            form.artes.contains(id)
+                && (!rules.techniques[id].elemental
+                    || self
+                        .doll_progress
+                        .as_ref()
+                        .is_some_and(|d| d.learned.contains(id)))
+        } else {
+            self.techniques.contains(id)
+        }
+    }
+
+    pub fn active_shortcuts(&self) -> &[Option<ArteKey>; 4] {
+        self.doll_progress
+            .as_ref()
+            .map_or(&self.shortcuts, |d| &d.shortcuts)
+    }
+
+    pub fn active_shortcuts_mut(&mut self) -> &mut [Option<ArteKey>; 4] {
+        self.doll_progress
+            .as_mut()
+            .map_or(&mut self.shortcuts, |d| &mut d.shortcuts)
+    }
+
+    pub fn active_unison_arte(&self) -> Option<&ArteKey> {
+        self.doll_progress
+            .as_ref()
+            .map_or(self.unison_arte.as_ref(), |d| d.unison_arte.as_ref())
+    }
+
+    /// The wearer's choice stays dormant while a doll is equipped.
+    pub fn set_unison_arte(&mut self, technique: Option<ArteKey>) -> bool {
+        let slot = match &mut self.doll_progress {
+            Some(doll) => &mut doll.unison_arte,
+            None => &mut self.unison_arte,
+        };
+        if *slot == technique {
+            return false;
+        }
+        *slot = technique;
+        true
+    }
+
+    pub fn can_assign_unison(&self, id: &ArteKey) -> bool {
+        self.active_arte(id)
+            && self
+                .battle_form()
+                .is_none_or(|f| f.unison_artes.contains(id))
+    }
+
+    /// Bindings may remain dormant while the item is unequipped.
+    pub(super) fn can_bind_arte(&self, data: &SessionData, id: &ArteKey) -> bool {
+        self.techniques.contains(id) || is_form_arte(data, id)
+    }
+
     pub(super) fn acquire_level_techniques(
         &mut self,
         definition: &resonance_content::session::CharacterDefinition,
@@ -48,12 +133,22 @@ impl Member {
         {
             return u16::from(cost);
         }
+        let discount = self.tp_discount(data);
+        if self.battle_form().is_some() {
+            use resonance_content::menu_data::ex_effect as ex;
+            return discount.martial_cost(
+                u16::from(tech.tp),
+                tech.tp_percent.then(|| self.maximum_vitals()[1]),
+                self.has_ex_effect(ex::TP_COST_REDUCTION),
+                self.has_ex_effect(ex::PHYSICAL_ARTE_BOOST),
+            ) as u16;
+        }
         let cost = if tech.tp_percent {
             self.maximum_vitals()[1] / 10
         } else {
             u16::from(tech.tp)
         };
-        self.tp_discount(data).apply(u32::from(cost)) as u16
+        discount.apply(u32::from(cost)) as u16
     }
 }
 
@@ -66,18 +161,45 @@ impl Party {
     ) -> Result<bool, String> {
         let target = self.members.get_mut(member).ok_or("Unknown character.")?;
         if let Some(id) = &technique
-            && (!target.techniques.contains(id) || !data.can_assign_unison(&target.character, id))
+            && (!target.can_assign_unison(id)
+                || !data.can_assign_unison(&target.character, id) && target.battle_form().is_none())
         {
             return Err("Choose a learned arte available for Unison.".into());
         }
-        let changed = target.unison_arte != technique;
-        target.unison_arte = technique;
-        Ok(changed)
+        Ok(target.set_unison_arte(technique))
     }
     /// Forget optional elemental variants across the whole roster, including
     /// reserve members and shortcuts assigned by other characters.
     pub fn forget_elemental_artes(&mut self) {
         self.forget_matching_artes(|_, rules, key| rules.techniques[key].elemental);
+        let mut forgotten = BTreeSet::new();
+        for progress in self.stored_dolls.values_mut().chain(
+            self.members
+                .iter_mut()
+                .filter_map(|m| m.doll_progress.as_mut()),
+        ) {
+            if progress
+                .unison_arte
+                .as_ref()
+                .is_some_and(|id| progress.learned.contains(id))
+            {
+                progress.unison_arte = None;
+            }
+            for slot in &mut progress.shortcuts {
+                if slot
+                    .as_ref()
+                    .is_some_and(|id| progress.learned.contains(id))
+                {
+                    *slot = None;
+                }
+            }
+            forgotten.append(&mut progress.learned);
+        }
+        for index in 0..self.members.len() {
+            for id in &forgotten {
+                self.remove_technique(index, id);
+            }
+        }
     }
 
     /// Restore each member's current T/S path without changing shared artes or
@@ -125,17 +247,17 @@ impl Party {
             && (!self.formation.contains(&shortcut.character)
                 || self
                     .member(&shortcut.character)
-                    .is_none_or(|m| !m.techniques.contains(&shortcut.technique))
+                    .is_none_or(|m| !m.active_arte(&shortcut.technique))
                 || slot < 4 && shortcut.character != character.character)
         {
             return Err("technique is unavailable for this shortcut".into());
         }
         if slot < 4 {
             let id = shortcut.map(|s| s.technique);
-            if character.shortcuts[slot] == id {
+            if character.active_shortcuts()[slot] == id {
                 return Ok(false);
             }
-            self.members[member].shortcuts[slot] = id;
+            self.members[member].active_shortcuts_mut()[slot] = id;
         } else {
             if character.assist_shortcuts[slot - 4] == shortcut {
                 return Ok(false);
@@ -302,7 +424,7 @@ impl Party {
         chord.validate(keymap)?;
         chord = chord.normalized(keymap);
         let target = self.members.get(member).ok_or("Unknown character.")?;
-        if !target.techniques.contains(&technique) {
+        if !target.active_arte(&technique) {
             return Err("Learn this arte before assigning a combo.".into());
         }
         let destination = TechniqueShortcut {

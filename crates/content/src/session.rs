@@ -98,12 +98,20 @@ pub struct ItemDefinition {
     pub stack_limit: u8,
 }
 pub const DEFAULT_ITEM_STACK_LIMIT: u8 = 20;
+pub const NARIKIRI_KIND: symphonia_constants::EquipmentClass =
+    symphonia_constants::EquipmentClass::Narikiri;
+/// The six original equipment indices are also used by event scripts.
+pub const NARIKIRI_SLOT: usize = 6;
+
 impl ItemDefinition {
     pub fn fits_slot(&self, character: &characters::Key, slot: usize) -> bool {
-        symphonia_constants::EquipmentSlot::ALL
-            .get(slot)
-            .is_some_and(|slot| self.equipment_kind == Some(slot.equipment_class()))
-            && self.allowed_characters.contains(character)
+        (if slot == NARIKIRI_SLOT {
+            self.equipment_kind == Some(NARIKIRI_KIND)
+        } else {
+            symphonia_constants::EquipmentSlot::ALL
+                .get(slot)
+                .is_some_and(|slot| self.equipment_kind == Some(slot.equipment_class()))
+        }) && self.allowed_characters.contains(character)
     }
 }
 pub const fn item_stack_limit(category: symphonia_constants::ItemCategory) -> u8 {

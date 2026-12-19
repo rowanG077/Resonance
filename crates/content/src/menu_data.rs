@@ -268,6 +268,16 @@ impl MenuData {
     pub(crate) fn prepare_rules(files: &crate::prepared::Files) -> Result<PreparedRules> {
         let items = crate::items::load(files)?;
         let techniques = crate::arte::document::load(files)?;
+        for (key, item) in &items.menu {
+            if let Some(form) = &item.properties.battle_form {
+                ensure!(
+                    item.category == symphonia_constants::ItemCategory::Doll,
+                    "battle form requires a doll item: {key}"
+                );
+                form.validate(&techniques)
+                    .with_context(|| format!("invalid Narikiri Doll {key}"))?;
+            }
+        }
         let source = files.document::<document::Presentation>(PRESENTATION_PATH)?;
         let monster_labels = files.document_arc::<crate::monster::Labels>(MONSTER_BOOK_PATH)?;
         let world = files.document::<world_map::document::Document>(WORLD_MAP_PATH)?;

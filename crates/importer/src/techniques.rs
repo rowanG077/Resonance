@@ -122,6 +122,7 @@ fn capabilities(flags: u32, ai_target_scope: AiTargetScope) -> TechniqueCapabili
         offensive: flags & 0x100 != 0,
         revives: flags & 0x2000 != 0,
         healing: flags & 0x200 != 0,
+        ..Default::default()
     }
 }
 

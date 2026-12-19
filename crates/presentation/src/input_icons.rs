@@ -214,7 +214,7 @@ pub(crate) fn track_device(
             member
                 .arte_bindings
                 .iter()
-                .filter(|binding| member.techniques.contains(&binding.technique))
+                .filter(|binding| member.active_arte(&binding.technique))
                 .map(|binding| &binding.chord)
         });
     let configured = configured_inputs(&map, chords);

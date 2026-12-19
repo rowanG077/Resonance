@@ -19,6 +19,7 @@ impl Party {
         );
         self.recover_content(data)?;
         self.bind_rules(data);
+        self.recover_dolls(data);
         self.gald = self.gald.min(MAX_GALD);
         self.grade_hundredths = self.grade_hundredths.min(MAX_GRADE);
         self.unison_gauge = self.unison_gauge.min(MAX_UNISON_GAUGE);

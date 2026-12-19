@@ -775,7 +775,12 @@ pub(super) fn gather(
                             ActorId::from_index(actor_index).ok()?,
                             actor,
                             member,
-                            party.members[member].arte_bindings.as_slice(),
+                            party.members[member]
+                                .arte_bindings
+                                .iter()
+                                .filter(move |binding| {
+                                    party.members[member].active_arte(&binding.technique)
+                                }),
                         ))
                     }),
             );

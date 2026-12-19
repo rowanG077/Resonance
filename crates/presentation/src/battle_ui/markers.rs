@@ -129,6 +129,12 @@ impl Markers {
         fraction: f32,
     ) -> Result<[Batch; COUNT]> {
         let mut batches = std::array::from_fn(|_| Batch::default());
+        // Unison teleports the target into and out of its staging area.
+        // Discard the old follow path across those cuts.
+        let staged = frame.unison.as_ref().is_some_and(|run| {
+            use resonance_battle::UnisonPhase::*;
+            matches!(run.phase, Staging | CombinationPose | Restoring)
+        });
         let Some(projection) = Projection::new(frame) else {
             self.tracks = Default::default();
             return Ok(batches);
@@ -170,7 +176,7 @@ impl Markers {
                     );
                 }
             }
-            if !super::show_combat_indicators(frame) {
+            if staged || !super::show_combat_indicators(frame) {
                 continue;
             }
             let Some(anchor) = markers.target else {

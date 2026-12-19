@@ -65,7 +65,7 @@ pub fn prepare(
             guard: select(|v| v.guard.clone())?,
             interrupted_cast: select(|v| v.interrupted_cast.clone())?,
             stunned: if colette {
-                resolver.absolute(
+                resolver.original_voice(
                     actor.clone(),
                     Some(Sound::from(BattleCue::ColetteStunned)),
                     &mut resolve,

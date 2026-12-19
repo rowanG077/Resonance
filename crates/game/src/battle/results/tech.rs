@@ -109,7 +109,7 @@ impl Candidate {
                 ensure!(
                     technique
                         .as_ref()
-                        .is_none_or(|id| target.techniques.contains(id)),
+                        .is_none_or(|id| target.can_assign_unison(id)),
                     "Unison arte is not learned"
                 );
                 let id = technique
@@ -122,8 +122,7 @@ impl Candidate {
                     Err(_) if id.is_none() => {}
                     Err(error) => return Err(error),
                 }
-                let changed = target.unison_arte != technique;
-                target.unison_arte = technique;
+                let changed = target.set_unison_arte(technique);
                 Ok(EditResult { changed, cue: None })
             }
             Edit::RemoveBinding { member, technique } => {
@@ -226,7 +225,7 @@ impl Candidate {
                     .get(member)
                     .context("Tech member is missing")?;
                 ensure!(
-                    target.techniques.contains(&technique),
+                    target.active_arte(&technique),
                     "cannot enable an unlearned technique"
                 );
                 let changed = target.disabled_techniques.contains(&technique) == enabled;

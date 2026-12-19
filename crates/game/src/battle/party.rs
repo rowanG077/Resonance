@@ -161,7 +161,7 @@ pub fn loadout(
     member: &Member,
     character: impl Into<Option<Character>>,
 ) -> Result<Loadout> {
-    let character = character.into();
+    let character = character.into().filter(|_| member.battle_form().is_none());
     validate_member(menus, member)?;
     let compound = |effect| member.has_ex_effect(effect);
     let traits = member.equipment_traits(menus);
@@ -307,7 +307,7 @@ pub fn loadout(
                 },
             },
             contact: resonance_battle::ContactTraits {
-                technique_balance: member.technique_balance,
+                technique_balance: member.active_balance(),
                 endure: member.has_ex_effect(ex::ENDURE),
                 hard_hit: compound(ex::HARD_HIT),
                 air_brake: compound(ex::AIR_BRAKE),
@@ -475,7 +475,9 @@ fn affinity(value: i16) -> Affinity {
 
 /// Normal combo capacity starts with the character baseline, then applies equipped skills.
 pub(super) fn normal_combo_limit(member: &Member, character: Option<Character>) -> u8 {
-    let base = if member.has_ex_effect(ex::SIX_HIT_COMBO) {
+    let base = if let Some(form) = member.battle_form() {
+        form.normal_combo_limit
+    } else if member.has_ex_effect(ex::SIX_HIT_COMBO) {
         6
     } else if matches!(
         character,
@@ -492,6 +494,7 @@ pub(super) fn normal_combo_limit(member: &Member, character: Option<Character>) 
         3
     };
     base + u8::from(member.has_ex_effect(ex::ADDITIONAL_COMBO))
+        + u8::from(member.has_ex_effect(ex::ADD_COMBO_2))
 }
 
 #[cfg(test)]

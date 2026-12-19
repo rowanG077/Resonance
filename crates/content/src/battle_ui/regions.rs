@@ -16,6 +16,12 @@ pub struct HudRegions {
 }
 
 impl HudRegions {
+    /// The original action banner has one wider tile for Presea.
+    pub fn notice_face(index: usize) -> [u16; 4] {
+        let x = 64 + 32 * index as u16 + if index > 6 { 8 } else { 0 };
+        [x, 104, if index == 6 { 40 } else { 32 }, 32]
+    }
+
     pub fn new(notice_icon_origins: [[u16; 2]; 4]) -> Self {
         let mut targets = [[48, 256, 144, 64]; 5];
         targets[0] = [0, 256, 48, 64];

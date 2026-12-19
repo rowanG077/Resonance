@@ -440,7 +440,10 @@ impl Battle {
                 },
             );
         }
-        if self.begin_contact_recovery(id, true, cues) {
+        // Keep integrating recoil normally. Only defer the transition that
+        // would end the combo, including a breakfall between strikes.
+        let hold_combo = (remaining <= 1 || kind.contact()) && self.mystic_combo_pending(id);
+        if !hold_combo && self.begin_contact_recovery(id, true, cues) {
             return Ok(true);
         }
         let actor = &mut self.actors[index];
@@ -456,7 +459,8 @@ impl Battle {
         } else {
             remaining <= 1
         };
-        if (landed || (!kind.contact() && actor.reaction.recover_in_air))
+        if !hold_combo
+            && (landed || (!kind.contact() && actor.reaction.recover_in_air))
             && (kind.breakfall_allowed() || timer_finished)
         {
             self.finish_combo_recovery(id, cues);

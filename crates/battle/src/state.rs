@@ -254,13 +254,16 @@ impl Actor {
         }
     }
 
-    pub(crate) fn recover_flat_hp(&mut self, amount: i32) {
-        let weak = self.conditions.effective().contains(Condition::Weak);
-        let cap = if weak {
+    pub(crate) fn hp_recovery_cap(&self) -> i32 {
+        if self.conditions.effective().contains(Condition::Weak) {
             self.equipment.max_hp / 2
         } else {
             self.equipment.max_hp
-        };
+        }
+    }
+
+    pub(crate) fn recover_flat_hp(&mut self, amount: i32) {
+        let cap = self.hp_recovery_cap();
         if self.hp < cap {
             self.hp = self.hp.saturating_add(amount.max(0)).min(cap);
         }
@@ -273,12 +276,7 @@ impl Actor {
         }
         let nominal =
             (i64::from(self.equipment.max_hp) * percent / 100).clamp(1, i64::from(i32::MAX)) as i32;
-        let weak = self.conditions.effective().contains(Condition::Weak);
-        let cap = if weak {
-            self.equipment.max_hp / 2
-        } else {
-            self.equipment.max_hp
-        };
+        let cap = self.hp_recovery_cap();
         let hp = if self.hp < cap {
             self.hp.saturating_add(nominal).min(cap)
         } else {
@@ -1095,6 +1093,8 @@ pub struct Battle {
     pub(crate) actor_emission_centers: Vec<[f32; 3]>,
     pub(crate) volleys: BTreeMap<ActionId, crate::release::Volley>,
     pub(crate) random: Random,
+    /// Voice variation follows speculative clones without consuming combat rolls.
+    pub(crate) voice_random: Random,
     pub(crate) model_requests: Vec<crate::ModelRequest>,
     pub(crate) models: Option<crate::Models>,
     pub(crate) projectiles: BTreeMap<ProjectileId, Projectile>,
@@ -1252,7 +1252,10 @@ impl Battle {
         action: crate::ActionKey,
     ) -> Result<(), Rejection> {
         let owner = &self.actors[actor.index()];
-        if self.learned_technique(actor, action).is_none() || !owner.conditions.arte_queue_allowed()
+        let technique = self
+            .learned_technique(actor, action)
+            .ok_or(Rejection::Unavailable)?;
+        if !owner.conditions.arte_queue_allowed() || !technique.meets_activation_requirements(owner)
         {
             return Err(Rejection::Unavailable);
         }
@@ -1372,6 +1375,7 @@ impl Battle {
             ),
             actors,
             random: Random::new(prepared.random_seed),
+            voice_random: Random::new(!prepared.random_seed),
             model_requests: Vec::new(),
             models: None,
             camera: prepared.camera,
@@ -3385,6 +3389,7 @@ impl Battle {
             _ => 0,
         };
         sequence.unison = true;
+        sequence.elemental_change = action != request.action;
         sequence.combo = None;
         self.cancel_pending_item(request.actor);
         self.interrupt_actor(request.actor, cues);
@@ -3462,6 +3467,7 @@ impl Battle {
             sequence.definition = definition;
         }
         self.select_weapon_trail_palette(request.actor, action);
+        sequence.elemental_change = selected != request.action && action == selected;
         sequence.learning = learning;
         if learning {
             self.request_timed_hold(crate::casting::LEARNING_HOLD_TICKS, None);
@@ -3483,6 +3489,9 @@ impl Battle {
                 .prepared
                 .technique(request.actor, action)
                 .map(|row| row.capabilities);
+            if technique.is_some_and(|row| row.requires_overlimit) {
+                self.end_overlimit(request.actor)?;
+            }
             self.initialize_normal(&mut sequence);
             let combo = &mut self.runtime[index].combo;
             if sequence.normal.is_some() && combo.last.is_some() {
@@ -3763,6 +3772,7 @@ impl Battle {
         aim: Option<[f32; 3]>,
     ) -> Result<ProjectileId> {
         let position = match definition.motion.origin {
+            crate::ProjectileOrigin::ActorFloor => [position[0], 0., position[2]],
             crate::ProjectileOrigin::TargetFloor => {
                 let target = self.actor(target)?.position;
                 [target[0], 0., target[2]]

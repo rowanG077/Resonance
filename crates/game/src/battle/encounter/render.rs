@@ -930,6 +930,7 @@ mod tests {
         let common = bank(BTreeMap::from([(2, vec![texture("common", true, 2)])]));
         let enemy = bank(BTreeMap::from([(2, vec![texture("owner", true, 2)])]));
         let material = TrailMaterial {
+            smooth: false,
             texture: Some(TrailTexture::Enemy { slot: 2 }),
             palette: 1,
             additive: true,

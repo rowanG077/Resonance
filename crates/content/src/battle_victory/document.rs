@@ -9,6 +9,8 @@ use crate::{
 use anyhow::Context;
 use std::collections::BTreeMap;
 
+pub type NamedEvent = Event<crate::sound::Key, crate::sound::Key>;
+
 mod groups;
 pub use groups::{NamedGroup, NamedSelection, RandomBits};
 pub const SELECTORS: [&str; 5] = [
@@ -53,7 +55,7 @@ pub struct Performance {
 #[serde(deny_unknown_fields)]
 pub struct Timeline {
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub events: Option<Vec<(u16, Event)>>,
+    pub events: Option<Vec<(u16, NamedEvent)>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsupported_reason: Option<String>,
 }
@@ -133,7 +135,25 @@ pub fn capture<'a>(
                     costume: Some(costume.clone()),
                     selector,
                     motion: performance.motion,
-                    timeline: timeline.events,
+                    timeline: timeline
+                        .events
+                        .map(|events| {
+                            let sounds =
+                                snapshot.library().catalogue::<crate::sound::Definition>()?;
+                            events
+                                .into_iter()
+                                .map(|(tick, event)| {
+                                    let bound = event.try_map(
+                                        |key| {
+                                            sounds.bind_sound(&key, crate::sound::Role::ActionVoice)
+                                        },
+                                        |key| sounds.bind_sound(&key, crate::sound::Role::Effect),
+                                    )?;
+                                    Ok((tick, bound))
+                                })
+                                .collect::<Result<Vec<_>>>()
+                        })
+                        .transpose()?,
                     unsupported_reason: timeline.unsupported_reason,
                 })
             })();

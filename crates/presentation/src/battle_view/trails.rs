@@ -515,7 +515,12 @@ impl Trail {
         } else {
             None
         };
-        Ok(ribbon_vertices(
+        let build = if ribbon.material.smooth {
+            ribbon_vertices::<64>
+        } else {
+            ribbon_vertices::<EDGE_SAMPLES>
+        };
+        Ok(build(
             from,
             to,
             head.as_deref(),
@@ -681,12 +686,11 @@ impl RibbonPath<'_> {
         }
     }
 
-    fn opacity(self, slice: usize) -> f32 {
+    fn opacity(self, slice: f32) -> f32 {
         if self.count < 3 {
             0.
         } else {
-            (HEAD_ALPHA - 16. * slice as f32 - FADE_PER_UPDATE * f32::from(self.fade)).max(0.)
-                / 255.
+            (HEAD_ALPHA - 16. * slice - FADE_PER_UPDATE * f32::from(self.fade)).max(0.) / 255.
         }
     }
 
@@ -761,16 +765,16 @@ impl Edge {
 }
 
 /// Keep shared poses aligned while the leading interval grows and discarded tail intervals shrink.
-fn sampled_edge(
+fn sampled_edge<const N: usize>(
     from: RibbonPath,
     to: RibbonPath,
     row: usize,
     visual_head: Option<&[Vec3]>,
     alpha: f32,
-) -> [Vec3; EDGE_SAMPLES] {
+) -> [Vec3; N] {
     let old = from.edge(row);
     if alpha == 0. || to.head.is_none() && from.count == to.count {
-        return std::array::from_fn(|i| old.point(old.length() * (i as f32 / EDGE_SAMPLES as f32)));
+        return std::array::from_fn(|i| old.point(old.length() * (i as f32 / N as f32)));
     }
     let next = to.edge(row);
     let added = if to.head.is_some() && to.count >= 2 {
@@ -787,7 +791,7 @@ fn sampled_edge(
         if i == 0 {
             return head;
         }
-        let distance = length * (i as f32 / EDGE_SAMPLES as f32);
+        let distance = length * (i as f32 / N as f32);
         if distance < front {
             let t = distance / front;
             return old.points[0].lerp(next.point(added * t), alpha)
@@ -804,7 +808,49 @@ fn sampled_edge(
     })
 }
 
-fn ribbon_vertices(
+/// A soft cross-section from grip to tip, with a narrow white glint at
+/// blade length and a feathered outside edge. Each band follows the same
+/// spline samples, so its boundary is shared even in a tight turn.
+fn blade_glow<const N: usize>(
+    inner: &[Vec3; N],
+    outer: &[Vec3; N],
+    colors: &[[f32; 4]; N],
+) -> Vertices {
+    // (fraction of blade length, white mix, opacity)
+    const PROFILE: [(f32, f32, f32); 9] = [
+        (0., 0., 0.),
+        (0.17, 0., 0.045),
+        (0.48, 0., 0.22),
+        (0.75, 0.12, 0.36),
+        (0.92, 0.30, 0.62),
+        (0.987, 0.95, 1.),
+        (1., 0.65, 0.88),
+        (1.025, 0.18, 0.32),
+        (1.10, 0., 0.),
+    ];
+    let mut data = Vertices::default();
+    let sample = |i: usize, (along, white, opacity): (f32, f32, f32)| {
+        let [r, g, b, a] = colors[i];
+        let tint = Vec3::new(r, g, b).lerp(Vec3::ONE, white);
+        (
+            inner[i].lerp(outer[i], along),
+            tint.extend(a * opacity).to_array(),
+        )
+    };
+    for i in 0..N - 1 {
+        let mut a = sample(i, PROFILE[0]);
+        let mut b = sample(i + 1, PROFILE[0]);
+        for &stop in &PROFILE[1..] {
+            let c = sample(i, stop);
+            let d = sample(i + 1, stop);
+            data.quad([a.0, b.0, c.0, d.0], [[0.; 2]; 4], [a.1, b.1, c.1, d.1]);
+            (a, b) = (c, d);
+        }
+    }
+    data
+}
+
+fn ribbon_vertices<const N: usize>(
     from: RibbonPath,
     to: RibbonPath,
     visual_head: Option<&[Vec3]>,
@@ -820,24 +866,45 @@ fn ribbon_vertices(
     if from.count.max(to.count) < 2 {
         return data;
     }
+    let rows = first.len();
     let [u, v, width, height] = material.uv.map(f32::from);
-    let u_step = width / EDGE_SAMPLES as f32;
-    let v_step = -height / (first.len() - 1) as f32;
+    // Sample smooth ribbons between texel centers so linear filtering
+    // never picks up the adjacent artwork in the atlas.
+    let inset = if material.smooth { 0.5 } else { 0. };
+    let u_step = (width - 2. * inset) / N as f32;
+    let v_step = -(height - 2. * inset) / (rows - 1) as f32;
     let rgb = if highlighted { [1.; 3] } else { material.color };
-    let colors: [_; EDGE_SAMPLES] = std::array::from_fn(|i| {
-        let opacity = from.opacity(i).lerp(to.opacity(i), alpha);
+    let colors: [_; N] = std::array::from_fn(|i| {
+        let slice = i as f32 * (EDGE_SAMPLES - 1) as f32 / (N - 1) as f32;
+        let opacity = from.opacity(slice).lerp(to.opacity(slice), alpha);
         [rgb[0], rgb[1], rgb[2], opacity]
     });
-    let edge = |row| sampled_edge(from, to, row, visual_head, alpha);
+    let edge = |row| sampled_edge::<N>(from, to, row, visual_head, alpha);
     let mut top = edge(0);
-    for row in 0..first.len() - 1 {
+    if material.smooth && material.texture.is_none() && rows == 2 {
+        return blade_glow(&top, &edge(1), &colors);
+    }
+    for row in 0..rows - 1 {
         let bottom = edge(row + 1);
-        let v0 = v + height + row as f32 * v_step.trunc();
-        let v1 = (v0 + v_step.floor()) / size[1] as f32;
-        for i in 0..EDGE_SAMPLES - 1 {
-            // Each quad uses an integer origin and texel width within its atlas rectangle.
-            let u0 = (u + i as f32 * u_step).trunc();
-            let u1 = (u0 + u_step.trunc()) / size[0] as f32;
+        let (v0, v1) = if material.smooth {
+            let at = |i: usize| v + height - inset + i as f32 * v_step;
+            (at(row), at(row + 1))
+        } else {
+            let v0 = v + height + row as f32 * v_step.trunc();
+            (v0, v0 + v_step.floor())
+        };
+        let v1 = v1 / size[1] as f32;
+        for i in 0..N - 1 {
+            // Original ribbons snap each panel to whole texels. Smooth ribbons
+            // share the boundary even when a panel is narrower than one texel.
+            let (u0, u1) = if material.smooth {
+                let at = |i: usize| u + inset + i as f32 * u_step;
+                (at(i), at(i + 1))
+            } else {
+                let u0 = (u + i as f32 * u_step).trunc();
+                (u0, u0 + u_step.trunc())
+            };
+            let u1 = u1 / size[0] as f32;
             let (u0, v0) = (u0 / size[0] as f32, v0 / size[1] as f32);
             data.quad(
                 [top[i], top[i + 1], bottom[i], bottom[i + 1]],
@@ -867,6 +934,7 @@ mod tests {
         .snapshot();
         let actor = ActorId::from_index(0)?;
         let material = TrailMaterial {
+            smooth: false,
             texture: None,
             palette: 0,
             additive: false,

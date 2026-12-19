@@ -31,6 +31,7 @@ pub(super) enum EquipmentKind {
 /// Verified CPU/art inputs can also enumerate required audio during cooking.
 /// A live encounter resolves available audio before binding simulation requests.
 pub struct Assets {
+    pub authored_cutins: BTreeMap<u16, resonance_content::font::UiTexture>,
     pub setup: Setup,
     pub(super) events: Option<crate::battle::event::Plan>,
     event_audio: Selection,
@@ -116,6 +117,9 @@ impl EncounterScene<Option<Arc<SourceBank>>> {
 }
 
 pub(super) struct PartyInput {
+    pub(super) form_unison: Option<crate::battle::unison::FormTracks>,
+    pub(super) form_weapon: Option<battle_model::Weapon>,
+    pub(super) event_body: Option<Box<(battle_model::Party, battle_profile::ProfileBody)>>,
     pub character: resonance_content::characters::Key,
     pub(super) actions: BTreeSet<resonance_content::action::Key>,
     pub(super) native_skills: BTreeSet<u16>,

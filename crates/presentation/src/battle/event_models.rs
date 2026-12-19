@@ -1,12 +1,10 @@
 //! Scene events sample the prepared battle artwork without changing combat playback.
 use anyhow::{Context as ContextExt, Result, ensure};
-use resonance_battle::{
-    Actor, ActorId, Battle, BattleFrame, ModelDefinition, ModelSample, ModelSampler,
-};
-use resonance_content::{battle_event::Scene, model_preview::PreviewPart, prepared::Files};
+use resonance_battle::{Actor, ActorId, BattleFrame, ModelDefinition, ModelSample, ModelSampler};
+use resonance_content::{model_preview::PreviewPart, prepared::Files};
 use resonance_events::{Face, animation::AnimationSource};
 use resonance_game::battle::{
-    encounter::{RenderInstances, RenderModel},
+    encounter::{Prepared, RenderInstances, RenderModel},
     event::Playback,
 };
 use std::{
@@ -43,13 +41,11 @@ pub(super) struct State {
 }
 
 impl State {
-    pub fn new(
-        files: &Files,
-        scenes: &[Arc<Scene>],
-        core: &Battle,
-        characters: &[resonance_content::characters::Key],
-        render: &mut Vec<RenderModel>,
-    ) -> Result<Self> {
+    pub fn new(files: &Files, prepared: &mut Prepared) -> Result<Self> {
+        let scenes = prepared.lifecycle.event_scenes();
+        let core = &prepared.core;
+        let characters = &prepared.characters;
+        let render = &mut prepared.models;
         let frame = core.snapshot();
         let models = core.models().context("battle event has no actor models")?;
         let boss = frame
@@ -105,7 +101,13 @@ impl State {
                 .state
                 .clone();
             template.availability = resonance_battle::ActorAvailability::Active;
-            let mut definition = if slot < frame.actors.len() {
+            let mut definition = if let Some((scale, body)) = characters
+                .get(slot)
+                .and_then(|character| prepared.event_bodies.get(character))
+            {
+                template.body.scale = *scale;
+                (**body).clone()
+            } else if slot < frame.actors.len() {
                 (**models.definition(id).context("missing battle event body")?).clone()
             } else {
                 template.body = Default::default();

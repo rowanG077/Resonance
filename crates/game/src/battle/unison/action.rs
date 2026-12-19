@@ -1,6 +1,67 @@
 //! Resolve scene participant tracks through the ordinary attack owner.
 use super::*;
-use resonance_content::{battle_action::ActionPose, battle_normal::Event};
+use resonance_content::{
+    battle_action::{ActionPose, ContactAttachments},
+    battle_normal::Event,
+};
+
+impl FormTrack {
+    pub(super) fn apply(
+        &self,
+        source: &mut resonance_content::battle_martial::Attack,
+    ) -> Result<()> {
+        // A form with a target-relative crossing supplies its own takeoff,
+        // flight and turn. The original dash must not resume after landing.
+        let traverses = self
+            .events
+            .iter()
+            .any(|(_, event)| matches!(event, Event::TraverseTarget { .. }));
+        let performance = |event: &Event| {
+            matches!(
+                event,
+                Event::Pose(_)
+                    | Event::Voice(_)
+                    | Event::AnimationRate(_)
+                    | Event::Trail { .. }
+                    | Event::WeaponVisibility { .. }
+            ) || traverses
+                && matches!(
+                    event,
+                    Event::TraverseTarget { .. }
+                        | Event::Forward(_)
+                        | Event::Vertical(_)
+                        | Event::Gravity(_)
+                        | Event::PassThrough(_)
+                        | Event::Turn(_)
+                )
+        };
+        // Preserve scene timing. Bind the native contact windows
+        // to the form's weapon or body, never to a bone on the original rig.
+        source.events.retain_mut(|(_, event)| {
+            if let Event::Contact(contact) = event {
+                contact.attachments = match contact.attachments {
+                    ContactAttachments::Groups(_) => ContactAttachments::Groups(vec![0]),
+                    // An index on the native rig is meaningless on the form.
+                    _ => ContactAttachments::BodyCenter {},
+                };
+            }
+            !performance(event) && !matches!(event, Event::VoiceChoice { .. })
+        });
+        anyhow::ensure!(
+            self.events
+                .iter()
+                .any(|(t, e)| *t == 0 && matches!(e, Event::Pose(_)))
+                && self
+                    .events
+                    .iter()
+                    .all(|(t, e)| *t <= source.duration && performance(e)),
+            "invalid Unison performance track"
+        );
+        source.events.extend_from_slice(&self.events);
+        source.events.sort_by_key(|(at, _)| *at);
+        Ok(())
+    }
+}
 
 pub(super) fn prepare(
     source: &resonance_content::battle_martial::Attack,

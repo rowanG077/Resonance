@@ -72,7 +72,7 @@ impl Drawing<'_> {
                 self.highlight([28., y, 580., 24.], 255);
                 cursor = [32., y + 8.];
             }
-            let learned = member.techniques.contains(key);
+            let learned = member.active_arte(key);
             self.fitted_text(
                 &page.data.technique_text(key)?.name,
                 [40., y + 1.],
@@ -164,6 +164,16 @@ impl Drawing<'_> {
                     .enumerate()
                 {
                     self.text_size(text, [28., 358. + line as f32 * 22.], [16., 20.], WHITE)?;
+                }
+                if let Some(doll) = &member.doll_progress {
+                    let uses = doll.uses.get(&selected.technique).copied().unwrap_or(0);
+                    self.fitted_text(
+                        &format!("{}: {uses}", page.data.label("tech_usage")?),
+                        [332., 402.],
+                        [16., 20.],
+                        168.,
+                        GOLD,
+                    )?;
                 }
                 self.text_size(
                     &format!(
@@ -307,7 +317,7 @@ impl Drawing<'_> {
                     }
                 }
                 let id = if slot < 4 {
-                    member.shortcuts[slot].as_ref()
+                    member.active_shortcuts()[slot].as_ref()
                 } else if let Some(shortcut) = &member.assist_shortcuts[slot - 4] {
                     self.text_size(
                         page.character_name(
@@ -386,7 +396,7 @@ impl Drawing<'_> {
             let [x, y] = position(offset);
             let tech = &data.techniques[key];
             let tech_text = data.technique_text(key)?;
-            let color = if !member.techniques.contains(key) {
+            let color = if !member.active_arte(key) {
                 1
             } else if auto && member.disabled_techniques.contains(key) {
                 DISABLED
@@ -549,7 +559,13 @@ impl Drawing<'_> {
                 [456., 336.],
             );
         }
-        if let Some(&uses) = caster.technique_uses.get(key).filter(|n| **n != 0) {
+        if let Some(&uses) = caster
+            .doll_progress
+            .as_ref()
+            .map_or(&caster.technique_uses, |d| &d.uses)
+            .get(key)
+            .filter(|n| **n != 0)
+        {
             // Draw each complete description below the next description during a crossfade,
             // before the usage frame and glyphs.
             let text_plane = self.plane;

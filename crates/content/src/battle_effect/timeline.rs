@@ -164,8 +164,30 @@ impl PolarSpread {
 fn empty<const N: usize>(values: &[Option<ValueRange>; N]) -> bool {
     values.iter().all(Option::is_none)
 }
-fn vertices_empty(values: &[[Option<ValueRange>; 3]; 3]) -> bool {
+type QuadEdits = [[Option<ValueRange>; 3]; 4];
+
+fn vertices_empty(values: &QuadEdits) -> bool {
     values.iter().all(empty)
+}
+
+// Older documents contain just the first three corners. Keep that encoding
+// when the fourth corner retains its template position.
+fn read_vertices<'de, D: serde::Deserializer<'de>>(reader: D) -> Result<QuadEdits, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Corners {
+        Four(QuadEdits),
+        Three([[Option<ValueRange>; 3]; 3]),
+    }
+    Ok(match Corners::deserialize(reader)? {
+        Corners::Four(all) => all,
+        Corners::Three([a, b, c]) => [a, b, c, [None; 3]],
+    })
+}
+
+fn write_vertices<S: serde::Serializer>(values: &QuadEdits, writer: S) -> Result<S::Ok, S::Error> {
+    let count = if empty(&values[3]) { 3 } else { 4 };
+    values[..count].serialize(writer)
 }
 
 #[derive(
@@ -277,9 +299,16 @@ pub struct ParticleBirth {
     pub size_velocity: [Option<ValueRange>; 3],
     #[serde(skip_serializing_if = "empty")]
     pub size_acceleration: [Option<ValueRange>; 3],
-    /// Direct edits to the first three authored quad vertices.
+    /// Per-corner position and motion, in triangle strip order.
+    #[serde(
+        skip_serializing_if = "vertices_empty",
+        serialize_with = "write_vertices",
+        deserialize_with = "read_vertices"
+    )]
+    #[asset_schema(as = "Vec<[Option<ValueRange>; 3]>")]
+    pub vertices: QuadEdits,
     #[serde(skip_serializing_if = "vertices_empty")]
-    pub vertices: [[Option<ValueRange>; 3]; 3],
+    pub vertex_velocity: QuadEdits,
     #[serde(skip_serializing_if = "empty")]
     pub color: [Option<ValueRange>; 4],
     #[serde(skip_serializing_if = "empty")]
@@ -347,6 +376,7 @@ impl ParticleBirth {
             .chain(&self.size_velocity)
             .chain(&self.size_acceleration)
             .chain(self.vertices.iter().flatten())
+            .chain(self.vertex_velocity.iter().flatten())
             .chain(&self.color)
             .chain(&self.end_color)
             .chain(&self.uv)
@@ -378,6 +408,7 @@ impl ParticleBirth {
             .chain(&mut self.size_velocity)
             .chain(&mut self.size_acceleration)
             .chain(self.vertices.iter_mut().flatten())
+            .chain(self.vertex_velocity.iter_mut().flatten())
             .chain(&mut self.color)
             .chain(&mut self.end_color)
             .chain(&mut self.uv)

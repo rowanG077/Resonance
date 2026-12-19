@@ -116,9 +116,16 @@ fn settings(family: Family) -> Settings {
     }
 }
 
-fn phase(family: Family, role: usize, character: Character) -> Option<usize> {
+fn phase(family: Family, role: usize, actor: &Participant<'_>) -> Option<usize> {
+    if let Some(track) = actor.track {
+        // Cross Thrust uses identical ingredients. Input order assigns the lanes.
+        if family == CrossThrust {
+            return Some(role);
+        }
+        return (usize::from(track.role) == role).then_some(usize::from(track.phase));
+    }
     use Character::*;
-    match (family, role, character) {
+    match (family, role, actor.character) {
         (PowBlade, 0, Lloyd) | (PowDevastation, 0, Presea) | (PowSpear, 0, Zelos) => Some(0),
         (PowBlade | PowDevastation, 1, Colette) | (PowSpear, 0, Kratos) => Some(1),
         (PowSpear, 1, Colette) => Some(2),
@@ -153,10 +160,10 @@ pub(super) fn has_pair(native: u16, participants: &[Participant<'_>]) -> bool {
         return false;
     };
     participants.iter().any(|first| {
-        phase(family, 0, first.character).is_some()
-            && participants.iter().any(|second| {
-                first.actor != second.actor && phase(family, 1, second.character).is_some()
-            })
+        phase(family, 0, first).is_some()
+            && participants
+                .iter()
+                .any(|second| first.actor != second.actor && phase(family, 1, second).is_some())
     })
 }
 
@@ -174,7 +181,7 @@ pub(super) fn prepare(
     let candidates: [Vec<_>; 2] = std::array::from_fn(|role| {
         participants
             .iter()
-            .filter_map(|actor| phase(family, role, actor.character).map(|phase| (actor, phase)))
+            .filter_map(|actor| phase(family, role, actor).map(|phase| (actor, phase)))
             .collect()
     });
     if candidates.iter().any(Vec::is_empty)
@@ -188,20 +195,27 @@ pub(super) fn prepare(
     let mut roles: [Vec<UnisonRole>; 2] = Default::default();
     for role in 0..2 {
         for &(actor, variant) in &candidates[role] {
-            let mut source = scene
+            let original = scene
                 .actions
                 .get(&(variant as u8))
                 .context("missing combination participant track")?
-                .prepared()?
-                .clone();
-            action::remove_empty_blends(&mut source, actor.null_motions)?;
+                .prepared()?;
+            let mut source = original.clone();
+            let clock = if let Some(track) = actor.track {
+                track.apply(&mut source)?;
+                // The original pose waits clock the partner's shared effect cues.
+                original
+            } else {
+                action::remove_empty_blends(&mut source, actor.null_motions)?;
+                &source
+            };
             let mut attack = action::prepare(&source, actor, bank, resources)?;
             decorate(
                 native,
                 family,
                 role,
                 actor,
-                &source,
+                clock,
                 &settings,
                 scene,
                 bank,
@@ -241,6 +255,9 @@ pub(super) fn prepare(
     if matches!(family, CrossThrust | ArchWind) {
         for &(first, _) in &candidates[0] {
             for &(second, _) in &candidates[1] {
+                if first.track.is_some() || second.track.is_some() {
+                    continue;
+                }
                 let mut pair = [first.character, second.character];
                 pair.sort_unstable();
                 let (voice, speaker) = match (family, pair, first.character) {
@@ -332,7 +349,13 @@ fn decorate(
             attack.end_at,
             AttackEvent::Sound((resources.sound)(Sound::from(BattleCue::IceImpact))?),
         ));
-        for name in settings.end_bones {
+        let release = actor.track.and_then(|track| track.release_bone.as_deref());
+        let bones = if actor.track.is_some() {
+            release.as_slice()
+        } else {
+            settings.end_bones
+        };
+        for name in bones {
             let bone = actor
                 .model
                 .skeleton
@@ -373,7 +396,8 @@ fn decorate(
         (PhotonBlast | PlasmaBlade, 1) => Some(BattleStream::PhotonBlastOrPlasmaBlade),
         _ => None,
     };
-    if let Some(voice) = voice
+    if actor.track.is_none()
+        && let Some(voice) = voice
         && let Some(sound) = resources.voices.absolute(
             crate::battle::model::ModelSource::Party(actor.owner.clone()),
             Some(Sound::from(voice)),
@@ -403,9 +427,11 @@ fn decorate(
         // The prepared movement timestamp already includes the pose waits.
         attack.events.push((
             at,
+            // Retain a short wake through contact. The particle trails
+            // already persist behind the swords during the recovery.
             AttackEvent::UnisonFeedback {
-                duration: 60,
-                limit: 8,
+                duration: 24,
+                limit: 3,
             },
         ));
     }

@@ -10,6 +10,7 @@ use symphonia_constants::BattleCue;
 use symphonia_constants::CommonEffect;
 
 pub(crate) struct HostMember<'a> {
+    pub form: Option<&'a FormTracks>,
     pub actor: ActorId,
     pub character: &'a characters::Key,
     pub model: &'a ModelDefinition,
@@ -103,6 +104,7 @@ pub(crate) fn prepare_host(
                 action::prepare(
                     &track,
                     &Participant {
+                        track: None,
                         actor: actor.actor,
                         character: original_character,
                         owner: actor.character,
@@ -210,7 +212,15 @@ pub(crate) fn prepare_host(
                     if let Some(character) = resources.voices.original_role(
                         &crate::battle::model::ModelSource::Party(actor.character.clone()),
                     )? {
+                        let track = match actor.form {
+                            Some(form) => match form.get(&combination.scene) {
+                                Some(track) => Some(track),
+                                None => continue,
+                            },
+                            None => None,
+                        };
                         participants.push(Participant {
+                            track,
                             actor: actor.actor,
                             character,
                             owner: actor.character,
