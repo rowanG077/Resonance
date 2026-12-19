@@ -369,6 +369,18 @@ fn protection_has_an_explicit_persistent_or_timed_lifetime() {
             .conditions
             .prepare_buff(buff, false)
             .commit(&mut owner);
+        // Restore and Anti-Magic can refresh a summon blessing of the same type.
+        let timed = match condition {
+            PhysicalBarrier => Some(Buff::PhysicalBarrier { persistent: false }),
+            MagicalBarrier => Some(Buff::MagicalBarrier { persistent: false }),
+            _ => None,
+        };
+        if persistent && let Some(buff) = timed {
+            owner
+                .conditions
+                .prepare_buff(buff, false)
+                .commit(&mut owner);
+        }
         assert_eq!(owner.conditions.base(), condition.into());
         let hit = crate::HitCondition {
             condition: ailment,
@@ -396,6 +408,7 @@ fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
             .prepare_buff(Buff::Quartz(element), false)
             .commit(&mut owner);
         assert_eq!(owner.elements.enchantment, Some(element));
+        assert_eq!(owner.conditions.remaining(Quartz), Some(1200));
     }
     for _ in 0..1200 {
         owner.advance_conditions(true);
@@ -409,10 +422,15 @@ fn quartz_replacement_and_expiry_clear_the_enchantment_together() {
             .base()
             .intersects(ConditionSet::of(&[Quartz, Enchanted]))
     );
+    owner.conditions = owner.conditions.with_traits(Traits {
+        extended_duration: true,
+        ..Default::default()
+    });
     owner
         .conditions
-        .prepare_buff(Buff::Quartz(Element::Wind), false)
+        .prepare_buff(Buff::Quartz(Element::Wind), true)
         .commit(&mut owner);
+    assert_eq!(owner.conditions.remaining(Quartz), Some(2250));
     assert!(owner.conditions.cure(Cure::All));
     assert!(owner.conditions.active_effects().is_empty());
 }
