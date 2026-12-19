@@ -131,7 +131,7 @@ fn cast_learning_replaces_only_available_commit_selected_spells() -> anyhow::Res
                 benefit: crate::SpellBenefit::Stat {
                     condition: crate::conditions::Condition::AttackUp,
                     percent: 15,
-                    duration: 30,
+                    duration: Some(30),
                 },
                 targets: crate::RecoveryTargets::Target,
                 effect: None,

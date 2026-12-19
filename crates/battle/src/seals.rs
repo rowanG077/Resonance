@@ -6,6 +6,12 @@ const STAT_REDUCTION_PERCENT: i16 = -10;
 const BASE_SUCCESS_PERCENT: u16 = 25;
 const LUCK_PER_PERCENT: u16 = 10;
 
+/// The caster's Prolong applies before the recipient's duration modifier.
+pub(crate) fn duration(base: u16, prolonged: bool) -> u32 {
+    let ticks = u32::from(base);
+    if prolonged { ticks + ticks / 2 } else { ticks }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct SealDefinition {
     pub condition: Condition,
@@ -32,6 +38,7 @@ impl SealDefinition {
 impl Battle {
     pub(crate) fn apply_recovery_down(
         &mut self,
+        owner: ActorId,
         target: ActorId,
         color: [u8; 3],
         cues: &mut Vec<Cue>,
@@ -40,16 +47,9 @@ impl Battle {
         if !actor.available() {
             return Ok(());
         }
+        let prolonged = self.actor(owner)?.equipment.contact.prolong;
         let actor = &mut self.actors[target.index()];
-        if actor
-            .conditions
-            .apply_hit(crate::HitCondition {
-                condition: Condition::RecoveryDown,
-                chance: 100,
-                value: 0,
-            })
-            .is_none()
-        {
+        if !actor.conditions.apply_recovery_down(prolonged) {
             return Ok(());
         }
         let position = actor.condition_label_origin();
@@ -144,17 +144,11 @@ impl Battle {
                 return Ok(false);
             }
         }
-        let duration = u32::from(seal.duration);
-        let duration = if prolonged {
-            duration + duration / 2
-        } else {
-            duration
-        };
         let recipient = &mut self.actors[target.index()];
         recipient.conditions.apply_stat_condition(
             seal.condition,
             STAT_REDUCTION_PERCENT,
-            duration,
+            duration(seal.duration, prolonged),
             false,
         );
         let origin = recipient.effect_origin();

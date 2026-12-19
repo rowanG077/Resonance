@@ -25,6 +25,11 @@ pub fn prepare(
         contact.cooldown = rule.hit.cooldown;
     }
     let startup = resources.effect_member(bank, TechniqueEffect::FireBall.raw())?;
+    // The resident slot survives the last launch. Its first callback follows release.
+    let duration = rule
+        .duration
+        .checked_add(1)
+        .context("Fire Ball duration overflow")?;
     Ok(resonance_battle::PreparedSpell {
         projectiles: [4, 12, 20]
             .into_iter()
@@ -42,6 +47,6 @@ pub fn prepare(
             .collect(),
         startup: Some((0, resonance_battle::SpellStartup::Effect(startup))),
         sound,
-        ..resonance_battle::PreparedSpell::new(resonance_battle::SpellOrigin::Caster, 20)
+        ..resonance_battle::PreparedSpell::new(resonance_battle::SpellOrigin::Caster, duration)
     })
 }

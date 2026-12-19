@@ -1268,7 +1268,7 @@ pub(crate) fn step(
                 battle.drain_contact(actor, sequence.struck_damage, *kind, *percent, cues)?;
             }
             AttackEvent::RecoveryDown { color } => {
-                battle.apply_recovery_down(sequence.target, *color, cues)?;
+                battle.apply_recovery_down(actor, sequence.target, *color, cues)?;
             }
             AttackEvent::MarkCycloneTarget(appearance) => {
                 let [x, _, z] = battle.actors[sequence.target.index()].position;
@@ -1823,11 +1823,9 @@ pub(crate) fn step(
                     let mut label = None;
                     for group in groups {
                         let choice = usize::from(battle.random.next_u16()) % group.len();
-                        if let Some(applied) = recipient.conditions.apply_hit(crate::HitCondition {
-                            condition: group[choice],
-                            chance: 100,
-                            value: 0,
-                        }) {
+                        if let Some(applied) =
+                            recipient.conditions.apply_persistent_ailment(group[choice])
+                        {
                             label = Some(applied);
                         }
                     }
@@ -2392,6 +2390,17 @@ mod tests {
             ConditionSet::of(&[Condition::PoisonSevere, Condition::Weak])
         );
         assert_eq!(battle.actors[3].conditions.base(), ConditionSet::EMPTY);
+        let target = &mut battle.actors[2];
+        // The attacker precedes this recipient, so the first poison visit already ran.
+        assert_eq!(target.conditions.periodic_effects()[0].remaining, 360);
+        target.conditions.cure(crate::conditions::Cure::Physical);
+        target.conditions.apply_hit(crate::HitCondition {
+            condition: Condition::PoisonSevere,
+            chance: 100,
+            value: 0,
+        });
+        target.advance_conditions(true);
+        assert_eq!(target.conditions.periodic_effects()[0].remaining, 300);
         Ok(())
     }
 
