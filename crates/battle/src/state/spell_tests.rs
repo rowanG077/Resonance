@@ -1195,7 +1195,7 @@ fn support_pulses_cap_tp_apply_buffs_and_cure_petrified_recipients_once() {
             crate::SpellBenefit::Stat {
                 condition: Condition::DefenseUp,
                 percent: 10,
-                duration: 1800,
+                duration: Some(1800),
             },
             RecoveryEffectPlacement::RecipientFacingCenter,
             ActorId(0),

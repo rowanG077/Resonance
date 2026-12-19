@@ -20,8 +20,9 @@ fn battle(actor: Actor) -> Battle {
 #[test]
 fn recovery_down_extends_stagger_only_while_active() {
     let mut battle = battle(actor(Side::Party));
+    battle.actors[0].equipment.contact.prolong = true;
     battle
-        .apply_recovery_down(ActorId(1), [40, 40, 112], &mut Vec::new())
+        .apply_recovery_down(ActorId(0), ActorId(1), [40, 40, 112], &mut Vec::new())
         .unwrap();
     for (base, expected) in [(30, 40), (45, 55)] {
         assert_eq!(
@@ -33,6 +34,7 @@ fn recovery_down_extends_stagger_only_while_active() {
         .conditions
         .remaining(crate::conditions::Condition::RecoveryDown)
         .unwrap();
+    assert_eq!(lifetime, 1350);
     for _ in 0..=lifetime {
         battle.actors[1].advance_conditions(true);
     }

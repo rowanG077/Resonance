@@ -20,10 +20,10 @@ pub(super) fn prepare(
         return acid_rain(scene, bank, resources);
     }
     use RecoveryTargets::{Area, LivingAllies, SceneTarget, Target};
-    let stat = |condition, percent| SpellBenefit::Stat {
+    let stat = |condition, percent, duration| SpellBenefit::Stat {
         condition,
         percent,
-        duration: 1800,
+        duration,
     };
     let (active_ticks, age, benefit, targets, secondary_member) = match catalogue {
         TechniqueId::Heal => (165, 0, SpellBenefit::Hp(60), Target, None),
@@ -47,10 +47,22 @@ pub(super) fn prepare(
             None,
         ),
         TechniqueId::AntiMagic => (195, 0, SpellBenefit::Cure(Cure::AntiMagic), Target, None),
-        TechniqueId::Acuteness => (195, 31, stat(Condition::AttackUp, 10), LivingAllies, None),
-        TechniqueId::Keenness => (165, 0, stat(Condition::AttackUp, 15), Target, None),
-        TechniqueId::FieldBarrier => (195, 31, stat(Condition::DefenseUp, 10), LivingAllies, None),
-        TechniqueId::Permaguard => (195, 0, stat(Condition::DefenseUp, 15), Target, None),
+        TechniqueId::Acuteness => (
+            195,
+            31,
+            stat(Condition::AttackUp, 10, Some(1800)),
+            LivingAllies,
+            None,
+        ),
+        TechniqueId::Keenness => (165, 0, stat(Condition::AttackUp, 15, None), Target, None),
+        TechniqueId::FieldBarrier => (
+            195,
+            31,
+            stat(Condition::DefenseUp, 10, Some(1800)),
+            LivingAllies,
+            None,
+        ),
+        TechniqueId::Permaguard => (195, 0, stat(Condition::DefenseUp, 15, None), Target, None),
         TechniqueId::HealingStream | TechniqueId::HealingWind => (
             215,
             31,
@@ -197,7 +209,6 @@ fn acid_rain(
                 + APPLICATION_TICK,
             benefit: SpellBenefit::DefenseDown {
                 amount: DEFENSE_AMOUNT,
-                duration: 0,
                 tint: ACTOR_TINT,
             },
             targets: RecoveryTargets::LivingOpponents,
@@ -213,4 +224,43 @@ fn acid_rain(
             ACTIVE_TICKS,
         )?
     })
+}
+
+#[test]
+fn raine_stat_spells_distinguish_battle_buffs_from_timed_party_buffs() -> Result<()> {
+    use TechniqueId::{Acuteness, FieldBarrier, Keenness, Permaguard};
+    let scene = serde_json::from_value::<Scene<()>>(serde_json::json!({
+        "duration": 195,
+        "stage_color": [64, 64, 64],
+        "camera": {"minimum_distance": 2450, "minimum_elevation": 8},
+    }))?
+    .try_map(|_| anyhow::bail!("unexpected weapon in support scene"))?;
+    let bank = EffectResource {
+        bank: None,
+        resource: resonance_battle::ResourceId(0),
+        members: Vec::new(),
+        models: Default::default(),
+    };
+    for (arte, stat, amount, lifetime) in [
+        (Keenness, Condition::AttackUp, 15, None),
+        (Permaguard, Condition::DefenseUp, 15, None),
+        (Acuteness, Condition::AttackUp, 10, Some(1800)),
+        (FieldBarrier, Condition::DefenseUp, 10, Some(1800)),
+    ] {
+        let spell = prepare(arte, &scene, &bank, &bank, &mut ActionResources::default())?;
+        let SpellBenefit::Stat {
+            condition,
+            percent,
+            duration,
+        } = spell.recovery[0].benefit
+        else {
+            panic!("expected a stat buff for {arte}");
+        };
+        assert_eq!(
+            (condition, percent, duration),
+            (stat, amount, lifetime),
+            "{arte}"
+        );
+    }
+    Ok(())
 }

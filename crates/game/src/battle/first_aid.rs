@@ -16,6 +16,6 @@ pub fn prepare(bank: &EffectResource, resources: &mut ActionResources) -> Result
             targets: resonance_battle::RecoveryTargets::Target,
             effect: Some((effect, Default::default())),
         }],
-        ..PreparedSpell::new(SpellOrigin::Target, 90)
+        ..super::resident_spells::release(SpellOrigin::Target, 90)?
     })
 }

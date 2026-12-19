@@ -42,6 +42,6 @@ pub fn prepare(
             .collect(),
         startup: Some((0, resonance_battle::SpellStartup::Effect(startup))),
         sound,
-        ..resonance_battle::PreparedSpell::new(resonance_battle::SpellOrigin::Caster, 20)
+        ..super::resident_spells::release(resonance_battle::SpellOrigin::Caster, rule.duration)?
     })
 }

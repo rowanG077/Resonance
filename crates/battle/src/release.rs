@@ -245,13 +245,12 @@ pub enum SpellBenefit {
     Stat {
         condition: crate::conditions::Condition,
         percent: u8,
-        duration: u16,
+        /// None persists until explicitly removed or the battle ends.
+        duration: Option<u16>,
     },
     DefenseDown {
         /// Retain an existing stronger reduction; positive input cannot raise defense.
         amount: i16,
-        /// Zero selects the shared condition duration.
-        duration: u16,
         tint: [u8; 3],
     },
 }
@@ -278,7 +277,7 @@ impl SpellBenefit {
                     crate::conditions::Condition::AttackUp
                         | crate::conditions::Condition::DefenseUp
                 ) && percent > 0
-                    && duration > 0
+                    && duration != Some(0)
             }
         }
     }
@@ -333,7 +332,7 @@ impl SpellBenefit {
                 });
             }
             Self::Cure(cure) => battle.apply_cure(target, cure, cues),
-            Self::Buff(buff) => apply_buff(battle, target, buff, cues),
+            Self::Buff(buff) => apply_buff(battle, caster, target, buff, cues),
             Self::Resurrect(percent) => {
                 battle.enter_revival(target, cues);
                 if percent != 0 {
@@ -348,10 +347,10 @@ impl SpellBenefit {
             } => {
                 let actor = &mut battle.actors[target.index()];
                 if !actor.conditions.rejects(condition) {
-                    actor.conditions.apply_stat_condition(
+                    actor.conditions.apply_stat(
                         condition,
                         i16::from(percent),
-                        u32::from(duration),
+                        duration.map(u32::from),
                         false,
                     );
                     cues.push(Cue::ConditionLabel {
@@ -361,11 +360,7 @@ impl SpellBenefit {
                     });
                 }
             }
-            Self::DefenseDown {
-                amount,
-                duration,
-                tint,
-            } => {
+            Self::DefenseDown { amount, tint } => {
                 use crate::conditions::{Condition, ConditionLabel};
                 let actor = &mut battle.actors[target.index()];
                 let cancels_buff = !actor.conditions.rejects(Condition::DefenseDown)
@@ -374,12 +369,10 @@ impl SpellBenefit {
                     .conditions
                     .magnitude(Condition::DefenseDown)
                     .min(amount);
-                let applied = actor.conditions.apply_stat_condition(
-                    Condition::DefenseDown,
-                    amount,
-                    u32::from(duration),
-                    false,
-                );
+                let applied =
+                    actor
+                        .conditions
+                        .apply_stat(Condition::DefenseDown, amount, None, false);
                 if applied {
                     cues.push(Cue::ConditionLabel {
                         actor: target,
@@ -463,13 +456,15 @@ fn sacrifice_percent(distance: f32) -> i16 {
 
 fn apply_buff(
     battle: &mut Battle,
+    caster: ActorId,
     target: ActorId,
     buff: crate::conditions::Buff,
     cues: &mut Vec<Cue>,
 ) {
+    let prolonged = battle.actors[caster.index()].equipment.contact.prolong;
     let actor = &mut battle.actors[target.index()];
     let position = actor.condition_label_origin();
-    if let Some(kind) = actor.conditions.prepare_buff(buff, false).commit(actor) {
+    if let Some(kind) = actor.conditions.prepare_buff(buff, prolonged).commit(actor) {
         cues.push(Cue::ConditionLabel {
             actor: target,
             kind,
@@ -1682,6 +1677,37 @@ mod advanced_tests {
     use super::*;
 
     #[test]
+    fn timed_refresh_keeps_a_battle_buff_until_cancellation() -> Result<()> {
+        use crate::conditions::Condition::*;
+        for (up, down) in [(AttackUp, AttackDown), (DefenseUp, DefenseDown)] {
+            let (mut battle, _) = fixture(SpellPolicy::Static);
+            let target = ActorId(0);
+            for (percent, duration) in [(15, None), (10, Some(1800))] {
+                let buff = SpellBenefit::Stat {
+                    condition: up,
+                    percent,
+                    duration,
+                };
+                assert!(buff.valid());
+                buff.apply(&mut battle, target, target, &mut Vec::new())?;
+                let actor = &mut battle.actors[0];
+                for _ in 0..=1800 {
+                    actor.advance_conditions(true);
+                }
+                assert_eq!(actor.conditions.magnitude(up), 15);
+                assert_eq!(actor.conditions.remaining(up), None);
+            }
+            let conditions = &mut battle.actors[0].conditions;
+            assert!(!conditions.apply_stat_condition(down, 10, 0, false));
+            assert!(!conditions.base().contains(up));
+            assert!(!conditions.base().contains(down));
+            assert!(conditions.apply_stat_condition(up, 10, 0, false));
+            assert_eq!(conditions.remaining(up), Some(1800));
+        }
+        Ok(())
+    }
+
+    #[test]
     fn opposing_defense_pulse_preserves_signed_strength_and_recipient_rules() {
         use crate::conditions::{Condition::*, Conditions, Layers};
         for retained in [0, -25] {
@@ -1729,7 +1755,6 @@ mod advanced_tests {
                 at: 3,
                 benefit: SpellBenefit::DefenseDown {
                     amount: 15,
-                    duration: 0,
                     tint: [32; 3],
                 },
                 targets: RecoveryTargets::LivingOpponents,
@@ -1752,10 +1777,8 @@ mod advanced_tests {
                 volley.step(&mut battle, ActionId(402), &mut cues).unwrap();
             }
             assert_eq!(battle.actors[2].conditions.magnitude(DefenseDown), retained);
-            assert_eq!(
-                battle.actors[2].conditions.remaining(DefenseDown),
-                Some(1800)
-            );
+            assert!(battle.actors[2].conditions.base().contains(DefenseDown));
+            assert_eq!(battle.actors[2].conditions.remaining(DefenseDown), None);
             assert!(!battle.actors[3].conditions.effective().contains(DefenseUp));
             assert!(
                 !battle.actors[3]
