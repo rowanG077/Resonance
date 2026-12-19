@@ -14,7 +14,9 @@ import tempfile
 
 
 def sources(assets):
-    body = json.loads((assets / 'models/field/characters/lloyd/model.jsonc').read_text())
+    # Use the same rig as the reference idle. Steam's field rig has extra
+    # finger and hair bones and a different body root.
+    body = json.loads((assets / 'battle/party/lloyd/default/party.jsonc').read_text())
     weapon = json.loads((assets / 'meshes/equipment/wooden-blade/equipment.jsonc').read_text())['parts']['0']
     body_part, sword = body['parts'][0], weapon['layers'][0]
     return [
@@ -456,7 +458,13 @@ def build_library(assets, preview):
     for kind, part, textures in sources(assets):
         path = assets / part['mesh']
         document, _ = read_glb(path)
-        indices = {node['name']: node['mesh'] for node in document['nodes'] if 'mesh' in node}
+        # Blender adds .001, .002, ... to repeated Steam mesh names.
+        indices, counts = {}, {}
+        for index, mesh in enumerate(document['meshes']):
+            name = mesh['name']
+            suffix = counts.get(name, 0)
+            indices[f'{name}.{suffix:03}' if suffix else name] = index
+            counts[name] = suffix + 1
         before = set(bpy.data.objects)
         bpy.ops.import_scene.gltf(filepath=str(path), bone_heuristic='BLENDER',
                                   guess_original_bind_pose=False, disable_bone_shape=True)
@@ -469,7 +477,7 @@ def build_library(assets, preview):
             for collection in list(control_data.collections):
                 control_data.collections.remove(collection)
             controls = control_data.collections.new('Controls · body, arms and legs')
-            advanced = control_data.collections.new('Advanced · skin rings, fingers and attachments')
+            advanced = control_data.collections.new('Advanced · skin rings and attachments')
             advanced.is_visible = False
             for bone in control_data.bones:
                 bone.name = control_name(bone.name)
@@ -508,10 +516,7 @@ def build_library(assets, preview):
         for obj in imported:
             if obj.type != 'MESH':
                 continue
-            name = obj.name if obj.name in indices else obj.parent.name if obj.parent else None
-            if name not in indices:
-                continue
-            index = indices[name]
+            index = indices[obj.data.name]
             if kind == 'body':
                 for group in obj.vertex_groups:
                     group.name = control_name(group.name)
@@ -582,7 +587,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('operation', choices=('prepare', 'export'))
     parser.add_argument('--blender-stage', action='store_true', help=argparse.SUPPRESS)
-    parser.add_argument('--assets', type=Path, default=Path('local/all-assets'))
+    parser.add_argument('--assets', type=Path, default=Path('local/steam-assets'))
     parser.add_argument('--preview', type=Path, default=Path('local/ghost-wolf-preview'))
     parser.add_argument('--source', type=Path, default=Path('mods/ghost-wolf/source/ghost-wolf.blend'))
     parser.add_argument('--destination', type=Path, default=Path('mods/ghost-wolf/battle/artes/ghost-wolf/ghost-wolf.glb'))
