@@ -39,6 +39,8 @@ pub(crate) struct Sequence {
     pub contact_made: bool,
     /// Selected Unison artes keep ordinary action playback, with scene-owned admission.
     pub unison: bool,
+    /// The weapon element changed the originally requested action.
+    pub elemental_change: bool,
     /// The first use waits for its acquisition presentation before starting.
     pub learning: bool,
     pub struck_target: Option<ActorId>,
@@ -131,6 +133,7 @@ impl Sequence {
             pose_blend: None,
             contact_made: false,
             unison: false,
+            elemental_change: false,
             learning: false,
             struck_target: None,
             struck_damage: 0,

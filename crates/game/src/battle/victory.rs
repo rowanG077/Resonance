@@ -1,7 +1,9 @@
 //! Prepare victory clips and result postures before battle activation.
 use super::{lifecycle::victory_selection::ColetteState, party::Character};
 use anyhow::{Context, Result, ensure};
-use resonance_battle::{ActorAvailability, ActorId, Battle, Cue, ModelDefinition, MotionBinding};
+use resonance_battle::{
+    ActorAvailability, ActorId, Battle, Cue, ModelDefinition, MotionBinding, Sound,
+};
 use resonance_content::{
     animation::{Motion, Skeleton},
     battle_victory::{Event, Performances},
@@ -92,15 +94,26 @@ pub struct Performance {
 pub struct Playing {
     actor: ActorId,
     performance: Performance,
+    voice: Option<Sound>,
     elapsed: u16,
     next: usize,
 }
 
 impl Playing {
     pub fn start(battle: &mut Battle, actor: ActorId, performance: &Performance) -> Result<Self> {
+        Self::start_with_voice(battle, actor, performance, None)
+    }
+
+    pub(super) fn start_with_voice(
+        battle: &mut Battle,
+        actor: ActorId,
+        performance: &Performance,
+        voice: Option<Sound>,
+    ) -> Result<Self> {
         let mut playing = Self {
             actor,
             performance: performance.clone(),
+            voice,
             elapsed: 0,
             next: 0,
         };
@@ -109,7 +122,22 @@ impl Playing {
         } else {
             battle.play_victory_pose(actor, performance.motion)?;
         }
+        if !performance
+            .timeline
+            .iter()
+            .flatten()
+            .any(|(_, event)| matches!(event, Event::Voice))
+        {
+            playing.speak(battle)?;
+        }
         Ok(playing)
+    }
+
+    fn speak(&self, battle: &mut Battle) -> Result<()> {
+        if let Some(line) = self.voice {
+            battle.request_result_voice(self.actor, line)?;
+        }
+        Ok(())
     }
 
     pub fn advance(&mut self, battle: &mut Battle) -> Result<()> {
@@ -126,8 +154,15 @@ impl Playing {
                 break;
             }
             match event {
+                Event::Voice => self.speak(battle)?,
+                Event::Sound(id) => battle.request_result_sound(self.actor, id)?,
                 Event::Expression(expression) => {
                     battle.set_result_posture(self.actor, None, expression)?;
+                }
+                Event::VoiceExpression { voice, layers } => {
+                    if self.voice == Some(voice) {
+                        battle.set_result_posture(self.actor, None, layers)?;
+                    }
                 }
                 Event::Idle { blend } => {
                     battle.play_result_pose(
@@ -330,6 +365,14 @@ pub(crate) fn prepare_with_motions(
                     events.windows(2).all(|pair| pair[0].0 <= pair[1].0),
                     "unordered victory timeline"
                 );
+                ensure!(
+                    events
+                        .iter()
+                        .filter(|(_, event)| matches!(event, Event::Voice))
+                        .count()
+                        <= 1,
+                    "multiple voice requests in one victory timeline"
+                );
                 for &(_, event) in events {
                     if matches!(event, Event::Idle { .. }) {
                         candidate
@@ -492,6 +535,9 @@ mod tests {
             |_, _, _| Ok(()),
             |mut actors, setup| {
                 setup.style.celebrate = true;
+                setup
+                    .victory_voices
+                    .insert(key(1), vec![[Some(Sound::Stream(30877)); 2]]);
                 setup.performances.push(Performance {
                     character: key(1),
                     selector: 0,
@@ -501,6 +547,8 @@ mod tests {
                     },
                     timeline: Some(vec![
                         (0, Event::Expression([4, 0, 0, 0])),
+                        (2, Event::Voice),
+                        (2, Event::Sound(Sound::Cue(60))),
                         (
                             2,
                             Event::Pose {
@@ -509,6 +557,20 @@ mod tests {
                                 rate: 1.,
                                 blend: 0,
                                 repeat: true,
+                            },
+                        ),
+                        (
+                            3,
+                            Event::VoiceExpression {
+                                voice: Sound::Stream(30878),
+                                layers: [0, 2, 0, 0],
+                            },
+                        ),
+                        (
+                            3,
+                            Event::VoiceExpression {
+                                voice: Sound::Stream(30877),
+                                layers: [0, 1, 0, 0],
                             },
                         ),
                         (4, Event::Idle { blend: 4 }),
@@ -543,6 +605,35 @@ mod tests {
         battle.publish(Vec::new());
         candidate.start_victory_performance(battle)?;
         let opening = battle.publish(Vec::new());
+        let voices = |cues: &[Cue]| {
+            cues.iter()
+                .filter(|cue| {
+                    matches!(
+                        cue,
+                        Cue::Voice {
+                            sound: Sound::Stream(30877),
+                            timing: resonance_battle::VoiceTiming::Victory,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let effects = |cues: &[Cue]| {
+            cues.iter()
+                .filter(|cue| {
+                    matches!(
+                        cue,
+                        Cue::Sound {
+                            sound: Sound::Cue(60),
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        assert_eq!(voices(&opening.cues), 0);
+        assert_eq!(effects(&opening.cues), 0);
         assert!(opening.model_requests.iter().any(|request| matches!(
             request,
             ModelRequest::Expression {
@@ -558,14 +649,29 @@ mod tests {
                     ..Default::default()
                 },
             )?;
-            assert!(battle.publish(cues).model_requests.is_empty());
+            let frame = battle.publish(cues);
+            assert!(frame.model_requests.is_empty());
+            assert_eq!(voices(&frame.cues), 0);
+            assert_eq!(effects(&frame.cues), 0);
         }
         let cues = candidate.world_update(battle, BattleInput::default())?;
-        assert!(matches!(battle.publish(cues).model_requests.as_slice(),
+        let second = battle.publish(cues);
+        assert_eq!(voices(&second.cues), 1);
+        assert_eq!(effects(&second.cues), 1);
+        assert!(matches!(second.model_requests.as_slice(),
             [ModelRequest::Play { pose, .. }] if pose.frame == 3. && pose.rate == 1. && pose.repeat
         ));
         let cues = candidate.world_update(battle, BattleInput::default())?;
-        assert!(battle.publish(cues).model_requests.is_empty());
+        let third = battle.publish(cues);
+        assert_eq!(voices(&third.cues), 0);
+        assert_eq!(effects(&third.cues), 0);
+        assert!(matches!(
+            third.model_requests.as_slice(),
+            [ModelRequest::Expression {
+                layers: [0, 1, 0, 0],
+                ..
+            }]
+        ));
         let cues = candidate.world_update(battle, BattleInput::default())?;
         assert!(matches!(battle.publish(cues).model_requests.as_slice(),
             [ModelRequest::Play { motion, pose, .. }]

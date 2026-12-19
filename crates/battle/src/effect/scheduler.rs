@@ -197,7 +197,12 @@ impl EffectDefinition {
                     let geometry = &definition.data.state.geometry;
                     spawned.push(geometry.clone());
                     ensure!(
-                        birth.vertices.iter().flatten().all(Option::is_none)
+                        birth
+                            .vertices
+                            .iter()
+                            .chain(&birth.vertex_velocity)
+                            .flatten()
+                            .all(Option::is_none)
                             || matches!(geometry, ParticleGeometry::Quad { .. }),
                         "vertex edits require a quad"
                     );
@@ -726,9 +731,12 @@ fn apply_birth(
                 *width = samples.sample(range);
             }
         }
-        ParticleGeometry::Quad { vertices, .. } => {
+        ParticleGeometry::Quad { vertices, velocity } => {
             for (vertex, settings) in vertices.iter_mut().zip(&birth.vertices) {
                 floats(vertex, settings, &mut samples);
+            }
+            for (speed, settings) in velocity.iter_mut().zip(&birth.vertex_velocity) {
+                floats(speed, settings, &mut samples);
             }
         }
     }

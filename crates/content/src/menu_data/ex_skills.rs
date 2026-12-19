@@ -144,6 +144,7 @@ ex_effects! {
     LAST_HIT_RECOVERY => LastHitRecovery = 157,
     TAUNT_VITALS => TauntVitals = 159,
     DOUBLE_JUMP => DoubleJump = 160,
+    ADD_COMBO_2 => AddCombo2 = 161,
 }
 
 #[derive(
@@ -208,12 +209,12 @@ pub struct ExSkill {
     pub activation: ExActivation,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CompoundExSkill {
     pub required: Vec<crate::ex_skills::Key>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 pub struct CharacterExSkills {
     /// Four choices per gem level, in displayed order. Max gems offer all levels.
     pub levels: [[crate::ex_skills::Key; 4]; 4],
@@ -284,7 +285,17 @@ impl ExSkillData {
                 "invalid EX skill {key}"
             );
         }
-        for (owner, choices) in &self.characters {
+        for (owner, choices) in self
+            .characters
+            .iter()
+            .map(|(key, board)| (key.to_string(), board))
+            .chain(items.iter().filter_map(|(key, item)| {
+                Some((
+                    key.to_string(),
+                    &item.properties.battle_form.as_ref()?.ex_skills.board,
+                ))
+            }))
+        {
             let allowed: BTreeSet<_> = choices.levels.iter().flatten().collect();
             ensure!(
                 allowed.len() == 16 && allowed.iter().all(|key| self.skills.contains_key(*key)),

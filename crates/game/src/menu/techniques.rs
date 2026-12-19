@@ -170,7 +170,7 @@ fn shortcut(party: &Party, member: usize, slot: usize) -> Option<(&CharacterKey,
         let assist = owner.assist_shortcuts.get(slot - 4)?.as_ref()?;
         return Some((&assist.character, &assist.technique));
     }
-    Some((&owner.character, owner.shortcuts[slot].as_ref()?))
+    Some((&owner.character, owner.active_shortcuts()[slot].as_ref()?))
 }
 
 pub(crate) fn shortcut_selection(
@@ -260,7 +260,7 @@ impl Edit {
                     .get_mut(member)
                     .ok_or_else(|| anyhow::anyhow!("unknown Tech member"))?;
                 ensure!(
-                    member.techniques.contains(&technique),
+                    member.active_arte(&technique),
                     "cannot enable an unlearned technique"
                 );
                 if enabled {
@@ -421,6 +421,10 @@ impl<'a> Page<'a> {
     }
     pub fn tech_unison_available(self) -> bool {
         self.state.character < 4
+            && self
+                .member()
+                .battle_form()
+                .is_none_or(|f| !f.unison_artes.is_empty())
             && self.tech_auto()
             && !self.context.connected(self.state.character)
     }
@@ -430,14 +434,19 @@ impl<'a> Page<'a> {
     fn technique_rows(self, index: usize) -> impl Iterator<Item = ArteRow<'a>> {
         let member = &self.party.members[index];
         let both = self.party.settings.preferences.learn_both_arte_paths;
-        self.session.characters[&member.character]
-            .allowed_techniques
+        member
+            .battle_form()
+            .map_or(
+                &self.session.characters[&member.character].allowed_techniques,
+                |f| &f.artes,
+            )
             .iter()
             .filter_map(move |key| ArteRow::get(self.data, key))
             .filter(move |row| {
                 let tech = row.tech;
-                member.techniques.contains(row.key)
-                    || tech.level <= u16::from(member.level)
+                member.active_arte(row.key)
+                    || member.battle_form().is_none()
+                        && tech.level <= u16::from(member.level)
                         && match tech.route {
                             0 => true,
                             1 => both || member.technique_balance <= 0,
@@ -497,7 +506,7 @@ impl<'a> Page<'a> {
         } else {
             self.party.member(character).expect("selected Tech member")
         };
-        caster.techniques.contains(key)
+        caster.active_arte(key)
     }
     pub fn selected_technique(self) -> Option<TechniqueShortcut> {
         if !self.has_selection() {
@@ -978,7 +987,7 @@ impl Tech {
                 }
                 MenuAction::Confirm if self.slot < 4 => {
                     let owner = page.member_index();
-                    let selected = party.members[owner].shortcuts[self.slot].as_ref();
+                    let selected = party.members[owner].active_shortcuts()[self.slot].as_ref();
                     let Some(row) = selected_row(page.technique_rows(owner), selected) else {
                         return Ok((Some(ServiceCue::Error), None));
                     };
@@ -1100,7 +1109,7 @@ impl Tech {
                             return Ok((Some(ServiceCue::Error), None));
                         };
                         let member = &party.members[caster];
-                        if !member.techniques.contains(row.key) || !page.available(caster, row.id) {
+                        if !member.active_arte(row.key) || !page.available(caster, row.id) {
                             return Ok((Some(ServiceCue::Error), None));
                         }
                         // An assist belongs to the primary character but uses the other caster's arte.
@@ -1353,7 +1362,7 @@ impl Tech {
                             return Ok((Some(ServiceCue::Error), None));
                         };
                         let caster = &party.members[member];
-                        if !caster.techniques.contains(row.key) {
+                        if !caster.active_arte(row.key) {
                             return Ok((Some(ServiceCue::Error), None));
                         }
                         if context.battle() {

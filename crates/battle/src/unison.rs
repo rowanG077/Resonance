@@ -832,7 +832,9 @@ impl Battle {
                 .feedback
                 .map_or(1, |feedback| feedback.expansion)
                 .min(limit),
-            alpha: 160,
+            // A shallow zoom leaves the previous frame nearly on top of
+            // the actor. Reduce its opacity along with the expansion.
+            alpha: limit.saturating_mul(20).min(160),
             limit,
             remaining: duration.saturating_sub(1),
         });
@@ -1446,10 +1448,15 @@ impl Run {
         {
             cues.push(battle.voice_cue(*speaker, *sound, crate::VoicePriority::Action, None));
         }
-        self.orbit = Some(Orbit::new(
-            &mut battle.random,
-            CAMERA_PITCH + recipe.camera_pitch,
-        ));
+        let mut orbit = Orbit::new(&mut battle.random, CAMERA_PITCH + recipe.camera_pitch);
+        // Frame the strike at a three-quarter angle to its lane. Allow
+        // for the first 45 updates of travel from the start of the orbit.
+        if let Some(placement) = combined.roles[0].placement {
+            let [x, _, z] = placement.direction;
+            let side = if orbit.yaw < 180. { 0. } else { 180. };
+            orbit.yaw = z.atan2(x).to_degrees() + side + 45. + orbit.yaw % 25. - orbit.speed * 45.;
+        }
+        self.orbit = Some(orbit);
         Ok(())
     }
 
@@ -1525,12 +1532,25 @@ impl Run {
         );
         let actor = battle.actors[actor.index()].position;
         let target = battle.actors[self.target.unwrap().index()].position;
+        // Keep the ground in view through launches, including when a
+        // second participant has already taken over the horizontal focus.
+        let height = |actor: ActorId| battle.actors[actor.index()].position[1];
+        let lift = if let Some(combined) = &self.combined {
+            combined.actors.map(height).into_iter().fold(0., f32::max)
+        } else {
+            self.selections
+                .iter()
+                .map(|s| height(definition.members[s.member_index].actor))
+                .fold(0., f32::max)
+        }
+        .min(300.);
         let radius = (CAMERA_DISTANCE_SCALE * (actor[0] - target[0]).hypot(actor[2] - target[2])
             + CAMERA_BASE_RADIUS)
-            .max(CAMERA_MIN_RADIUS);
+            .max(CAMERA_MIN_RADIUS)
+            + lift * 2.5;
         let focus = [
             (actor[0] + target[0]) * 0.5,
-            CAMERA_FOCUS_HEIGHT,
+            CAMERA_FOCUS_HEIGHT + lift * 0.5,
             (actor[2] + target[2]) * 0.5,
         ];
         let (sin, cos) = orbit.yaw.to_radians().sin_cos();

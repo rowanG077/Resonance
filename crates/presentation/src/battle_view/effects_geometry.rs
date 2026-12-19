@@ -87,7 +87,7 @@ pub(super) fn validate(declaration: &Declaration) -> Result<()> {
     match &visual.geometry {
         ParticleShape::Unsupported { reason } => bail!("{reason}"),
         ParticleShape::Ring { segments, .. }
-        | ParticleShape::Disc { segments }
+        | ParticleShape::Disc { segments, .. }
         | ParticleShape::Shell { segments, .. } => {
             ensure!(*segments > 0, "particle has no geometry segments");
         }
@@ -552,7 +552,14 @@ fn fill_geometry(
                 previous = next;
             }
         }
-        ParticleShape::Disc { segments } => {
+        ParticleShape::Disc {
+            segments,
+            fade_edge,
+        } => {
+            let mut edge = colors[1];
+            if *fade_edge {
+                edge[3] = 0.;
+            }
             let count = *segments;
             let z = if anchored { -dimensions.z * 0.5 } else { 0. };
             for segment in 0..count {
@@ -562,7 +569,7 @@ fn fill_geometry(
                 };
                 out.triangle(
                     [point(segment + 1), point(segment), Vec3::new(0., 0., z)].map(|v| basis * v),
-                    [colors[1], colors[1], colors[0]],
+                    [edge, edge, colors[0]],
                     [uv.at(0), uv.at(1), uv.at(2)],
                 );
             }

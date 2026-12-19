@@ -622,6 +622,60 @@ fn opening_melee_rejection_happens_after_sampling_and_the_reserve_roll() -> Resu
 }
 
 #[test]
+fn martial_self_healing_stops_at_the_weak_recovery_cap() -> Result<()> {
+    let owner = ActorId(2);
+    let mut prepared = prepared_combo_arte(false)?;
+    let setup = &mut prepared.resources.actor_setup[2];
+    setup.battle_form = true;
+    setup.companion.as_mut().unwrap().character = None;
+    setup.techniques[0].capabilities = crate::TechniqueCapabilities {
+        target: crate::TechniqueTarget::SelfTarget,
+        healing: true,
+        ..Default::default()
+    };
+    prepared.actors[2].conditions = crate::conditions::Conditions::new(crate::conditions::Layers {
+        base: crate::conditions::Condition::Weak.into(),
+        ..Default::default()
+    });
+    let mut battle = prepared.finish()?;
+    battle.refresh_strategy(&rows(&battle, [1, 1, 1]))?;
+    let mut random = battle.random;
+    for hp in [49, 50] {
+        battle.actors[2].hp = hp;
+        let opening = selector(&battle, owner, &mut random, None).opening()?;
+        let OpeningAction::Action { request, .. } = opening.action else {
+            panic!("expected healing or a normal attack");
+        };
+        assert_eq!(request.target == owner, hp < 50);
+    }
+    Ok(())
+}
+
+#[test]
+fn ranged_companion_with_a_melee_only_form_falls_back_to_normals() -> Result<()> {
+    let owner = ActorId(2);
+    let mut prepared = prepared_combo_arte(true)?;
+    let companion = prepared.resources.actor_setup[2]
+        .companion
+        .as_mut()
+        .unwrap();
+    companion.character = None;
+    companion.defaults = [1, 6, 5];
+    let mut battle = prepared.finish()?;
+    let mut random = battle.random;
+    let opening = selector(&battle, owner, &mut random, None).opening()?;
+    assert!(matches!(opening.action, OpeningAction::Formation));
+
+    battle.prepared.actor_setup[2].battle_form = true;
+    let opening = selector(&battle, owner, &mut random, None).opening()?;
+    let OpeningAction::Action { request, .. } = opening.action else {
+        panic!("a form with no ranged attack should approach");
+    };
+    assert!(battle.prepared.actions[request.action].normal.is_some());
+    Ok(())
+}
+
+#[test]
 fn grounded_companion_falls_back_to_normals_with_only_an_aerial_arte_enabled() -> Result<()> {
     let owner = ActorId(2);
     let mut prepared = prepared_combo_arte(true)?;

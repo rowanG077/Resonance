@@ -74,13 +74,9 @@ pub(super) fn layers(
 }
 
 pub(super) fn face_art(character: Character) -> (f32, [f32; 4]) {
-    let (x, width) = match character {
-        Character::Presea => (256., 40.),
-        Character::Regal => (296., 32.),
-        Character::Kratos => (328., 32.),
-        _ => (64. + character.index() as f32 * 32., 32.),
-    };
-    (width, [x, 104., x + width, 136.])
+    let [x, y, width, height] =
+        resonance_content::battle_ui::HudRegions::notice_face(character.index()).map(f32::from);
+    (width, [x, y, x + width, y + height])
 }
 
 fn draw_face(character: Character, destination: [f32; 4], alpha: u8, batches: &mut [Batch]) {

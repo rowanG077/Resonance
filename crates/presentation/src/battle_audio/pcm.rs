@@ -11,7 +11,7 @@ pub(super) struct Sampler {
     last: [f32; 2],
 }
 impl Sampler {
-    pub(super) fn new(clip: Arc<Clip>) -> Result<Self> {
+    pub(super) fn duration(clip: &Clip) -> Result<u64> {
         ensure!(
             clip.rate > 0
                 && (1..=2).contains(&clip.channels)
@@ -19,8 +19,14 @@ impl Sampler {
                 && clip.sample_count().is_multiple_of(clip.channels),
             "invalid battle stream dimensions"
         );
-        let duration = ((clip.sample_count() / clip.channels) as u64 * u64::from(RATE))
-            .div_ceil(u64::from(clip.rate));
+        Ok(
+            ((clip.sample_count() / clip.channels) as u64 * u64::from(RATE))
+                .div_ceil(u64::from(clip.rate)),
+        )
+    }
+
+    pub(super) fn new(clip: Arc<Clip>) -> Result<Self> {
+        let duration = Self::duration(&clip)?;
         Ok(Self {
             clip,
             frame: 0,
@@ -31,6 +37,10 @@ impl Sampler {
 
     pub(super) fn finished(&self) -> bool {
         self.frame >= self.duration + RELEASE_FRAMES
+    }
+
+    pub(super) fn remaining(&self) -> u64 {
+        self.duration.saturating_sub(self.frame)
     }
 
     pub(super) fn channels(&self) -> usize {

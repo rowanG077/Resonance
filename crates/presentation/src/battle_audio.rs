@@ -121,6 +121,7 @@ pub(crate) struct Playback {
     assets: Arc<Assets>,
     voices: Vec<PlayingVoice>,
     pending_voices: Vec<VoiceRequest>,
+    voice_streams_paused: bool,
     next_voice: u64,
     handoff: Handoff,
 }
@@ -144,10 +145,19 @@ impl VoiceRequest {
     }
 }
 
+const ARTE_GRACE_FRAMES: u64 = RATE as u64 / 5; // 200 ms, about 12 battle ticks
+
+struct ArteCall {
+    action: ActionId,
+    delayed: bool,
+    remaining: Arc<AtomicU64>,
+}
+
 struct PlayingVoice {
     actor: ActorId,
     playback: VoiceId,
     priority: VoicePriority,
+    arte: Option<ArteCall>,
     complete: Arc<AtomicBool>,
 }
 
@@ -265,6 +275,7 @@ impl Playback {
             assets,
             voices: vec![],
             pending_voices: vec![],
+            voice_streams_paused: false,
             next_voice: 0,
             handoff: Handoff::Beginning { settings, music },
         };
@@ -397,7 +408,7 @@ impl Playback {
                             timing,
                         };
                         let after_speech = priority == VoicePriority::AfterSpeech;
-                        if !after_speech && self.try_play_voice(voice, &mut screen_x)? {
+                        if !after_speech && self.try_play_voice(voice, false, &mut screen_x)? {
                             self.pending_voices.retain(|queued| queued.actor != actor);
                         } else if after_speech
                             || (priority == VoicePriority::Action && action.is_some())
@@ -438,7 +449,7 @@ impl Playback {
         // Apply current cancellations and replacements before retrying callouts.
         let mut index = 0;
         while let Some(&voice) = self.pending_voices.get(index) {
-            let result = self.try_play_voice(voice, &mut screen_x);
+            let result = self.try_play_voice(voice, true, &mut screen_x);
             let played = self
                 .assets
                 .diagnostics
@@ -457,10 +468,11 @@ impl Playback {
         Ok(())
     }
 
-    /// Return false when higher-priority speech still owns the actor's channel.
+    /// Return false while earlier speech still owns the actor's channel.
     fn try_play_voice(
         &mut self,
         voice: VoiceRequest,
+        delayed: bool,
         screen_x: &mut impl FnMut([f32; 3]) -> Option<f32>,
     ) -> Result<bool> {
         let VoiceRequest {
@@ -472,18 +484,56 @@ impl Playback {
             timing,
             ..
         } = voice;
-        if self
-            .voices
-            .iter()
-            .any(|voice| voice.actor == actor && voice.priority > priority)
-            || self
-                .pending_voices
-                .iter()
-                .any(|voice| voice.actor == actor && voice.priority > priority)
+        let sound = match timing {
+            VoiceTiming::ShortIfDelayed(short) if delayed => short,
+            _ => sound,
+        };
+        let source = self.assets.sound(sound)?;
+        if self.voice_streams_paused
+            && matches!(source, Source::Stream(_))
+            && (voice.action.is_some() || priority == VoicePriority::AfterSpeech)
         {
             return Ok(false);
         }
-        let source = self.assets.sound(sound)?;
+        if self.voices.iter().any(|playing| {
+            if playing.actor != actor {
+                return false;
+            }
+            if playing.priority > priority {
+                return true;
+            }
+            // A late opener needs the same protection from its own next
+            // phrase as it gets from the next arte. On-time dialogue keeps
+            // its authored transitions. Reactions still use normal priority.
+            if priority == VoicePriority::Action
+                && let Some(next) = voice.action
+                && let Some(call) = &playing.arte
+                && (call.action != next || call.delayed)
+            {
+                let remaining = call.remaining.load(Ordering::Relaxed);
+                return (1..=ARTE_GRACE_FRAMES).contains(&remaining);
+            }
+            false
+        }) || self
+            .pending_voices
+            .iter()
+            .any(|voice| voice.actor == actor && voice.priority > priority)
+        {
+            return Ok(false);
+        }
+        let arte = match (&source, voice.action, priority, timing) {
+            (
+                Source::Stream(clip),
+                Some(action),
+                VoicePriority::Action,
+                VoiceTiming::Immediate | VoiceTiming::ShortIfDelayed(_),
+            ) => Some(ArteCall {
+                action,
+                delayed,
+                remaining: Arc::new(AtomicU64::new(pcm::Sampler::duration(clip)?)),
+            }),
+            _ => None,
+        };
         let x = if centered { None } else { screen_x(position) };
         spatial(x, self.assets.voice_spatial)?;
         let playback = VoiceId(self.next_voice);
@@ -495,6 +545,7 @@ impl Playback {
             binding: sound,
             source,
             timing,
+            remaining: arte.as_ref().map(|call| call.remaining.clone()),
             x,
             complete: complete.clone(),
         })?;
@@ -503,6 +554,7 @@ impl Playback {
             actor,
             playback,
             priority: voice.playback_priority(),
+            arte,
             complete,
         });
         Ok(true)
@@ -520,11 +572,18 @@ impl Playback {
 
     /// Pause streamed voices while score effects and music continue on their existing mixer
     /// clocks.
-    pub(crate) fn pause_voice_streams(&self, paused: bool) -> Result<()> {
-        self.assets.diagnostics.attempt(
-            "battle voice stream pause",
-            self.enqueue(Command::PauseVoiceStreams(paused)),
-        )?;
+    pub(crate) fn pause_voice_streams(&mut self, paused: bool) -> Result<()> {
+        if self
+            .assets
+            .diagnostics
+            .attempt(
+                "battle voice stream pause",
+                self.enqueue(Command::PauseVoiceStreams(paused)),
+            )?
+            .is_some()
+        {
+            self.voice_streams_paused = paused;
+        }
         Ok(())
     }
     pub(crate) fn menu_cue(&self, index: u16) -> Result<()> {
@@ -579,6 +638,7 @@ pub(super) enum Command {
         binding: Sound,
         source: Source,
         timing: VoiceTiming,
+        remaining: Option<Arc<AtomicU64>>,
         x: Option<f32>,
         complete: Arc<AtomicBool>,
     },
@@ -668,6 +728,7 @@ enum VoiceSource {
         gain: [[f32; 2]; 3],
         lead_in: usize,
         sampler: pcm::Sampler,
+        remaining: Option<Arc<AtomicU64>>,
         tail: Option<[[i16; 2]; 3]>,
     },
 }
@@ -757,8 +818,14 @@ pub(super) struct State {
     voice_volumes: [u8; 256],
     stop_music: bool,
     voice_streams_paused: bool,
+    limiter: Option<gains::PeakLimiter>,
 }
 impl State {
+    pub(super) fn limit_output(&mut self, output: &mut [f32; 2]) {
+        if let Some(limiter) = &mut self.limiter {
+            limiter.process(output);
+        }
+    }
     /// A retired decoder cannot consume either active or submitted speech.
     pub(super) fn cancel_voices(self) {
         for voice in self.voices {
@@ -829,6 +896,15 @@ impl Frames {
                 self.levels = [settings.music, 127, 127];
                 self.stereo = settings.stereo;
                 self.battle = Some(State {
+                    // A single recorded effect can already contain several
+                    // full-level layers. Preserve the native synth-only mix.
+                    limiter: assets
+                        .mixer
+                        .named_sounds
+                        .values()
+                        .filter_map(super::PreparedSound::effect)
+                        .any(|sound| sound.is_recording())
+                        .then(gains::PeakLimiter::default),
                     assets,
                     field,
                     settings,
@@ -964,6 +1040,7 @@ impl Frames {
                 binding,
                 source,
                 timing,
+                remaining,
                 x,
                 complete,
             } => {
@@ -981,7 +1058,7 @@ impl Frames {
                     }
                     Source::Stream(clip) => {
                         let ticks = match timing {
-                            VoiceTiming::Immediate => 0,
+                            VoiceTiming::Immediate | VoiceTiming::ShortIfDelayed(_) => 0,
                             VoiceTiming::Victory => 18,
                             VoiceTiming::EnemyDefeat { final_enemy } => {
                                 // A cry during combat starts sooner than the final enemy's line.
@@ -995,6 +1072,7 @@ impl Frames {
                             gain: [[0.; 2]; 3],
                             lead_in: lead_in as usize,
                             sampler,
+                            remaining,
                             tail: None,
                         }
                     }
@@ -1103,6 +1181,16 @@ impl State {
                         break;
                     }
                     voice.submitted_until = start + offset as u64 + 1;
+                }
+                // Only count PCM committed to a block. Menu pauses and
+                // audio-device acknowledgements do not advance the sampler.
+                if let VoiceSource::Stream {
+                    sampler,
+                    remaining: Some(remaining),
+                    ..
+                } = &voice.source
+                {
+                    remaining.store(sampler.remaining(), Ordering::Relaxed);
                 }
             }
         }
@@ -1283,7 +1371,7 @@ mod tests {
 
     fn arte_callout() -> Result<(resonance_battle::Battle, Cue)> {
         use resonance_battle::{
-            ActionDefinition, ActionExecution, ActionKey, AttackEvent, BattleInput, PreparedAttack,
+            ActionDefinition, ActionExecution, ActionKey, AttackEvent, PreparedAttack,
             PreparedBattle, Side,
         };
         let mut attack = PreparedAttack::new(100);
@@ -1322,12 +1410,18 @@ mod tests {
             1,
         )?
         .finish()?;
+        let callout = request_callout(&mut battle)?;
+        Ok((battle, callout))
+    }
+
+    fn request_callout(battle: &mut resonance_battle::Battle) -> Result<Cue> {
+        use resonance_battle::{ActionKey, BattleInput};
         let frame = battle.step(BattleInput::from(resonance_battle::ActionRequest {
             actor: ActorId::from_index(0)?,
             target: ActorId::from_index(1)?,
             action: ActionKey(0),
         }))?;
-        let callout = frame
+        frame
             .cues
             .into_iter()
             .find(|cue| {
@@ -1339,8 +1433,7 @@ mod tests {
                     }
                 )
             })
-            .context("arte callout")?;
-        Ok((battle, callout))
+            .context("arte callout")
     }
 
     fn fill_command_queue(control: &Control) {
@@ -1713,6 +1806,7 @@ mod tests {
             gain,
             lead_in: 0,
             sampler: pcm::Sampler::new(Arc::new(test_clip(samples, rate, 1)))?,
+            remaining: None,
             tail: None,
         })
     }
@@ -1761,6 +1855,7 @@ mod tests {
                         playback: VoiceId(1),
                         binding: Sound::Stream(1),
                         timing: VoiceTiming::Immediate,
+                        remaining: None,
                         source: Source::Stream(Arc::new(test_clip(
                             vec![16384; channels * 16],
                             RATE,
@@ -1876,6 +1971,124 @@ mod tests {
             )?;
             assert!((sample(&mut frames)? / full - 1.).abs() < 0.001);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn chained_arte_only_waits_for_the_end_of_a_different_callout() -> Result<()> {
+        let (mut battle, first) = arte_callout()?;
+        for _ in 0..120 {
+            battle.step(Default::default())?;
+        }
+        let second = request_callout(&mut battle)?;
+        let (mut playback, mut frames, control) =
+            voice_playback(test_clip([12000; 8000], RATE, 1), &[1])?;
+        playback.dispatch(std::slice::from_ref(&first), |_| None)?;
+        let original = playback.voices[0].playback;
+        // A long outstanding line can still be replaced immediately.
+        let next_voice = std::slice::from_ref(&second);
+        playback.dispatch(next_voice, |_| None)?;
+        assert_ne!(playback.voices[0].playback, original);
+        for _ in 0..7000 {
+            frames.frame()?;
+        }
+        // The same action can advance its own dialogue at the authored tick.
+        let current = playback.voices[0].playback;
+        playback.dispatch(next_voice, |_| None)?;
+        assert_ne!(playback.voices[0].playback, current);
+        for _ in 0..7000 {
+            frames.frame()?;
+        }
+        let current = playback.voices[0].playback;
+        playback.dispatch(&[first], |_| None)?;
+        assert_eq!(playback.voices[0].playback, current);
+        assert_eq!(playback.pending_voices.len(), 1);
+        for _ in 0..1500 {
+            frames.frame()?;
+        }
+        control.acknowledge_frames(frames.frame);
+        playback.dispatch(&[], |_| None)?;
+        assert_ne!(playback.voices[0].playback, current);
+        assert!(playback.pending_voices.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn paused_chain_preserves_the_tail_and_delayed_multi_part_call() -> Result<()> {
+        let (mut battle, first) = arte_callout()?;
+        for _ in 0..120 {
+            battle.step(Default::default())?;
+        }
+        let mut second = request_callout(&mut battle)?;
+        let (mut playback, mut frames, _control) =
+            voice_playback(test_clip([12000; 8000], RATE, 1), &[1, 2])?;
+        let assets = Arc::make_mut(&mut playback.assets);
+        assets.sounds = resonance_content::resources::Catalogue::new([(
+            assets.mixer.bindings.voices.target(1)?.clone(),
+            resonance_content::sound::Definition::Voice {
+                source: resonance_content::field_audio::speech::Source::Wave(
+                    "audio/speech/test.flac".into(),
+                ),
+                sample_rate: None,
+            },
+        )])?;
+        if let Cue::Voice { sound, .. } = &mut second {
+            *sound = Sound::Named(0);
+        }
+        playback.dispatch(&[first], |_| None)?;
+        for _ in 0..7000 {
+            frames.frame()?;
+        }
+        // The menu remains open longer than the entire first recording.
+        playback.pause_voice_streams(true)?;
+        for _ in 0..9000 {
+            frames.frame()?;
+        }
+        playback.pause_voice_streams(false)?;
+        playback.dispatch(std::slice::from_ref(&second), |_| None)?;
+        assert_eq!(playback.pending_voices.len(), 1);
+        playback.pause_voice_streams(true)?;
+        for _ in 0..2000 {
+            frames.frame()?;
+        }
+        playback.dispatch(&[], |_| None)?;
+        assert_eq!(playback.next_voice, 1);
+        playback.pause_voice_streams(false)?;
+        for _ in 0..1500 {
+            frames.frame()?;
+        }
+        // Consumed-frame acknowledgements may lag behind submitted PCM.
+        playback.pause_voice_streams(true)?;
+        playback.dispatch(&[], |_| None)?;
+        assert_eq!(playback.next_voice, 1);
+        playback.pause_voice_streams(false)?;
+        playback.dispatch(&[], |_| None)?;
+        assert_eq!(playback.next_voice, 2);
+        for _ in 0..7000 {
+            frames.frame()?;
+        }
+        // A late opener must finish even when the name has the same action ID.
+        let mut name = second;
+        if let Cue::Voice { timing, .. } = &mut name {
+            *timing = VoiceTiming::ShortIfDelayed(Sound::Stream(2));
+        }
+        playback.dispatch(&[name], |_| None)?;
+        assert_eq!(playback.next_voice, 2);
+        for _ in 0..1500 {
+            frames.frame()?;
+        }
+        playback.dispatch(&[], |_| None)?;
+        assert!(playback.pending_voices.is_empty());
+        assert!(matches!(
+            frames.receive.as_ref().unwrap().try_recv()?,
+            Message::Battle(
+                _,
+                Command::Voice {
+                    binding: Sound::Stream(2),
+                    ..
+                }
+            )
+        ));
         Ok(())
     }
 
@@ -2371,6 +2584,7 @@ mod tests {
             playback,
             binding: Sound::Cue(1),
             timing: VoiceTiming::Immediate,
+            remaining: None,
             source: Source::Score(test_score()),
             x: None,
             complete: token.clone(),
@@ -2522,6 +2736,7 @@ mod tests {
         let replacement = VoiceSource::Stream {
             lead_in: 0,
             sampler: pcm::Sampler::new(clip)?,
+            remaining: None,
             gain: DRY_GAIN,
             tail: None,
         };
@@ -3120,6 +3335,7 @@ mod tests {
             playback: VoiceId(1),
             binding: Sound::Cue(2),
             timing: VoiceTiming::Immediate,
+            remaining: None,
             source: Source::Score(system),
             x: None,
             complete: Arc::new(AtomicBool::new(false)),

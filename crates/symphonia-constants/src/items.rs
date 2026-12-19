@@ -611,7 +611,7 @@ ids! {
     /// Item rule classes. The two accessory slots accept the same class.
     #[cfg_attr(feature = "serde", serde(try_from = "u8", into = "u8"))]
     pub enum EquipmentClass: u8 {
-        Weapon = 0, Body = 1, Head = 2, Arm = 3, Accessory = 4,
+        Weapon = 0, Body = 1, Head = 2, Arm = 3, Accessory = 4, Narikiri = 5,
     }
 }
 

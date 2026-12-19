@@ -3,7 +3,7 @@ use super::{ItemKey, Party, stats::recover};
 use anyhow::{Context, bail};
 use resonance_content::{
     menu_data::{ItemUse, MenuData},
-    session::SessionData,
+    session::{NARIKIRI_SLOT, SessionData},
 };
 use symphonia_constants::EquipmentClass;
 use symphonia_constants::EquipmentSlot;
@@ -30,6 +30,14 @@ impl EncounterModifier {
     pub const DURATION: u16 = 3600;
 }
 impl super::Member {
+    pub fn equipped(&self, slot: usize) -> Option<&ItemKey> {
+        if slot == NARIKIRI_SLOT {
+            self.narikiri_doll.as_ref()
+        } else {
+            self.equipment.get(slot)?.as_ref()
+        }
+    }
+
     pub fn knocked_out(&self) -> bool {
         self.hp == 0
     }
@@ -55,6 +63,7 @@ impl super::Member {
     /// either accessory explicitly.
     pub fn preferred_equipment_slot(&self, kind: EquipmentClass) -> usize {
         match kind {
+            EquipmentClass::Narikiri => NARIKIRI_SLOT,
             EquipmentClass::Weapon => EquipmentSlot::Weapon.index(),
             EquipmentClass::Body => EquipmentSlot::Body.index(),
             EquipmentClass::Head => EquipmentSlot::Head.index(),
@@ -71,6 +80,33 @@ impl super::Member {
 }
 
 impl Party {
+    pub fn preview_loadout(
+        &self,
+        character: usize,
+        slot: usize,
+        id: Option<&ItemKey>,
+    ) -> super::Member {
+        let mut preview = self.members[character].clone();
+        if preview.equipped(slot) != id {
+            if slot == NARIKIRI_SLOT {
+                preview.narikiri_doll = id.cloned();
+                preview.doll_progress = id
+                    .and_then(|key| {
+                        self.stored_dolls.get(key).or_else(|| {
+                            self.members[self.absent_doll_wearer(key)?]
+                                .doll_progress
+                                .as_ref()
+                        })
+                    })
+                    .cloned()
+                    .or_else(|| preview.battle_form().map(super::DollProgress::new));
+            } else {
+                preview.equipment[slot] = id.cloned();
+            }
+        }
+        preview
+    }
+
     pub(super) fn contains_member(&self, member: usize) -> bool {
         self.members
             .get(member)
@@ -144,18 +180,18 @@ impl Party {
         id: Option<&ItemKey>,
     ) -> anyhow::Result<bool> {
         let target = self.members.get(member).context("unknown party member")?;
-        let old = target
-            .equipment
-            .get(slot)
-            .context("unknown equipment slot")?
-            .clone();
+        anyhow::ensure!(slot <= NARIKIRI_SLOT, "unknown equipment slot");
+        let old = target.equipped(slot).cloned();
+        let transfer = id
+            .filter(|_| slot == NARIKIRI_SLOT)
+            .and_then(|id| self.absent_doll_wearer(id));
         if old.as_ref() == id {
             return Ok(false);
         }
         if let Some(id) = id {
             let item = data.items.get(id).context("unknown item")?;
             if !item.fits_slot(&target.character, slot)
-                || self.items.get(id).copied().unwrap_or(0) == 0
+                || transfer.is_none() && self.items.get(id).copied().unwrap_or(0) == 0
             {
                 return Ok(false);
             }
@@ -167,10 +203,18 @@ impl Party {
             }
         }
         let mut next = self.clone();
+        if let Some(source) = transfer {
+            next.equip_slot(data, source, slot, None)?;
+        }
         if let Some(id) = id
             && !next.change_item(data, id, -1).map_err(anyhow::Error::msg)?
         {
             bail!("equipped item is no longer in the inventory");
+        }
+        if slot == NARIKIRI_SLOT {
+            next.swap_doll(data, member, old.as_ref(), id)?;
+        } else {
+            next.members[member].equipment[slot] = id.cloned();
         }
         if let Some(old) = &old
             && !next.change_item(data, old, 1).map_err(anyhow::Error::msg)?
@@ -178,7 +222,6 @@ impl Party {
             bail!("equipped item cannot be returned to the inventory");
         }
         let character = &mut next.members[member];
-        character.equipment[slot] = id.cloned();
         if let Some(rules) = &character.rules {
             for item in character.equipment.iter().flatten() {
                 if !rules.items.contains_key(item) {

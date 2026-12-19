@@ -24,7 +24,7 @@ enum Origin {
     TargetRequest,
     /// A player ground command completes the outgoing locomotion visit.
     PlayerGround(crate::Locomotion),
-    /// An admitted player ground command finishes facing without reopening pursuit.
+    /// An admitted player ground command has already passed the paralysis check.
     SelectedPlayerGround,
     /// The live jump callback has already selected this airborne command.
     Jump,
@@ -126,8 +126,7 @@ impl Battle {
         // physical boundary constraint. It still completes ordinary braking.
         let retreat_edge = crate::distance::length([owner.position[0], 0., owner.position[2]])
             > RETREAT_STOP_RADIUS;
-        matches!(approach.origin, Origin::SelectedPlayerGround)
-            || !approach.range_required
+        !approach.range_required
             || approach.retreating
                 && (gap > approach.parameters.minimum - owner.movement.forward || retreat_edge)
             || gap >= approach.parameters.minimum && gap <= approach.parameters.maximum
@@ -291,7 +290,8 @@ impl Battle {
                 origin,
             }),
         );
-        self.actors[index].movement.locomotion = if self.approach_within_range(index) {
+        let in_range = self.approach_within_range(index);
+        self.actors[index].movement.locomotion = if in_range {
             crate::Locomotion::Action
         } else if self.runtime[index].enemy_walk_override.is_some() {
             crate::Locomotion::Walk
@@ -299,12 +299,23 @@ impl Battle {
             crate::Locomotion::Run
         };
         self.begin_approach_steering(actor, target)?;
-        if !self.approach_within_range(index)
-            && matches!(
-                self.actors[index].control,
-                crate::Control::Auto | crate::Control::Enemy
-            )
-        {
+        if !in_range {
+            self.start_approach_motion(actor, target, parameters);
+        }
+        Ok(true)
+    }
+
+    fn start_approach_motion(
+        &mut self,
+        actor: ActorId,
+        target: ActorId,
+        parameters: ApproachParameters,
+    ) {
+        let index = actor.index();
+        if matches!(
+            self.actors[index].control,
+            crate::Control::Auto | crate::Control::Enemy
+        ) {
             let direction = crate::distance::planar_direction(
                 self.actors[target.index()].position,
                 self.actors[index].position,
@@ -319,9 +330,7 @@ impl Battle {
             self.actors[index].movement.direction = direction;
             self.actors[index].facing_direction = direction;
         }
-        if !self.approach_within_range(index)
-            && let Some(motion) = parameters.motion
-        {
+        if let Some(motion) = parameters.motion {
             let rate = self.actors[index].motion_rate(
                 parameters.motion_rate,
                 self.actors[index].conditions.effective(),
@@ -336,7 +345,6 @@ impl Battle {
                 },
             );
         }
-        Ok(true)
     }
 
     pub(crate) fn admit_jump_approach(
@@ -460,6 +468,38 @@ impl Battle {
         let entry_pending = approach.entry_pending;
         approach.entry_pending = false;
         let gap = self.approach_body_gap(actor, approach.target);
+        // A weapon swap or enchantment can change the arte even during the final turn.
+        // Explicit orders keep player reach, even on an Auto companion.
+        if self.prepared.actor_setup[index].battle_form
+            && !matches!(approach.origin, Origin::Jump)
+            && matches!(
+                self.actors[index].control,
+                crate::Control::Auto | crate::Control::SemiAuto
+            )
+            && let Some(row) = self.prepared.technique(actor, approach.action)
+        {
+            let range = if matches!(approach.origin, Origin::TargetRequest)
+                && self.actors[index].control == crate::Control::Auto
+                && command.is_none()
+            {
+                let Some(effective) = self.autonomous_technique(actor, *row) else {
+                    self.cancel_approach(index);
+                    return Ok(false);
+                };
+                effective.ai_range
+            } else {
+                self.selection_technique(actor, *row).player_range
+            };
+            if row.capabilities.target == crate::TechniqueTarget::Enemy
+                && range != [approach.parameters.minimum, approach.parameters.maximum]
+            {
+                [approach.parameters.minimum, approach.parameters.maximum] = range;
+                if !(range[0]..=range[1]).contains(&gap) {
+                    approach.range_required = true;
+                    self.start_approach_motion(actor, approach.target, approach.parameters);
+                }
+            }
+        }
         // A moving enemy chooses retreat from this visit's gap. A changing pose
         // or target can enter range before braking begins; only an already
         // admitted stopping phase keeps its retreat until it finishes facing.
@@ -539,12 +579,13 @@ impl Battle {
                 self.actors[index].movement.direction,
             )
         };
-        if matches!(
-            self.actors[index].control,
-            crate::Control::Auto | crate::Control::Enemy
-        ) && in_range
+        if in_range
+            && (matches!(
+                self.actors[index].control,
+                crate::Control::Auto | crate::Control::Enemy
+            ) || matches!(approach.origin, Origin::SelectedPlayerGround))
         {
-            // Once an automatic actor arrives, finish facing without chasing changes in posed bounds.
+            // Finish facing without chasing changes in posed bounds.
             approach.range_required = false;
         }
         self.set_task(index, ActorTask::Approach(approach));
@@ -597,6 +638,7 @@ impl Battle {
                     }
                 } else if in_range {
                     approach.origin = Origin::SelectedPlayerGround;
+                    approach.range_required = false;
                     self.set_task(index, ActorTask::Approach(approach));
                     self.actors[index].movement.locomotion = crate::Locomotion::Action;
                 }

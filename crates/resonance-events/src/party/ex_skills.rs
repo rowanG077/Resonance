@@ -9,12 +9,79 @@ pub(super) fn skill_allowed(choices: &[[ExSkillKey; 4]; 4], level: u8, skill: &E
     }
 }
 impl Member {
-    pub fn active_compound_ex(&self, data: &ExSkillData) -> Vec<ExSkillKey> {
-        data.characters
-            .get(&self.character)
+    pub fn ex_board<'a>(
+        &'a self,
+        data: &'a ExSkillData,
+    ) -> Option<&'a resonance_content::menu_data::CharacterExSkills> {
+        self.battle_form()
+            .map(|form| &form.ex_skills.board)
+            .or_else(|| data.characters.get(&self.character))
+    }
+    pub fn active_gems_mut(&mut self) -> &mut [u8; 4] {
+        self.doll_progress
+            .as_mut()
+            .map_or(&mut self.ex_gems, |d| &mut d.gems)
+    }
+    pub fn clear_recent_compounds(&mut self) {
+        self.doll_progress
+            .as_mut()
+            .map_or(&mut self.recent_compound_ex_skills, |d| &mut d.recent)
+            .clear();
+    }
+    pub fn active_skills(&self) -> &[Option<ExSkillKey>; 4] {
+        self.doll_progress
+            .as_ref()
+            .map_or(&self.ex_skills, |d| &d.skills)
+    }
+
+    pub fn active_gems(&self) -> &[u8; 4] {
+        self.doll_progress
+            .as_ref()
+            .map_or(&self.ex_gems, |d| &d.gems)
+    }
+
+    pub fn active_skills_mut(&mut self) -> &mut [Option<ExSkillKey>; 4] {
+        self.doll_progress
+            .as_mut()
+            .map_or(&mut self.ex_skills, |d| &mut d.skills)
+    }
+
+    pub fn known_compounds(&self) -> &BTreeSet<ExSkillKey> {
+        self.doll_progress
+            .as_ref()
+            .map_or(&self.compound_ex_skills, |d| &d.compounds)
+    }
+
+    pub fn recent_compounds(&self) -> &BTreeSet<ExSkillKey> {
+        self.doll_progress
+            .as_ref()
+            .map_or(&self.recent_compound_ex_skills, |d| &d.recent)
+    }
+
+    pub fn discover_compounds(&mut self, data: &ExSkillData) -> bool {
+        let rows: Vec<_> = self
+            .ex_board(data)
             .into_iter()
-            .flat_map(|owner| owner.equipped_compounds(&self.ex_skills))
-            .filter(|(key, _)| self.compound_ex_skills.contains(*key))
+            .flat_map(|owner| owner.equipped_compounds(self.active_skills()))
+            .map(|(i, _)| i.clone())
+            .collect();
+        let (known, recent) = match &mut self.doll_progress {
+            Some(doll) => (&mut doll.compounds, &mut doll.recent),
+            None => (
+                &mut self.compound_ex_skills,
+                &mut self.recent_compound_ex_skills,
+            ),
+        };
+        let before = known.len();
+        recent.extend(rows.into_iter().filter(|row| known.insert(row.clone())));
+        known.len() != before
+    }
+
+    pub fn active_compound_ex(&self, data: &ExSkillData) -> Vec<ExSkillKey> {
+        self.ex_board(data)
+            .into_iter()
+            .flat_map(|owner| owner.equipped_compounds(self.active_skills()))
+            .filter(|(key, _)| self.known_compounds().contains(*key))
             .map(|(key, _)| key.clone())
             .collect()
     }
@@ -23,11 +90,10 @@ impl Member {
         &'a self,
         data: &'a ExSkillData,
     ) -> impl Iterator<Item = &'a ExSkillKey> {
-        self.ex_skills.iter().flatten().chain(
-            data.characters
-                .get(&self.character)
+        self.active_skills().iter().flatten().chain(
+            self.ex_board(data)
                 .into_iter()
-                .flat_map(|owner| owner.equipped_compounds(&self.ex_skills))
+                .flat_map(|owner| owner.equipped_compounds(self.active_skills()))
                 .map(|(key, _)| key),
         )
     }
@@ -194,11 +260,11 @@ impl Party {
             .ok_or("EX skill rules were not prepared")?
             .ex_skills;
         let target = self.members.get(member).ok_or("unknown party member")?;
-        let old = *target.ex_gems.get(slot).ok_or("unknown EX gem slot")?;
-        if !rules.characters.contains_key(&target.character)
-            || !(1..=5).contains(&level)
-            || old == level
-        {
+        let old = *target
+            .active_gems()
+            .get(slot)
+            .ok_or("unknown EX gem slot")?;
+        if target.ex_board(rules).is_none() || !(1..=5).contains(&level) || old == level {
             return Ok(false);
         }
         let item = &rules.gem_items[usize::from(level - 1)];
@@ -208,8 +274,8 @@ impl Party {
         self.change_item(session, item, -1)?;
         self.bind_rules(session);
         let target = &mut self.members[member];
-        target.ex_gems[slot] = level;
-        target.ex_skills[slot] = None;
+        target.active_gems_mut()[slot] = level;
+        target.active_skills_mut()[slot] = None;
         target.clamp_vitals();
         Ok(true)
     }
@@ -221,11 +287,33 @@ impl Party {
         skill: &ExSkillKey,
     ) -> Result<bool, String> {
         let target = self.members.get(member).ok_or("unknown party member")?;
-        let level = *target.ex_gems.get(slot).ok_or("unknown EX skill slot")?;
-        if target.ex_skills[slot].as_ref() == Some(skill) {
+        let level = *target
+            .active_gems()
+            .get(slot)
+            .ok_or("unknown EX skill slot")?;
+        if target.active_skills()[slot].as_ref() == Some(skill) {
             return Ok(false);
         }
-        self.assign_ex_slot(session, member, slot, level, Some(skill.clone()))
+        let Some(board) = session
+            .rules
+            .as_ref()
+            .and_then(|rules| target.ex_board(&rules.ex_skills))
+        else {
+            return Err("missing EX skill rules".into());
+        };
+        if !skill_allowed(&board.levels, level, skill)
+            || target
+                .active_skills()
+                .iter()
+                .flatten()
+                .any(|key| key == skill)
+        {
+            return Ok(false);
+        }
+        let target = &mut self.members[member];
+        target.active_skills_mut()[slot] = Some(skill.clone());
+        target.clamp_vitals();
+        Ok(true)
     }
 
     /// Validate both values before replacing an equipped gem and its skill.

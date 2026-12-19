@@ -161,7 +161,7 @@ impl Drawing<'_> {
         } else {
             self.text_size("Lv", [32., 136.], [20.; 2], GOLD)?;
             self.number(u32::from(member.level), [136., 136.], [16., 20.], WHITE)?;
-            self.technique([172., 134.], member.technique_balance)?;
+            self.technique([172., 134.], member.active_balance())?;
             self.gauge(false, [32., 156.], [16., 20.], member.hp, stats.hp, Full)?;
             self.gauge(true, [32., 176.], [16., 20.], member.tp, stats.tp, Full)?;
             let next = self
@@ -177,10 +177,11 @@ impl Drawing<'_> {
                 self.text_size(label, [32., y], [20.; 2], GOLD)?;
                 self.number(value, [244., y], [16., 20.], WHITE)?;
             }
+            let thrust = show_thrust(lloyd, member, None);
             for (row, columns) in [
                 [("strength", stats.strength), ("defense", stats.defense)],
                 [
-                    (if lloyd { "slash" } else { "attack" }, stats.slash),
+                    (if thrust { "slash" } else { "attack" }, stats.slash),
                     ("accuracy", stats.accuracy),
                 ],
                 [("thrust", stats.thrust), ("evasion", stats.evasion)],
@@ -190,7 +191,7 @@ impl Drawing<'_> {
             .enumerate()
             {
                 for (column, (label, value)) in columns.into_iter().enumerate() {
-                    if label == "thrust" && !lloyd {
+                    if label == "thrust" && !thrust {
                         continue;
                     }
                     let x = 32. + column as f32 * 140.;
@@ -200,20 +201,14 @@ impl Drawing<'_> {
                     self.number(u32::from(value), [right, y], [16., 20.], WHITE)?;
                 }
             }
-            for (row, (slot, label)) in [
-                (0, "weapon"),
-                (1, "body"),
-                (2, "head"),
-                (5, "arm"),
-                (3, "accessory_1"),
-                (4, "accessory_2"),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let y = 318. + row as f32 * 18.;
-                self.text_size(data.label(label)?, [32., y], [16., 18.], GOLD)?;
-                if let Some(key) = &member.equipment[slot] {
+            let slots = menu
+                .equipment
+                .slots(&menu.resources.as_ref().unwrap().session);
+            let height = if slots.len() > 6 { 16. } else { 18. };
+            for (row, &slot) in slots.iter().enumerate() {
+                let y = if slots.len() > 6 { 312. } else { 318. } + row as f32 * height;
+                let x = self.equipment_label(data, row, [32., y], [16., height])?;
+                if let Some(key) = member.equipped(slot) {
                     let item = data
                         .items
                         .get(key)
@@ -222,8 +217,14 @@ impl Drawing<'_> {
                     let icon = self
                         .spec
                         .sprite(Sprite::Items, item.category.index().saturating_sub(1))?;
-                    self.sprite_rect(icon, [112., y, 130., y + 18.], [1.; 4]);
-                    self.fitted_text(&item_text.name, [136., y], [16., 18.], 160., WHITE)?;
+                    self.sprite_rect(icon, [x, y, x + height, y + height], [1.; 4]);
+                    self.fitted_text(
+                        &item_text.name,
+                        [x + 24., y],
+                        [16., height],
+                        296. - x - 24.,
+                        WHITE,
+                    )?;
                 }
             }
             self.scroll_arrow(SCROLL_DOWN, [284., 218.])?;

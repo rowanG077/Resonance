@@ -50,6 +50,29 @@ pub fn read(
     Ok(art)
 }
 
+/// A form overrides the wearer in the encounter's private HUD only.
+pub fn capture_portrait(snapshot: &mut Snapshot, image: &UiTexture) -> Result<()> {
+    validate_portrait(image)?;
+    crate::ui_art::prepare_image(image, |path| snapshot.read(path, ASSET_LIMIT))
+}
+
+pub fn capture_notice_portrait(
+    snapshot: &mut Snapshot,
+    image: &UiTexture,
+    index: usize,
+) -> Result<HudImage> {
+    ensure!(
+        (image.width, image.height) == (40, 32),
+        "invalid notice portrait"
+    );
+    crate::ui_art::prepare_image(image, |path| snapshot.read(path, ASSET_LIMIT))?;
+    let [x, y, width, _] = HudRegions::notice_face(index);
+    Ok(HudImage {
+        texture: image.clone(),
+        offset: [((40 - width) / 2) as i16 - x as i16, -(y as i16)],
+    })
+}
+
 pub fn capture(
     snapshot: &mut Snapshot,
     diagnostics: &Diagnostics,

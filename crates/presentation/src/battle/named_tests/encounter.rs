@@ -100,13 +100,7 @@ fn named_event_actors_capture_shared_field_settings() -> Result<()> {
             .files
             .contains_key(resonance_content::field::settings::PATH)
     );
-    let mut actors = crate::battle::event_models::State::new(
-        &assets.files,
-        prepared.lifecycle.event_scenes(),
-        &prepared.core,
-        &prepared.characters,
-        &mut prepared.models,
-    )?;
+    let mut actors = crate::battle::event_models::State::new(&assets.files, &mut prepared)?;
     let scene = prepared
         .lifecycle
         .event_scenes()

@@ -458,7 +458,12 @@ pub(crate) fn settings(
 
 /// Resolve each actor's most specific chord on a port. Auto actors
 /// listen to port one while manual actors retain their independent controller.
-pub(crate) fn resolve_arte_bindings<'a, 'b, 'i>(
+pub(crate) fn resolve_arte_bindings<
+    'a,
+    'b,
+    'i,
+    B: IntoIterator<Item = &'a resonance_content::input::ArteBinding>,
+>(
     port: usize,
     physical: &PhysicalState,
     menu_inputs: impl Iterator<Item = &'i PhysicalInput> + Clone,
@@ -469,7 +474,7 @@ pub(crate) fn resolve_arte_bindings<'a, 'b, 'i>(
             resonance_battle::ActorId,
             &'b resonance_battle::Actor,
             usize,
-            &'a [resonance_content::input::ArteBinding],
+            B,
         ),
     >,
 ) -> ArteResolution<'a> {
@@ -514,7 +519,7 @@ pub(crate) fn resolve_arte_bindings<'a, 'b, 'i>(
         if actor.side != resonance_battle::Side::Party || owner != port {
             continue;
         }
-        for (index, binding) in bindings.iter().enumerate() {
+        for (index, binding) in bindings.into_iter().enumerate() {
             // A fresh button can complete the chord with a menu direction.
             // Keep it active while held so changing direction aliases cannot repeat it.
             let usable = with_menu_directions
