@@ -41,12 +41,7 @@
               ]
             }
           },
-          "uv": [
-            1,
-            1,
-            62,
-            62
-          ]
+          "uv": [1, 1, 62, 62]
         }
       },
       "visual": {
@@ -96,19 +91,16 @@
               ]
             }
           },
-          "uv": [
-            65,
-            1,
-            30,
-            30
-          ]
+          "uv": [1, 1, 30, 30],
+          "palettes": [1, 0]
         }
       },
       "visual": {
         "blend": "additive",
         "texture": {
           "kind": "atlas",
-          "slot": "bank-0"
+          "slot": "bank-0",
+          "dual": true
         }
       }
     },
@@ -151,12 +143,8 @@
               ]
             }
           },
-          "uv": [
-            1,
-            101,
-            125,
-            39
-          ]
+          "uv": [2, 6, 125, 39],
+          "palettes": [2, 0]
         }
       },
       "visual": {
@@ -206,12 +194,8 @@
               ]
             }
           },
-          "uv": [
-            1,
-            101,
-            125,
-            39
-          ],
+          "uv": [2, 6, 125, 39],
+          "palettes": [2, 0],
           "angles": [
             0,
             0,
@@ -267,12 +251,8 @@
               ]
             }
           },
-          "uv": [
-            292,
-            118,
-            120,
-            39
-          ],
+          "uv": [5, 7, 120, 39],
+          "palettes": [3, 1],
           "angles": [
             0,
             0,
@@ -284,7 +264,8 @@
         "blend": "additive",
         "texture": {
           "kind": "atlas",
-          "slot": "bank-0"
+          "slot": "bank-0",
+          "dual": true
         }
       }
     },
@@ -328,12 +309,8 @@
               ]
             }
           },
-          "uv": [
-            281,
-            97,
-            61,
-            15
-          ],
+          "uv": [11, 2, 55, 15],
+          "palettes": [4, 0],
           "angles": [
             0,
             0,
@@ -437,20 +414,21 @@
       "bank-0": [
         {
           "images": [
-            {
-              "image": "battle/effects/common/textures/atlas-0-0-palette-0.ktx2",
-              "size": [
-                512,
-                512
-              ]
-            }
+            {"image": "battle/effects/techniques/textures/atlas-0-28.ktx2", "size": [64, 64]},
+            {"image": "battle/effects/techniques/textures/atlas-0-23.ktx2", "size": [32, 32]},
+            {"image": "battle/arenas/tethealla-base-2/effects/color/textures/atlas-9-0.ktx2", "size": [130, 50]},
+            {"image": "battle/effects/techniques/textures/atlas-0-91.ktx2", "size": [130, 66]},
+            {"image": "battle/effects/common/textures/atlas-0-37.ktx2", "size": [66, 18]}
           ],
-          "sampler": {
-            "wrap": [
-              "clamp",
-              "clamp"
-            ]
-          }
+          "sampler": {"wrap": ["clamp", "clamp"]}
+        },
+        // Sample opaque alpha at each sprite size. Brightness is already in its RGB.
+        {
+          "images": [
+            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [32, 32]},
+            {"image": "battle/effects/common/textures/atlas-0-19.ktx2", "size": [130, 66]}
+          ],
+          "sampler": {"wrap": ["clamp", "clamp"]}
         }
       ]
     }
