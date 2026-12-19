@@ -22,6 +22,8 @@ mod conditions;
 mod cooking;
 mod crafting;
 pub use crafting::CraftError;
+mod dolls;
+pub use dolls::DollProgress;
 mod ex_skills;
 pub use bestiary::MonsterKnowledge;
 mod items;
@@ -75,6 +77,10 @@ pub struct Member {
     #[serde(deserialize_with = "recovery::number")]
     pub overlimit: u8,
     pub equipment: [Option<ItemKey>; 6],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub narikiri_doll: Option<ItemKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub doll_progress: Option<DollProgress>,
     pub techniques: BTreeSet<ArteKey>,
     pub shortcuts: [Option<ArteKey>; 4],
     pub unison_arte: Option<ArteKey>,
@@ -144,6 +150,8 @@ impl Member {
             luck: character.luck,
             overlimit: character.overlimit,
             equipment: character.equipment.clone(),
+            narikiri_doll: None,
+            doll_progress: None,
             techniques: character.techniques.clone(),
             shortcuts: character.shortcuts.clone(),
             unison_arte: data
@@ -1607,6 +1615,8 @@ pub struct Party {
     pub formation: Vec<CharacterKey>,
     pub field_leader: Option<CharacterKey>,
     pub leader_locked: bool,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stored_dolls: BTreeMap<ItemKey, DollProgress>,
     #[serde(deserialize_with = "recovery::counts")]
     pub items: BTreeMap<ItemKey, u8>,
     pub found_items: BTreeSet<ItemKey>,
@@ -1845,6 +1855,7 @@ impl Party {
                     .get(key)?;
             }
         }
+        self.validate_dolls(data)?;
         let mut assigned_combos = BTreeSet::new();
         for member in &self.members {
             let definition = data
@@ -1866,8 +1877,7 @@ impl Party {
             let mut assigned_artes = BTreeSet::new();
             ensure!(
                 member.arte_bindings.iter().all(|binding| member
-                    .techniques
-                    .contains(&binding.technique)
+                    .can_bind_arte(data, &binding.technique)
                     && assigned_artes.insert(binding.technique.clone())
                     && binding
                         .chord
@@ -1899,7 +1909,7 @@ impl Party {
                         .iter()
                         .flatten()
                         .all(|id| member.techniques.contains(id))
-                    && member.disabled_techniques.is_subset(&member.techniques)
+                    && member.disabled_techniques.iter().all(|id| member.can_bind_arte(data,id))
                     // A saved choice can outlive its member's opener or its placement.
                     && member
                         .unison_arte
@@ -1911,7 +1921,7 @@ impl Party {
                         .all(|(_, count)| *count <= resonance_content::arte::MAX_USES)
                     && member.assist_shortcuts.iter().flatten().all(|shortcut| self
                         .member(&shortcut.character)
-                        .is_some_and(|m| m.techniques.contains(&shortcut.technique))),
+                        .is_some_and(|m| m.can_bind_arte(data,&shortcut.technique))),
                 "invalid saved party member"
             );
         }
@@ -1949,6 +1959,7 @@ impl Party {
             leader_locked: false,
             strategy_presets: None,
             viewed_skits: BTreeSet::new(),
+            stored_dolls: BTreeMap::new(),
             items: data.initial.items.clone(),
             found_items: data.initial.items.keys().cloned().collect(),
             recent_items: Vec::new(),
@@ -1968,6 +1979,14 @@ impl Party {
         delta: i32,
     ) -> Result<bool, String> {
         let item = data.items.get(id).ok_or("unknown item")?;
+        if delta > 0
+            && self
+                .members
+                .iter()
+                .any(|m| m.narikiri_doll.as_ref() == Some(id))
+        {
+            return Ok(false);
+        }
         let limit = self.item_limit(item);
         let previous = self.items.get(id).copied().unwrap_or(0);
         if delta > 0 && previous == limit || delta <= 0 && previous == 0 {

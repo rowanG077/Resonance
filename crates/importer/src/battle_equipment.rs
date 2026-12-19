@@ -67,6 +67,7 @@ pub(crate) fn material(bytes: &[u8]) -> Result<TrailMaterial> {
     let bytes = bytes.get(..0x1c).context("short equipment metadata")?;
     ensure!(bytes[0x0f] <= 1, "unsupported equipment trail blend");
     Ok(TrailMaterial {
+        smooth: false,
         texture: match bytes[0x0d] as i8 {
             ..0 => None,
             2 => Some(TrailTexture::Enemy { slot: 2 }),

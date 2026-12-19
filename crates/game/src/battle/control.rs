@@ -99,7 +99,13 @@ pub fn techniques(
             action,
             catalogue: resonance_battle::TechniqueId(id),
             player_range: [0., maximum],
-            ai_range: [ai_minimum, maximum],
+            ai_range: if !capabilities.spell
+                && capabilities.target == resonance_battle::TechniqueTarget::SelfTarget
+            {
+                [0., f32::MAX]
+            } else {
+                [ai_minimum, maximum]
+            },
             capabilities,
             element: descriptor.element,
         });

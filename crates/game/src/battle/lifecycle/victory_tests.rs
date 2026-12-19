@@ -295,4 +295,12 @@ fn solo_speech_uses_the_condition_selected_celebration() {
         );
     }
     assert_eq!(ordinary_voice(Lloyd, 0, 0, &[]), None);
+    for wearer in [Colette, Presea] {
+        let mut state = context(&[wearer], &[]);
+        state.party[0].native_role = None;
+        state.presea_recovered = false;
+        state.party[0].hp_percent = 20;
+        assert_eq!(select(&state, || 1), Selection::Solo(1));
+    }
+    assert_eq!(ordinary_voice(None, 2, 1, &voices), Some(Sound::Cue(5)));
 }

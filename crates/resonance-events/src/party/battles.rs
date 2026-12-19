@@ -31,7 +31,7 @@ fn technique_drift(member: &super::Member, data: &MenuData) -> Result<i32> {
                 .technique_drift,
         );
     }
-    for id in member.ex_skills.iter().flatten() {
+    for id in member.active_skills().iter().flatten() {
         drift += match data
             .ex_skills
             .skills
@@ -235,7 +235,7 @@ impl super::Member {
     /// Equipment and menu reloads use the activated persistent value.
     pub fn activated_technique_balance(&self, data: &MenuData) -> Result<i8> {
         Ok(
-            (i32::from(self.technique_balance) + 2 * technique_drift(self, data)?).clamp(-100, 100)
+            (i32::from(self.active_balance()) + 2 * technique_drift(self, data)?).clamp(-100, 100)
                 as i8,
         )
     }
@@ -271,7 +271,11 @@ impl Party {
                 .entry(member.character.clone())
                 .or_default();
             *count = count.saturating_add(1).min(MAX_BATTLES);
-            member.technique_balance = balance;
+            if let Some(d) = &mut member.doll_progress {
+                d.balance = balance;
+            } else {
+                member.technique_balance = balance;
+            }
         }
         self.cooking.full = false;
         Ok(())

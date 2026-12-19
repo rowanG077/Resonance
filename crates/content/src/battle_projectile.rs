@@ -130,6 +130,7 @@ pub struct ProjectileResponse {
 pub enum ProjectileOrigin {
     #[default]
     Actor,
+    ActorFloor,
     TargetFloor,
     Bone(u8),
 }

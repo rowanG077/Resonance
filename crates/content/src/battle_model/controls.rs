@@ -54,6 +54,10 @@ pub struct Trail {
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(deny_unknown_fields)]
 pub struct TrailMaterial {
+    /// Sample curves densely with continuous UVs. An untextured, two-point
+    /// blade uses a soft gradient with a glint at the second endpoint.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub smooth: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub texture: Option<TrailTexture>,
     #[serde(default, skip_serializing_if = "zero")]

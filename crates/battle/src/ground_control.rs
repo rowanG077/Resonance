@@ -185,7 +185,10 @@ impl Battle {
             .learned_technique(actor, action)
             .filter(|_| self.player_arte_height_allows(actor, action, height))
             .ok_or(Rejection::Unavailable)
-            .and_then(|row| self.action_candidate(actor, action, row.player_range));
+            .and_then(|row| {
+                let range = self.selection_technique(actor, row).player_range;
+                self.action_candidate(actor, action, range)
+            });
         match result {
             Ok(candidate) => Some(candidate),
             Err(reason) => {

@@ -76,6 +76,7 @@ pub enum AttackEvent {
     CameraDistance {
         distance: f32,
         duration: u16,
+        focus_offset: Option<[f32; 3]>,
     },
     Cutin {
         catalogue: TechniqueId,
@@ -180,6 +181,11 @@ pub enum AttackEvent {
         sound: Sound,
         priority: crate::VoicePriority,
     },
+    VoiceChoice {
+        options: Arc<[Sound]>,
+        elemental_change: Option<bool>,
+        short_if_delayed: Option<Sound>,
+    },
     Sound(Option<Sound>),
     Move {
         forward: Option<f32>,
@@ -222,6 +228,7 @@ pub enum AttackEvent {
         duration: u8,
     },
     SpecialGuard,
+    HealSelf(u8),
     Armor(u8),
     ReactionArmor(u16),
     StatUp {
@@ -517,6 +524,10 @@ impl PreparedAttack {
                     (1..=100).contains(percent),
                     "invalid contact drain percentage"
                 ),
+                AttackEvent::HealSelf(percent) => ensure!(
+                    (1..=100).contains(percent),
+                    "invalid self healing percentage"
+                ),
                 AttackEvent::StatUp { condition, amount } => ensure!(
                     *amount >= 0
                         && matches!(
@@ -615,6 +626,9 @@ impl PreparedAttack {
                     rate.is_finite() && (0.01..=4.).contains(rate),
                     "invalid carried animation rate"
                 ),
+                AttackEvent::VoiceChoice { options, .. } => {
+                    ensure!(!options.is_empty(), "attack voice has no options")
+                }
                 AttackEvent::UseItem(_)
                 | AttackEvent::Voice { .. }
                 | AttackEvent::DelayChainBelowProficiency { .. }
@@ -647,9 +661,16 @@ impl PreparedAttack {
                 | AttackEvent::InitializedEffect { .. } => {}
                 AttackEvent::HoldEffects(duration) => ensure!(*duration != 0, "empty effect hold"),
                 AttackEvent::UnisonFeedback { .. } => {}
-                AttackEvent::CameraDistance { distance, duration } => ensure!(
-                    distance.is_finite() && *distance > 0. && *duration != 0,
-                    "invalid attack camera distance"
+                AttackEvent::CameraDistance {
+                    distance,
+                    duration,
+                    focus_offset,
+                } => ensure!(
+                    distance.is_finite()
+                        && *distance > 0.
+                        && *duration != 0
+                        && focus_offset.is_none_or(|point| point.into_iter().all(f32::is_finite)),
+                    "invalid attack camera shot"
                 ),
                 AttackEvent::StageTint(_)
                 | AttackEvent::SceneCamera(_)
@@ -717,6 +738,56 @@ pub(crate) enum AttackRun {
     Starting,
     Active { next_event: usize, delay: u32 },
     Settling { recover_at: u32 },
+}
+
+impl Battle {
+    /// Only a live combo on the finisher's own target spans the cinematic pauses.
+    /// Follow the attack clock and its released projectiles, so interruption or
+    /// the last contact releases the victim without waiting for the outro.
+    pub(crate) fn mystic_combo_pending(&self, victim: crate::ActorId) -> bool {
+        let reaction = &self.actors[victim.index()].reaction;
+        if reaction.combo_hits == 0 {
+            return false;
+        }
+        self.sequences().any(|(id, sequence)| {
+            if sequence.target != victim
+                || sequence.unison
+                || reaction.contributor_hits[sequence.actor.index()] == 0
+            {
+                return false;
+            }
+            let Some(technique) = self.prepared.technique(sequence.actor, sequence.action) else {
+                return false;
+            };
+            let caps = technique.capabilities;
+            if !caps.requires_overlimit || caps.family != Some(crate::ArteFamily::Finisher) {
+                return false;
+            }
+            let crate::action::Execution::Attack(run) = sequence.execution else {
+                return false;
+            };
+            let ActionExecution::Attack(attack) = &sequence.definition.execution else {
+                return false;
+            };
+            let next = match run {
+                AttackRun::Starting => 0,
+                AttackRun::Active { next_event, .. } => next_event,
+                AttackRun::Settling { .. } => attack.events.len(),
+            };
+            attack.events[next..].iter().any(|(_, event)| match event {
+                AttackEvent::Contact { .. } | AttackEvent::ContinueContact { .. } => true,
+                AttackEvent::Projectile(shot) => shot.contact.is_some(),
+                _ => false,
+            }) || sequence
+                .melee
+                .as_ref()
+                .is_some_and(|window| !window.struck.contains(&victim))
+                || self
+                    .projectiles
+                    .values()
+                    .any(|shot| shot.action == *id && shot.has_pending_hit(victim))
+        })
+    }
 }
 
 fn advance_contact(
@@ -939,7 +1010,10 @@ pub(crate) fn step(
             })
         {
             sequence.contact_target = None;
-            if let Some(window) = &mut sequence.melee {
+            // A form's explicit contact events own the hit windows across pose blends.
+            if !battle.prepared.actor_setup[index].battle_form
+                && let Some(window) = &mut sequence.melee
+            {
                 window.struck.clear();
             }
         }
@@ -1053,9 +1127,17 @@ pub(crate) fn step(
                     camera.request_scene(*request);
                 }
             }
-            AttackEvent::CameraDistance { distance, duration } => {
+            AttackEvent::CameraDistance {
+                distance,
+                duration,
+                focus_offset,
+            } => {
                 if let Some(camera) = &mut battle.camera {
-                    camera.request_distance(*distance, *duration);
+                    let focus = focus_offset.map(|point| battle.actors[index].local_point(point));
+                    // Native distance-only cues can continue into the next action.
+                    let form = battle.prepared.actor_setup[index].battle_form;
+                    let action = (form || focus.is_some()).then_some(id);
+                    camera.request_distance(*distance, *duration, action, focus);
                 }
             }
             AttackEvent::Cutin {
@@ -1488,6 +1570,28 @@ pub(crate) fn step(
                 .then_some(id);
                 cues.push(battle.voice_cue(actor, *sound, *priority, action));
             }
+            AttackEvent::VoiceChoice {
+                options,
+                elemental_change,
+                short_if_delayed,
+            } => {
+                if elemental_change.is_none_or(|required| sequence.elemental_change == required) {
+                    let choice = if options.len() == 1 {
+                        0
+                    } else {
+                        battle.voice_random.next_u32() as usize % options.len()
+                    };
+                    let action = sequence.definition.normal.is_none().then_some(id);
+                    let mut cue =
+                        battle.voice_cue(actor, options[choice], VoicePriority::Action, action);
+                    if let Some(short) = short_if_delayed
+                        && let Cue::Voice { timing, .. } = &mut cue
+                    {
+                        *timing = crate::VoiceTiming::ShortIfDelayed(*short);
+                    }
+                    cues.push(cue);
+                }
+            }
             AttackEvent::Sound(sound) => {
                 if let Some(sound) = sound {
                     cues.push(Cue::Sound {
@@ -1658,6 +1762,16 @@ pub(crate) fn step(
                         pose.play(battle, index);
                     }
                     return Ok((*settle == 0).then_some(recovery));
+                }
+            }
+            AttackEvent::HealSelf(percent) => {
+                if battle.actors[index].hp > 0 {
+                    cues.push(battle.actors[index].recover_percent(
+                        actor,
+                        crate::RecoveryKind::Hp,
+                        i32::from(*percent),
+                        true,
+                    ));
                 }
             }
             AttackEvent::SpecialGuard => {
@@ -1846,6 +1960,7 @@ pub(crate) fn step(
                 AttackEvent::Notice { .. }
                     | AttackEvent::Trail { .. }
                     | AttackEvent::Voice { .. }
+                    | AttackEvent::VoiceChoice { .. }
                     | AttackEvent::Sound(_)
                     | AttackEvent::Pose(_)
                     | AttackEvent::PartialPose { .. }
@@ -1936,6 +2051,46 @@ mod tests {
             action: crate::ActionKey(0),
         }
         .into()
+    }
+
+    #[test]
+    fn speculative_voice_choices_replay_without_spending_combat_rolls() -> Result<()> {
+        let options: Arc<[_]> = [Sound::Stream(1), Sound::Stream(2), Sound::Stream(2)].into();
+        let events = (0..16)
+            .map(|tick| {
+                (
+                    tick,
+                    AttackEvent::VoiceChoice {
+                        options: options.clone(),
+                        elemental_change: None,
+                        short_if_delayed: None,
+                    },
+                )
+            })
+            .collect();
+        let mut battle = movement_battle(events)?;
+        let mut silent = movement_battle(Vec::new())?;
+        let mut expected = battle.voice_random;
+        for tick in 0..16 {
+            let input = || {
+                if tick == 0 {
+                    movement_request()
+                } else {
+                    BattleInput::default()
+                }
+            };
+            let mut prediction = battle.clone();
+            let take = options[expected.next_u32() as usize % options.len()];
+            for state in [&mut prediction, &mut battle] {
+                let frame = state.step(input())?;
+                assert!(frame.cues.iter().any(|cue| matches!(cue,
+                    Cue::Voice { sound, action: Some(_), .. } if *sound == take
+                )));
+            }
+            silent.step(input())?;
+            assert_eq!(battle.random_state(), silent.random_state());
+        }
+        Ok(())
     }
 
     #[test]

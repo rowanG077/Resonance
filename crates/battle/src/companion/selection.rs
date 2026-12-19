@@ -128,7 +128,7 @@ impl Selection<'_, '_> {
         decision.action = if strategy.position.is_ranged()
             && self.battle.actors[self.owner.index()].tp_percent()
                 > i16::from(limits.idle_tp_reserve_percent)
-            && self.techniques().next().is_some()
+            && self.can_wait_at_range(opponent)
             && battle
                 .actors
                 .iter()
@@ -239,6 +239,19 @@ impl Selection<'_, '_> {
         let wounded = self
             .allies()
             .filter(|(_, actor)| actor.available() && actor.hp_percent() <= i16::from(threshold));
+        // A self-heal can only help its owner.
+        if wounded
+            .clone()
+            .any(|(id, actor)| id == self.owner && actor.hp < actor.hp_recovery_cap())
+            && let Some(row) = self.techniques().copied().find(|row| {
+                row.capabilities.target == crate::TechniqueTarget::SelfTarget
+                    && !row.capabilities.spell
+                    && row.capabilities.healing
+                    && self.battle.autonomous_technique(self.owner, *row).is_some()
+            })
+        {
+            return Some(self.request(row.action, self.owner));
+        }
         let needs_group = wounded.clone().count() >= 2;
         let target = wounded
             .min_by_key(|(index, actor)| (actor.hp_percent(), std::cmp::Reverse(index.index())))
@@ -344,6 +357,34 @@ impl Selection<'_, '_> {
         None
     }
 
+    fn battle_form(&self) -> bool {
+        self.battle.prepared.actor_setup[self.owner.index()].battle_form
+    }
+
+    fn can_wait_at_range(&self, opponent: ActorId) -> bool {
+        if !self.battle_form() {
+            return self.techniques().next().is_some();
+        }
+        // A form can lose its only ranged opener to an elemental change.
+        self.policy.idle_techniques && self.opening_candidates(opponent).next().is_some()
+    }
+
+    fn opening_candidates(&self, target: ActorId) -> impl Iterator<Item = PreparedTechnique> {
+        self.offensive_candidates(target).filter(move |row| {
+            self.policy
+                .opening_weapon
+                .is_none_or(|v| v == row.capabilities.uses_weapon_reach)
+                && self
+                    .policy
+                    .opening_spell
+                    .is_none_or(|v| v == row.capabilities.spell)
+                && self
+                    .battle
+                    .action_candidate(self.owner, row.action, row.ai_range)
+                    .is_ok()
+        })
+    }
+
     pub(super) fn offensive_opening_choice(&mut self, target: ActorId) -> Option<ActionRequest> {
         let battle = self.battle;
         let owner = self.owner;
@@ -355,23 +396,7 @@ impl Selection<'_, '_> {
             return None;
         }
         let opponent = &battle.actors[target.index()];
-        let mut choices: Vec<_> = self
-            .offensive_candidates(target)
-            .filter(|row| {
-                battle
-                    .action_candidate(owner, row.action, row.ai_range)
-                    .is_ok()
-            })
-            .filter(|row| {
-                strategy
-                    .opening_weapon
-                    .is_none_or(|v| v == row.capabilities.uses_weapon_reach)
-                    && strategy
-                        .opening_spell
-                        .is_none_or(|v| v == row.capabilities.spell)
-            })
-            .copied()
-            .collect();
+        let mut choices: Vec<_> = self.opening_candidates(target).collect();
         if opponent.weakness_known
             && self.battle.prepared.companion_level_advantage <= 2
             && choices
@@ -403,10 +428,24 @@ impl Selection<'_, '_> {
     pub(super) fn offensive_candidates(
         &self,
         target: ActorId,
-    ) -> impl Iterator<Item = &PreparedTechnique> {
+    ) -> impl Iterator<Item = PreparedTechnique> {
         let opponent = &self.battle.actors[target.index()];
+        let owner = &self.battle.actors[self.owner.index()];
+        let inherited = self
+            .battle_form()
+            .then(|| crate::damage::resolve_element(crate::HitElement::Inherited, owner))
+            .flatten();
         self.techniques()
             .filter(|row| row.capabilities.offensive && row.capabilities.ai_target_scope.single())
+            .filter_map(move |row| {
+                // Score the altered arte, but submit the original command.
+                let effective = self.battle.autonomous_technique(self.owner, *row)?;
+                Some(PreparedTechnique {
+                    action: row.action,
+                    element: effective.element.or(inherited),
+                    ..effective
+                })
+            })
             .filter(move |row| {
                 !opponent.resistance_known
                     || !matches!(
@@ -456,16 +495,32 @@ impl Selection<'_, '_> {
         target: ActorId,
         normal: Option<NormalState>,
     ) -> Option<ActionRequest> {
+        let form = self.battle_form();
+        if form {
+            // Explicit orders have already been handled. Do Not Use also
+            // blocks random form artes in the Skills and Magic position.
+            if !self.policy.idle_techniques {
+                return None;
+            }
+            if let Some(action) = self.battle.overlimit_finisher(self.owner) {
+                return Some(self.request(action, target));
+            }
+        }
         if !self.offensive_combo_admitted(normal) {
             return None;
         }
+        // A form's basic arte can chain on a miss, but its finishers require a hit.
+        let combo = &self.battle.runtime[self.owner.index()].combo;
+        let allow_finisher = !form || combo.confirmed_contact;
         let choices: Vec<_> = self
             .offensive_candidates(target)
+            .filter(|row| {
+                allow_finisher || row.capabilities.family != Some(crate::ArteFamily::Finisher)
+            })
             .filter(|row| {
                 self.battle
                     .chain_descriptor_available(self.owner, row.action)
             })
-            .copied()
             .collect();
         // Combo selection has bounded retries for candidates that are spells.
         // The ordinary attack remains committed if all retries reject.

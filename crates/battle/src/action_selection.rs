@@ -165,7 +165,7 @@ impl Battle {
 
     pub(crate) fn selection_range(&self, actor: ActorId, action: crate::ActionKey) -> [f32; 2] {
         if let Some(row) = self.prepared.technique(actor, action) {
-            return row.player_range;
+            return self.selection_technique(actor, *row).player_range;
         }
         self.prepared.actor_setup[actor.index()]
             .control
@@ -198,7 +198,8 @@ impl Battle {
         } else {
             match row.capabilities.family {
                 Some(ArteFamily::Basic) => {
-                    selection.basic_family_available(action, owner.equipment.combo_traits)
+                    let next = self.selection_technique(actor, *row);
+                    selection.basic_family_available(next.action, owner.equipment.combo_traits)
                 }
                 Some(ArteFamily::Advanced) => {
                     !history.advanced
@@ -286,12 +287,7 @@ impl Battle {
             !self.is_direct_arte_upgrade(actor, current.catalogue, next.catalogue)
         } else {
             current.capabilities.family != next.capabilities.family
-                || next.capabilities.family == Some(ArteFamily::Basic)
-                    && self.runtime[actor.index()].combo.basic_family_available(
-                        action,
-                        self.actors[actor.index()].equipment.combo_traits,
-                    )
-                || next.capabilities.family.is_none()
+                || matches!(next.capabilities.family, Some(ArteFamily::Basic) | None)
         }
     }
 
@@ -329,9 +325,7 @@ impl Battle {
             return Err(Rejection::Unavailable);
         }
         if let Some(capabilities) = technique {
-            if self.learned_technique(actor, action).is_none()
-                || !owner.conditions.arte_queue_allowed()
-                || !self.aerial_arte_available(actor, capabilities)
+            if !self.aerial_arte_available(actor, capabilities)
                 || !self.action_family_available(actor, action)
                 || self.prepared.special_guard(actor).is_some_and(|row| {
                     row == action && !self.special_guard_admission_allowed(actor, action)
@@ -344,7 +338,9 @@ impl Battle {
         {
             return Err(Rejection::Unavailable);
         }
-        if u32::from(owner.tp) < self.action_quote(actor, action) {
+        if technique.is_some() {
+            self.technique_readiness(actor, action)?;
+        } else if u32::from(owner.tp) < self.action_quote(actor, action) {
             return Err(Rejection::InsufficientTp);
         }
         let range = if normal.is_some()

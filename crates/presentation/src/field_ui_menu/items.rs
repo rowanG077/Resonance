@@ -508,15 +508,19 @@ impl Drawing<'_> {
             .get(key)
             .context("target item rules are unavailable")?;
         let equipment = definition.equipment_kind.is_some();
-        let preview = definition
+        let preview_slot = definition
             .equipment_kind
             .map(|kind| target.preferred_equipment_slot(kind))
-            .filter(|_| definition.allowed_characters.contains(&target.character))
-            .map(|slot| self.stats.preview_equipment(data, target, slot, Some(key)));
+            .filter(|_| definition.allowed_characters.contains(&target.character));
+        let thrust = show_thrust(lloyd, target, preview_slot);
+        let preview = preview_slot.map(|slot| {
+            self.stats
+                .member(data, &party.preview_loadout(member_index, slot, Some(key)))
+        });
         let values = if let Some(next) = preview {
             [
                 (
-                    if lloyd { "item_slash" } else { "item_attack" },
+                    if thrust { "item_slash" } else { "item_attack" },
                     stats.slash,
                     next.slash,
                 ),
@@ -532,7 +536,7 @@ impl Drawing<'_> {
             [
                 ("strength", stats.strength),
                 (
-                    if lloyd { "item_slash" } else { "item_attack" },
+                    if thrust { "item_slash" } else { "item_attack" },
                     stats.slash,
                 ),
                 ("item_thrust", stats.thrust),
@@ -549,7 +553,7 @@ impl Drawing<'_> {
             .take(if equipment { 7 } else { 8 })
             .enumerate()
         {
-            if equipment && preview.is_none() || index == if equipment { 1 } else { 2 } && !lloyd {
+            if equipment && preview.is_none() || index == if equipment { 1 } else { 2 } && !thrust {
                 continue;
             }
             let cell = index + usize::from(equipment);
@@ -585,7 +589,7 @@ impl Drawing<'_> {
                     [x, y, x + 24., y + 24.],
                     [1.; 4],
                 );
-                if let Some(key) = &target.equipment[slot] {
+                if let Some(key) = target.equipped(slot) {
                     self.text(&data.item_text(key)?.name, [x + 28., y], 13., WHITE)?;
                 }
             }
@@ -708,13 +712,14 @@ impl Drawing<'_> {
                 .iter()
                 .flatten()
                 .any(|equipped| equipped == key)
+                || character.narikiri_doll.as_ref() == Some(key)
             {
                 (self.spec.sprite(Sprite::EquipmentMarkers, 7)?, 20, 4)
             } else if kind != EquipmentClass::Accessory {
                 let slot = character.preferred_equipment_slot(kind);
                 let stat = if kind == EquipmentClass::Weapon { 0 } else { 2 };
-                let old = character.equipment[slot]
-                    .as_ref()
+                let old = character
+                    .equipped(slot)
                     .map(|key| {
                         resources
                             .data

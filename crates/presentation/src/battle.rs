@@ -931,6 +931,16 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
 
             hud.load_cutins(assets.cutins(), &mut materials, &server)?;
 
+            for (&catalogue, portrait) in &assets.authored_cutins {
+                hud.add_cutin(
+                    resonance_battle::TechniqueId(catalogue),
+                    portrait,
+                    &mut materials,
+                    &server,
+                    true,
+                );
+            }
+
             Ok::<_, anyhow::Error>((hud, game_over, dialogue))
         },
     )?;
@@ -938,15 +948,7 @@ fn construct_scene(world: &mut World, package: Package, target: RenderTarget) ->
     let event_models = prepared
         .lifecycle
         .has_events()
-        .then(|| {
-            event_models::State::new(
-                &assets.files,
-                prepared.lifecycle.event_scenes(),
-                &prepared.core,
-                &prepared.characters,
-                &mut prepared.models,
-            )
-        })
+        .then(|| event_models::State::new(&assets.files, &mut prepared))
         .transpose()?;
 
     let view = super::battle_view::View::load_with_diagnostics(

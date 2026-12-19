@@ -167,6 +167,35 @@ impl Party {
             member.inherit(previous, selected, data);
             [member.hp, member.tp] = member.maximum_vitals();
         }
+        // Worn dolls return to inventory in a new run. Apply the same independent
+        // Grade Shop purchases to their progress as to a permanent party member.
+        if has(Benefit::Tech) || has(Benefit::TechUsage) || has(Benefit::ExSkills) {
+            let stored = self.stored_dolls.iter();
+            let worn = self.members.iter().filter_map(|member| {
+                Some((
+                    member.narikiri_doll.as_ref()?,
+                    member.doll_progress.as_ref()?,
+                ))
+            });
+            for (id, previous) in stored.chain(worn) {
+                let Some(form) = super::dolls::form(data, id) else {
+                    continue;
+                };
+                let mut progress = super::DollProgress::new(form);
+                if has(Benefit::Tech) {
+                    progress.learned.clone_from(&previous.learned);
+                }
+                if has(Benefit::TechUsage) {
+                    progress.uses.clone_from(&previous.uses);
+                }
+                if has(Benefit::ExSkills) {
+                    progress.skills.clone_from(&previous.skills);
+                    progress.gems = previous.gems;
+                    progress.compounds.clone_from(&previous.compounds);
+                }
+                next.stored_dolls.insert(id.clone(), progress);
+            }
+        }
         next.validate(data)?;
         *self = next;
         Ok(())

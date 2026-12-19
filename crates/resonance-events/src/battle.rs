@@ -292,7 +292,7 @@ impl crate::EventRuntime {
                         party
                             .member(id)
                             .expect("validated formation")
-                            .technique_balance,
+                            .active_balance(),
                     )
                 })
                 .collect();

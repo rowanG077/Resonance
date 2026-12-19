@@ -6,6 +6,8 @@ use anyhow::{Result, ensure};
 pub enum VoiceTiming {
     #[default]
     Immediate,
+    /// Preserve the selected take unless earlier speech delays this call.
+    ShortIfDelayed(Sound),
     Victory,
     EnemyDefeat {
         final_enemy: bool,
@@ -100,6 +102,21 @@ impl crate::Battle {
             }
         }
         Ok(cues)
+    }
+
+    pub fn request_result_sound(&mut self, actor: ActorId, sound: Sound) -> Result<()> {
+        ensure!(
+            self.phase() == crate::BattlePhase::Results,
+            "result sound outside results"
+        );
+        let position = self.actor(actor)?.audio_position();
+        self.pending_cues.push(Cue::Sound {
+            actor,
+            sound,
+            position,
+            priority: 1,
+        });
+        Ok(())
     }
 
     pub fn request_result_voice(&mut self, actor: ActorId, line: crate::Sound) -> Result<()> {

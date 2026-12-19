@@ -1,6 +1,6 @@
 mod result;
 mod spell;
-use crate::{Actor, ActorId, Control, SpellCamera, distance};
+use crate::{ActionId, Actor, ActorId, Control, SpellCamera, distance};
 use anyhow::{Result, ensure};
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -91,6 +91,8 @@ pub(crate) struct Camera {
 struct DistanceOverride {
     distance: f32,
     remaining: u16,
+    action: Option<ActionId>,
+    focus: Option<[f32; 3]>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -110,7 +112,15 @@ impl crate::Battle {
     }
 
     pub(crate) fn step_camera(&mut self, update: Update) -> Result<()> {
+        let release_shot = self
+            .camera
+            .as_ref()
+            .and_then(|camera| camera.distance_override?.action)
+            .is_some_and(|action| self.sequence(&action).is_none());
         if let Some(camera) = &mut self.camera {
+            if release_shot {
+                camera.distance_override = None;
+            }
             let leader = &self.runtime[camera.definition.leader.index()];
             camera.step(
                 &self.actors,
@@ -351,10 +361,18 @@ impl Camera {
         });
     }
 
-    pub(crate) fn request_distance(&mut self, distance: f32, duration: u16) {
+    pub(crate) fn request_distance(
+        &mut self,
+        distance: f32,
+        duration: u16,
+        action: Option<ActionId>,
+        focus: Option<[f32; 3]>,
+    ) {
         self.distance_override = Some(DistanceOverride {
             distance,
             remaining: duration,
+            action,
+            focus,
         });
     }
 
@@ -405,11 +423,12 @@ impl Camera {
             Update::Selecting(actor) => Some(actor),
             _ => None,
         };
-        let distance_override = self
-            .distance_override
-            .filter(|_| selected.is_none())
-            .map(|request| request.distance);
+        let shot = self.distance_override.filter(|_| selected.is_none());
+        let distance_override = shot.map(|request| request.distance);
         let summon_focus = self.summon_focus.filter(|_| selected.is_none());
+        let focus_override = summon_focus
+            .map(|focus| focus.target)
+            .or_else(|| shot?.focus);
         let base_pitch = BASE_PITCH + self.definition.stage_pitch;
         let scene_pitch = bounds.map_or(base_pitch, |bounds| {
             base_pitch.max(bounds.minimum_elevation)
@@ -448,8 +467,8 @@ impl Camera {
             let focus = if let Some(selected) = selected {
                 let position = actors[selected.index()].position;
                 [position[0], FOCUS_HEIGHT, position[2]]
-            } else if let Some(focus) = summon_focus {
-                focus.target
+            } else if let Some(focus) = focus_override {
+                focus
             } else {
                 controlled_focus(leader, &actors[target.index()], self.definition.auto_zoom)
             };
@@ -512,7 +531,7 @@ impl Camera {
             if subjects.is_empty() {
                 return Ok(());
             }
-            let focus = summon_focus.map_or_else(|| bounds_center(&subjects), |focus| focus.target);
+            let focus = focus_override.unwrap_or_else(|| bounds_center(&subjects));
             let focus_step = (distance::length(sub(focus, self.pose.focus)) * RESPONSE)
                 .clamp(1., MAXIMUM_FOCUS_SPEED);
             approach_position(&mut self.pose.focus, focus, focus_step);

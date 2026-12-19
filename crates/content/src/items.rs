@@ -164,6 +164,12 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
     }
     for (key, entry) in result.entries.iter() {
         let category = entry.category;
+        if entry.properties.battle_form.is_some() {
+            ensure!(
+                entry.stack_limit == Some(1),
+                "Narikiri Dolls must be unique: {key}"
+            );
+        }
         let mut stats = [0; 7];
         for (&stat, &value) in &entry.stats {
             stats[stat as usize] = value;
@@ -194,7 +200,11 @@ pub fn load(files: &crate::prepared::Files) -> Result<Prepared> {
         result.inventory.insert(
             key.clone(),
             ItemDefinition {
-                equipment_kind: entry.category.equipment_kind(),
+                equipment_kind: if entry.properties.battle_form.is_some() {
+                    Some(crate::session::NARIKIRI_KIND)
+                } else {
+                    entry.category.equipment_kind()
+                },
                 allowed_characters: entry.characters.clone(),
                 stack_limit: entry
                     .stack_limit

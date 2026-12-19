@@ -7,9 +7,8 @@ use crate::{
     world_motion,
 };
 use anyhow::{Context, Result, ensure};
-use resonance_content::battle_victory::{
-    Event,
-    document::{Definition, Performance, Timeline, selector_name},
+use resonance_content::battle_victory::document::{
+    Definition, NamedEvent as Event, Performance, Timeline, selector_name,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},

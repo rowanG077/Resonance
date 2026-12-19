@@ -714,8 +714,25 @@ impl Projectile {
     }
 
     pub fn can_hit(&self, actor: ActorId) -> bool {
+        self.cooldowns[actor.index()] == 0 && self.has_hits_left(actor)
+    }
+
+    /// A repeating projectile can still be part of a combo during its cooldown.
+    pub(crate) fn has_pending_hit(&self, actor: ActorId) -> bool {
+        // The next contact visit decrements cooldown before testing collision.
+        let wait = self.cooldowns[actor.index()].saturating_sub(1);
+        let earliest = self.age.saturating_add(u32::from(wait));
+        !self.retiring
+            && self.has_hits_left(actor)
+            && self
+                .definition
+                .active
+                .is_none_or(|[_, end]| earliest <= end)
+            && self.definition.lifetime.is_none_or(|end| earliest <= end)
+    }
+
+    fn has_hits_left(&self, actor: ActorId) -> bool {
         !self.frame.disarmed
-            && self.cooldowns[actor.index()] == 0
             && self.definition.contact.as_ref().is_some_and(|contact| {
                 contact.repeat_limit == 0 || self.hits[actor.index()] < contact.repeat_limit
             })

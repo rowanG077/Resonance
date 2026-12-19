@@ -1,5 +1,6 @@
 use crate::conditions::Condition;
 use crate::{ActionDefinition, Actor, Side};
+use resonance_content::menu_data::TpDiscount;
 
 impl crate::Battle {
     pub(crate) fn pay_spell_cost(&mut self, actor: crate::ActorId, quote: u32) -> bool {
@@ -31,35 +32,35 @@ fn technical(cost: u32) -> u32 {
     cost - cost / 8
 }
 
-fn equipment(owner: &Actor, cost: u32) -> u32 {
+fn discount(owner: &Actor) -> TpDiscount {
     let effective = owner.conditions.effective();
-    use resonance_content::menu_data::TpDiscount;
-    let discount = if effective.contains(Condition::TpHalf) {
+    if effective.contains(Condition::TpHalf) {
         TpDiscount::Half
     } else if effective.contains(Condition::TpThird) {
         TpDiscount::Third
     } else {
         TpDiscount::None
-    };
-    discount.apply(cost)
+    }
 }
 
-fn martial_cost(owner: &Actor, mut cost: u32) -> u32 {
-    if owner.side != Side::Party {
-        return cost;
-    }
-    if owner.equipment.tp_cost_reduction {
-        cost = technical(cost);
-    }
-    if owner.equipment.damage.physical_arte_boost {
-        cost += cost / 4;
-    }
-    equipment(owner, cost)
+fn martial_cost(owner: &Actor, raw: u16, guard_max_tp: Option<u16>) -> u32 {
+    let party = owner.side == Side::Party;
+    let discount = if party {
+        discount(owner)
+    } else {
+        TpDiscount::None
+    };
+    discount.martial_cost(
+        raw,
+        guard_max_tp,
+        party && owner.equipment.tp_cost_reduction,
+        party && owner.equipment.damage.physical_arte_boost,
+    )
 }
 
 /// Admission applies party skill and equipment modifiers to the prepared base cost.
 pub(crate) fn catalogue_quote(owner: &Actor, raw: u16) -> u32 {
-    martial_cost(owner, u32::from(raw))
+    martial_cost(owner, raw, None)
 }
 
 pub(crate) fn action_quote(owner: &Actor, key: crate::ActionKey, action: &ActionDefinition) -> u32 {
@@ -83,7 +84,7 @@ fn spell_quote(owner: &Actor, raw: u16, repeated: bool) -> u32 {
     } else {
         u32::from(raw)
     };
-    let cost = equipment(owner, cost);
+    let cost = discount(owner).apply(cost);
     if owner.equipment.tp_cost_reduction {
         technical(cost)
     } else {
@@ -129,12 +130,7 @@ pub(crate) fn commit_spell_cost(
 }
 
 pub(crate) fn special_guard_debit(owner: &Actor, catalogue_raw: u16) -> u32 {
-    let selector = martial_cost(owner, u32::from(owner.equipment.max_tp) / 10);
-    if selector == 0 {
-        catalogue_quote(owner, catalogue_raw)
-    } else {
-        selector
-    }
+    martial_cost(owner, catalogue_raw, Some(owner.equipment.max_tp))
 }
 
 #[cfg(test)]

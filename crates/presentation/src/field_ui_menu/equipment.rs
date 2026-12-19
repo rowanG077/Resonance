@@ -1,4 +1,5 @@
 use super::*;
+use resonance_content::session::NARIKIRI_SLOT;
 use resonance_game::menu::equipment::{
     Focus, LABELS, Page as EquipmentPage, SLOTS, VISIBLE_EQUIPMENT,
 };
@@ -27,6 +28,10 @@ impl Drawing<'_> {
         let current = page.current_member()?;
         let stats = page.current_stats()?;
         let state = page.state;
+        let slots = state.slots(page.session);
+        let slot = *slots
+            .get(state.slot)
+            .context("equipment slot is unavailable")?;
         let items = page.items();
         let lloyd = page
             .session
@@ -35,8 +40,8 @@ impl Drawing<'_> {
             .native_role
             == Some(resonance_content::overworld::PartyCharacter::Lloyd);
         let selected = match state.focus {
-            Focus::Slots => member.equipment[SLOTS[state.slot]]
-                .as_ref()
+            Focus::Slots => member
+                .equipped(slot)
                 .map(|key| data.item_ui_handle(key))
                 .transpose()?,
             Focus::List => items.get(state.row).copied(),
@@ -82,14 +87,13 @@ impl Drawing<'_> {
         self.gauge(true, [144., 86.], [16., 24.], current.tp, stats.tp, Compact)?;
         let mut anchor = [32. + left, 68.];
         if focus == Focus::List {
-            let slot = SLOTS[state.slot];
-            self.text_size(data.label(LABELS[state.slot])?, [24., 112.], [20.; 2], GOLD)?;
-            self.equipment_name_data(data, current.equipment[slot].as_ref(), [104., 112.])?;
+            self.equipment_row(data, state.slot, current.equipped(slot), 112.)?;
             if let Some(id) = selected {
                 let preview = page.preview_stats(slot, id)?;
+                let thrust = show_thrust(lloyd, current, Some(slot));
                 for (row, (label, current, next)) in [
                     (
-                        if lloyd { "slash" } else { "attack" },
+                        if thrust { "slash" } else { "attack" },
                         stats.slash,
                         preview.slash,
                     ),
@@ -103,7 +107,7 @@ impl Drawing<'_> {
                 .into_iter()
                 .enumerate()
                 {
-                    if row == 1 && !lloyd {
+                    if row == 1 && !thrust {
                         continue;
                     }
                     let y = 134. + row as f32 * 22.;
@@ -123,14 +127,13 @@ impl Drawing<'_> {
                 }
             }
         } else {
-            for (row, (slot, label)) in SLOTS.into_iter().zip(LABELS).enumerate() {
+            for (row, &slot) in slots.iter().enumerate() {
                 let y = 116. + row as f32 * 24.;
                 if focus == Focus::Slots && row == state.slot {
                     self.highlight([24., y, 264., 20.], 255);
                     anchor = [32. + left, y + 4.];
                 }
-                self.text_size(data.label(label)?, [24., y], [20.; 2], GOLD)?;
-                self.equipment_name_data(data, member.equipment[slot].as_ref(), [104., y])?;
+                self.equipment_row(data, row, member.equipped(slot), y)?;
             }
         }
         self.offset = [right_offset, 0.];
@@ -173,8 +176,8 @@ impl Drawing<'_> {
                 let key = data
                     .item_ui_key(id)
                     .context("equipment list item is unavailable")?;
-                self.equipment_name_data(data, Some(key), [350., y])?;
-                let count = page.party.items[key];
+                self.equipment_name_data(data, Some(key), [350., y], 550.)?;
+                let count = page.party.items.get(key).copied().unwrap_or(1);
                 self.text_size(&format!(":{count:2}"), [558., y], [16., 20.], 5)?;
             }
             self.clip_rows(starts, [78., 283.]);
@@ -219,11 +222,47 @@ impl Drawing<'_> {
         Ok(anchor)
     }
 
+    /// Equip and Status share the slot captions. Give the longer form label
+    /// extra room before the item icon without shifting any standard rows.
+    pub(super) fn equipment_label(
+        &mut self,
+        data: &resonance_content::menu_data::MenuData,
+        row: usize,
+        position: [f32; 2],
+        size: [f32; 2],
+    ) -> Result<f32> {
+        let key = LABELS[row];
+        if SLOTS[row] != NARIKIRI_SLOT {
+            self.text_size(data.label(key)?, position, size, GOLD)?;
+            return Ok(position[0] + 80.);
+        }
+        let label = data
+            .presentation
+            .labels
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("Narikiri Doll");
+        self.fitted_text(label, position, [16., size[1]], 104., GOLD)?;
+        Ok(position[0] + 104.)
+    }
+
+    fn equipment_row(
+        &mut self,
+        data: &resonance_content::menu_data::MenuData,
+        row: usize,
+        item: Option<&resonance_content::items::Key>,
+        y: f32,
+    ) -> Result<()> {
+        let x = self.equipment_label(data, row, [24., y], [20.; 2])?;
+        self.equipment_name_data(data, item, [x, y], 296.)
+    }
+
     fn equipment_name_data(
         &mut self,
         data: &resonance_content::menu_data::MenuData,
         key: Option<&resonance_content::items::Key>,
         [x, y]: [f32; 2],
+        right: f32,
     ) -> Result<()> {
         if let Some(key) = key {
             let item = data
@@ -233,7 +272,12 @@ impl Drawing<'_> {
             if let Some(sprite) = self.item_sprite(item.category)? {
                 self.sprite_rect(sprite, [x, y, x + 24., y + 24.], [1.; 4]);
             }
-            self.text_size(&data.item_text(key)?.name, [x + 24., y], [16., 20.], WHITE)?;
+            let name = &data.item_text(key)?.name;
+            if item.properties.battle_form.is_some() {
+                self.fitted_text(name, [x + 24., y], [16., 20.], right - x - 24., WHITE)?;
+            } else {
+                self.text_size(name, [x + 24., y], [16., 20.], WHITE)?;
+            }
         }
         Ok(())
     }

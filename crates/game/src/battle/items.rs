@@ -85,7 +85,7 @@ pub fn prepare<'a>(
             use_offset: resolver.party_table().member(character)?.item_use_offset,
             used: resolver.select(source.clone(), |v| v.item_use.clone(), &mut resolve)?,
             discovery: if resolver.original_role(&source)? == Some(super::party::Character::Raine) {
-                resolver.absolute(
+                resolver.original_voice(
                     source.clone(),
                     Some(voice::Sound::from(BattleCue::RaineLearnedArte)),
                     &mut resolve,

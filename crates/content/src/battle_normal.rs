@@ -83,6 +83,9 @@ pub enum Event<
     },
     /// Suppress hit reactions for this many updates; zero clears the protection.
     ReactionArmor(u16),
+    /// Restore a percentage of maximum HP on this frame.
+    HealSelf(u8),
+    DefenseUp(i16),
     SecondaryWind {
         enabled: bool,
         duration: u16,
@@ -90,6 +93,9 @@ pub enum Event<
     CameraDistance {
         distance: f32,
         duration: u16,
+        /// Local point on the attacker, sampled once when the shot starts.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        focus_offset: Option<[f32; 3]>,
     },
     PassThrough(bool),
     Braking(f32),
@@ -103,6 +109,17 @@ pub enum Event<
     },
     Sound(S),
     Voice(Option<V>),
+    /// Choose a take when the event fires. Repeated entries give a take
+    /// more weight. A condition distinguishes an automatic elemental
+    /// change from a direct request for the same technique.
+    VoiceChoice {
+        options: Vec<V>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        elemental_change: Option<bool>,
+        /// A shorter take for a call held behind a previous line.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        short_if_delayed: Option<V>,
+    },
 }
 
 impl<H, E, S, V, P, F, M> Event<H, E, S, V, P, F, M> {
@@ -145,7 +162,19 @@ impl Event {
             } => Some(Sound::Cue(feedback.sound)),
             _ => None,
         };
-        [direct, contact, projectile].into_iter().flatten()
+        let (choices, short): (&[Sound], _) = match self {
+            Self::VoiceChoice {
+                options,
+                short_if_delayed,
+                ..
+            } => (options, *short_if_delayed),
+            _ => (&[], None),
+        };
+        [direct, contact, projectile]
+            .into_iter()
+            .flatten()
+            .chain(choices.iter().copied())
+            .chain(short)
     }
 }
 

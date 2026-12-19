@@ -701,9 +701,20 @@ impl Contact {
                 .ledger
                 .combo_contact(battle.actors[actor_index].side, combo_hits);
         }
-        // Accepted geometric contacts enable automatic chains, including guarded and
-        // absorbed hits.
-        battle.confirm_actor_contact(self.owner);
+        // Guarded and absorbed hits also enable automatic chains. For forms,
+        // a projectile from a previous arte cannot confirm the current one.
+        let current_contact = if let Some((action, sequence)) =
+            battle.runtime[self.owner.index()].action_mut()
+            && *action == source_action
+        {
+            sequence.contact_made = true;
+            true
+        } else {
+            false
+        };
+        if current_contact || !battle.prepared.actor_setup[self.owner.index()].battle_form {
+            battle.confirm_actor_contact(self.owner);
+        }
         battle.unison_opener_contact(
             self.owner,
             source_action,
@@ -867,11 +878,6 @@ impl Contact {
             battle.retarget_after_defeat(actor)?;
         }
         battle.record_enemy_contact(self.owner, result, battle.actors[actor_index].hp == 0);
-        if let Some((action, sequence)) = battle.runtime[self.owner.index()].action_mut()
-            && *action == source_action
-        {
-            sequence.contact_made = true;
-        }
         if result.is_damage() {
             battle.contact_overlimit(actor, result.is_unblocked_damage());
         }

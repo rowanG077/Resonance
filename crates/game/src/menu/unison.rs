@@ -51,6 +51,16 @@ impl<'a> Page<'a> {
             .member_index(self.party.formation.get(self.state.character)?)
             .ok()
     }
+    pub fn editable_member(self) -> Option<usize> {
+        self.member_index().filter(|&i| {
+            self.data
+                .unison_members
+                .contains(&self.party.members[i].character)
+                && self.party.members[i]
+                    .battle_form()
+                    .is_none_or(|f| !f.unison_artes.is_empty())
+        })
+    }
     fn rows(self, index: usize) -> impl Iterator<Item = ArteRow<'a>> {
         let member = &self.party.members[index];
         self.session
@@ -58,8 +68,12 @@ impl<'a> Page<'a> {
             .get(&member.character)
             .filter(|_| self.data.unison_members.contains(&member.character))
             .into_iter()
-            .flat_map(|c| &c.allowed_techniques)
-            .filter(|key| member.techniques.contains(*key))
+            .flat_map(move |c| {
+                member
+                    .battle_form()
+                    .map_or(&c.allowed_techniques, |f| &f.unison_artes)
+            })
+            .filter(move |key| member.can_assign_unison(key))
             .filter_map(move |key| ArteRow::get(self.data, key))
             .filter(|row| row.tech.unison_usable)
     }
@@ -77,7 +91,7 @@ impl<'a> Page<'a> {
         let member = self.member_index()?;
         let key = match self.state.focus {
             Focus::List => self.rows(member).nth(self.state.row)?.key,
-            Focus::Loadout => self.party.members[member].unison_arte.as_ref()?,
+            Focus::Loadout => self.party.members[member].active_unison_arte()?,
         };
         Some((member, key))
     }
@@ -168,7 +182,10 @@ impl Unison {
                     visit.cue = Some(ServiceCue::Navigate);
                 }
                 MenuAction::Alternate => {
-                    let member = self.page(party, session, data).member_index().unwrap();
+                    let Some(member) = self.page(party, session, data).editable_member() else {
+                        visit.cue = Some(ServiceCue::Error);
+                        return Ok(visit);
+                    };
                     visit.changed = edit(
                         party,
                         Edit::Unison {
@@ -184,7 +201,7 @@ impl Unison {
                     let Some(row) = page.member_index().and_then(|member| {
                         selected_row(
                             page.rows(member),
-                            party.members[member].unison_arte.as_ref(),
+                            party.members[member].active_unison_arte(),
                         )
                     }) else {
                         visit.cue = Some(ServiceCue::Error);

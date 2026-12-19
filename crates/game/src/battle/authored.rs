@@ -297,7 +297,24 @@ impl Context<'_> {
                     sound: (self.sound)(key, sound::Role::ActionVoice)?,
                     priority: engine::VoicePriority::Action,
                 },
-                Event::Voice(_) => continue,
+                Event::VoiceChoice {
+                    options,
+                    elemental_change,
+                    short_if_delayed,
+                } if self.voices => {
+                    anyhow::ensure!(!options.is_empty(), "attack voice has no options");
+                    let mut voice = |key: &sound::Key| (self.sound)(key, sound::Role::ActionVoice);
+                    engine::AttackEvent::VoiceChoice {
+                        options: options
+                            .iter()
+                            .map(&mut voice)
+                            .collect::<Result<Vec<_>>>()?
+                            .into(),
+                        elemental_change: *elemental_change,
+                        short_if_delayed: short_if_delayed.as_ref().map(voice).transpose()?,
+                    }
+                }
+                Event::Voice(_) | Event::VoiceChoice { .. } => continue,
                 Event::Throw {
                     slot,
                     flight,
