@@ -2337,13 +2337,14 @@ mod tests {
         use crate::conditions::{ConditionSet, Conditions, Layers};
 
         let mut action = crate::tests::action(3);
-        crate::tests::attack_mut(&mut action).events = vec![(
-            1,
-            AttackEvent::AfflictOpponents {
-                groups: vec![vec![Condition::PoisonSevere], vec![Condition::Weak]],
-                dispel: true,
-            },
-        )];
+        let afflict = |physical, magical| AttackEvent::AfflictOpponents {
+            groups: vec![vec![physical], vec![magical]],
+            dispel: true,
+        };
+        crate::tests::attack_mut(&mut action).events = vec![
+            (1, afflict(Condition::PoisonSevere, Condition::Weak)),
+            (2, afflict(Condition::Paralysis, Condition::AttackDown)),
+        ];
         let mut protected = crate::tests::actor(Side::Party);
         protected.conditions = Conditions::new(Layers {
             base: ConditionSet::of(&[Condition::PhysicalProtection, Condition::DefenseUp]),
@@ -2401,6 +2402,13 @@ mod tests {
         });
         target.advance_conditions(true);
         assert_eq!(target.conditions.periodic_effects()[0].remaining, 300);
+        battle.step(BattleInput::default())?;
+        let target = &mut battle.actors[2];
+        for _ in 0..=1800 {
+            target.advance_conditions(true);
+        }
+        assert!(target.conditions.base().contains(Condition::Paralysis));
+        assert!(target.conditions.base().contains(Condition::AttackDown));
         Ok(())
     }
 

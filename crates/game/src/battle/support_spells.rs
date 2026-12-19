@@ -15,8 +15,9 @@ pub fn prepare(
     bank: &EffectResource,
     resources: &mut ActionResources,
 ) -> Result<PreparedSpell> {
-    let duration = if spell == SupportSpellId::PurgatorySeal {
-        1
+    let limit = if spell == SupportSpellId::PurgatorySeal {
+        // Revival is immediate and occupies only the release visit.
+        0
     } else {
         *parameters
             .support_durations
@@ -95,14 +96,14 @@ pub fn prepare(
                 effect: effect.map(|effect| (effect, Default::default())),
             }]
         },
-        ..PreparedSpell::new(
+        ..super::resident_spells::release(
             // Immediate pulses select the recipient directly and need no retained point.
             if delayed {
                 SpellOrigin::Target
             } else {
                 SpellOrigin::Caster
             },
-            duration,
-        )
+            limit,
+        )?
     })
 }

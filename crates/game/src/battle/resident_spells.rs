@@ -12,6 +12,14 @@ use symphonia_constants::ResidentProjectile;
 use symphonia_constants::ResidentSpellId as Spell;
 use symphonia_constants::TechniqueEffect;
 
+/// Release occupies age zero. The resident slot clears on the first visit past its limit.
+pub(super) fn release(origin: SpellOrigin, limit: u16) -> Result<PreparedSpell> {
+    let duration = limit
+        .checked_add(1)
+        .context("resident spell duration overflow")?;
+    Ok(PreparedSpell::new(origin, duration))
+}
+
 pub fn prepare(
     files: &Files,
     recoil: &recoil::Parameters,
@@ -25,16 +33,13 @@ pub fn prepare(
         .resident_spells
         .get(&spell.raw())
         .with_context(|| format!("missing resident spell {spell} damage rules"))?;
-    let mut prepared = PreparedSpell::new(
-        SpellOrigin::GroundAtRelease { toward_caster: 1. },
-        rule.duration,
-    );
+    let ground = SpellOrigin::GroundAtRelease { toward_caster: 1. };
     let hit = || -> Result<_> {
         let mut hit = super::hit::authored(&rule.hit, recoil)?;
         hit.overlimit_pause = false;
         Ok(hit)
     };
-    let (mut projectile, births) = match spell {
+    let (origin, mut projectile, births) = match spell {
         Spell::FireBall => {
             return super::fire_ball::prepare(
                 files,
@@ -47,24 +52,17 @@ pub fn prepare(
             );
         }
         Spell::AquaEdge => {
-            prepared.projectiles = aqua_edge(files, table, rule, bank, resources, recoil)?;
-            prepared.origin = SpellOrigin::CasterRoot;
-            prepared.duration = rule
-                .duration
-                .checked_add(1)
-                .context("Aqua Edge duration overflow")?;
-            return Ok(prepared);
+            return Ok(PreparedSpell {
+                projectiles: aqua_edge(files, table, rule, bank, resources, recoil)?,
+                ..release(SpellOrigin::CasterRoot, rule.duration)?
+            });
         }
         Spell::Icicle => {
-            prepared.projectiles = icicle(files, table, rule, resources, recoil)?;
-            prepared
-                .effects
-                .push(scene_effect(bank, resources, TechniqueEffect::Icicle)?);
-            prepared.duration = rule
-                .duration
-                .checked_add(1)
-                .context("Icicle duration overflow")?;
-            return Ok(prepared);
+            return Ok(PreparedSpell {
+                projectiles: icicle(files, table, rule, resources, recoil)?,
+                effects: vec![scene_effect(bank, resources, TechniqueEffect::Icicle)?],
+                ..release(ground, rule.duration)?
+            });
         }
         Spell::WindBlade => {
             let hit = hit()?;
@@ -73,10 +71,10 @@ pub fn prepare(
             template.contact.height = 50.;
             template.contact.recoil_direction = resonance_battle::RecoilDirection::AwayFromContact;
             let projectile = resources.projectile(files, &template, hit, &[])?;
-            prepared.origin = SpellOrigin::Target;
-            (projectile, &[12, 22, 32][..])
+            (SpellOrigin::Target, projectile, &[12, 22, 32][..])
         }
         Spell::StoneBlast => (
+            ground,
             Arc::new(ProjectileDefinition {
                 lifetime: Some(10),
                 contact: Some(ProjectileContact {
@@ -98,8 +96,8 @@ pub fn prepare(
         ),
         Spell::Lightning => {
             let hit = hit()?;
-            prepared.origin = SpellOrigin::SceneGround { toward_caster: 1. };
             (
+                SpellOrigin::SceneGround { toward_caster: 1. },
                 resources.projectile(
                     files,
                     table.resident(ResidentProjectile::Lightning)?,
@@ -114,6 +112,7 @@ pub fn prepare(
         contact.cooldown = rule.hit.cooldown;
     }
     projectile.validate()?;
+    let mut prepared = release(origin, rule.duration)?;
     match spell {
         Spell::WindBlade => {
             prepared.startup = Some((
@@ -122,11 +121,6 @@ pub fn prepare(
                     resources.effect_member(bank, TechniqueEffect::WindBlade.raw())?,
                 ),
             ));
-            // The release visit precedes the resident callback's first age update.
-            prepared.duration = rule
-                .duration
-                .checked_add(1)
-                .context("Wind Blade duration overflow")?;
         }
         Spell::StoneBlast => {
             prepared
