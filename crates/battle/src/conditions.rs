@@ -88,6 +88,8 @@ pub struct PeriodicEffect {
 pub struct Conditions {
     effects: Vec<ActiveEffect>,
     periodic: Vec<PeriodicEffect>,
+    // Both kinds of poison are untimed. Only persistent applications rearm at 360.
+    persistent_poison: ConditionSet,
     intrinsic: ConditionSet,
     equipment_overlay: ConditionSet,
     immunity: ConditionSet,
@@ -219,7 +221,7 @@ impl Conditions {
         };
         ActiveEffect {
             condition,
-            remaining: remaining.map(|ticks| self.duration(ticks, false)),
+            remaining: remaining.map(|ticks| self.duration(ticks)),
             magnitude: stat_sign(condition).unwrap_or(0) * 10,
         }
     }
@@ -326,12 +328,16 @@ impl Conditions {
         self.reload(layers);
     }
 
-    fn set_effect(&mut self, effect: ActiveEffect) {
+    fn set_effect(&mut self, mut effect: ActiveEffect) {
         if let Some(current) = self
             .effects
             .iter_mut()
             .find(|current| current.condition == effect.condition)
         {
+            // Refreshing a live effect leaves its persistence bit set until removal.
+            if current.remaining.is_none() {
+                effect.remaining = None;
+            }
             *current = effect;
         } else {
             self.effects.push(effect);
@@ -349,6 +355,7 @@ impl Conditions {
     }
     fn remove(&mut self, removed_conditions: ConditionSet) -> bool {
         let removed = self.base().intersection(removed_conditions);
+        self.persistent_poison = self.persistent_poison.without(removed);
         self.effects
             .retain(|effect| !removed_conditions.contains(effect.condition));
         if removed.intersects(ACCURACY_CONDITIONS) {
@@ -393,21 +400,36 @@ impl Conditions {
                 || self.traits.magical_ailment_guard)
                 && MAGICAL_AILMENTS.contains(condition))
     }
-    fn duration(&self, ticks: u32, extended: bool) -> u32 {
-        if extended || self.traits.extended_duration {
+    fn duration(&self, ticks: u32) -> u32 {
+        if self.traits.extended_duration {
             ticks.saturating_add(ticks / 4)
         } else {
             ticks
         }
     }
     pub fn apply_hit(&mut self, hit: crate::HitCondition) -> Option<ConditionLabel> {
-        let condition = hit.condition;
+        self.apply_ailment(hit.condition, i16::from(hit.value), false)
+    }
+
+    pub(crate) fn apply_persistent_ailment(
+        &mut self,
+        condition: Condition,
+    ) -> Option<ConditionLabel> {
+        self.apply_ailment(condition, 0, true)
+    }
+
+    fn apply_ailment(
+        &mut self,
+        condition: Condition,
+        value: i16,
+        persistent: bool,
+    ) -> Option<ConditionLabel> {
         if STAT_CONDITIONS.contains(condition) {
             return self
-                .apply_stat_condition(
+                .apply_stat(
                     condition,
-                    i16::from(hit.value),
-                    DEFAULT_STAT_CONDITION_DURATION,
+                    value,
+                    (!persistent).then_some(DEFAULT_STAT_CONDITION_DURATION),
                     false,
                 )
                 .then_some(ConditionLabel::StatusDown);
@@ -415,7 +437,14 @@ impl Conditions {
         if self.rejects(condition) {
             return None;
         }
-        self.set_effect(self.initial_effect(condition));
+        let mut effect = self.initial_effect(condition);
+        if persistent {
+            effect.remaining = None;
+            if POISON.contains(condition) {
+                self.persistent_poison = self.persistent_poison.union(condition.into());
+            }
+        }
+        self.set_effect(effect);
         Some(if matches!(condition, Weak | Heavy | ReduceItemEffect) {
             ConditionLabel::StatusDown
         } else {
@@ -428,6 +457,21 @@ impl Conditions {
         condition: Condition,
         value: i16,
         duration: u32,
+        strength_boost: bool,
+    ) -> bool {
+        let duration = if duration == 0 {
+            DEFAULT_STAT_CONDITION_DURATION
+        } else {
+            duration
+        };
+        self.apply_stat(condition, value, Some(duration), strength_boost)
+    }
+
+    pub(crate) fn apply_stat(
+        &mut self,
+        condition: Condition,
+        value: i16,
+        duration: Option<u32>,
         strength_boost: bool,
     ) -> bool {
         let Some(sign) = stat_sign(condition) else {
@@ -470,25 +514,14 @@ impl Conditions {
         };
         self.set_effect(ActiveEffect {
             condition,
-            remaining: Some(self.duration(
-                if duration == 0 {
-                    DEFAULT_STAT_CONDITION_DURATION
-                } else {
-                    duration
-                },
-                false,
-            )),
+            remaining: duration.map(|ticks| self.duration(ticks)),
             magnitude: if keep_retained { retained } else { magnitude },
         });
         true
     }
 
     pub(crate) fn bless_stat(&mut self, condition: Condition, amount: u8) {
-        if self.apply_stat_condition(condition, i16::from(amount), 0, false)
-            && let Some(effect) = self.effects.iter_mut().find(|e| e.condition == condition)
-        {
-            effect.remaining = None;
-        }
+        self.apply_stat(condition, i16::from(amount), None, false);
     }
 
     pub(crate) fn bless_speed(&mut self) {
@@ -542,7 +575,19 @@ impl Conditions {
     pub(crate) fn evasion_with_conditions(&self, base: i32) -> i32 {
         self.stat_with_conditions(base, None, EvasionDown)
     }
-    pub(crate) fn prepare_buff(&self, buff: Buff, extended: bool) -> PreparedBuff {
+    pub(crate) fn apply_recovery_down(&mut self, prolonged: bool) -> bool {
+        if self.rejects(RecoveryDown) {
+            return false;
+        }
+        self.set_effect(ActiveEffect {
+            condition: RecoveryDown,
+            remaining: Some(self.duration(crate::seals::duration(900, prolonged))),
+            magnitude: 0,
+        });
+        true
+    }
+
+    pub(crate) fn prepare_buff(&self, buff: Buff, prolonged: bool) -> PreparedBuff {
         let (condition, duration, element) = match buff {
             Buff::Flare => (Flare, Some(1200), None),
             Buff::Guard => (Guard, Some(1200), None),
@@ -555,14 +600,18 @@ impl Conditions {
             Buff::MagicalBarrier { persistent } => {
                 (MagicalBarrier, (!persistent).then_some(900), None)
             }
-            Buff::Quartz(element) => (Quartz, Some(1200), Some(element)),
+            Buff::Quartz(element) => (
+                Quartz,
+                Some(crate::seals::duration(1200, prolonged)),
+                Some(element),
+            ),
             Buff::Revive => (Revive, None, None),
             Buff::HolySong => (HolySong, Some(DEFAULT_STAT_CONDITION_DURATION), None),
         };
         PreparedBuff {
             effect: (!self.immunity().contains(condition)).then(|| ActiveEffect {
                 condition,
-                remaining: duration.map(|ticks| self.duration(ticks, extended)),
+                remaining: duration.map(|ticks| self.duration(ticks)),
                 magnitude: 0,
             }),
             element,
@@ -646,7 +695,8 @@ impl Conditions {
         let persistent = self
             .intrinsic
             .union(self.profile_intrinsic)
-            .union(self.equipment_overlay);
+            .union(self.equipment_overlay)
+            .union(self.persistent_poison);
         let mut tick = ConditionTick::default();
         for effect in &mut self.periodic {
             if POISON.contains(effect.condition) {

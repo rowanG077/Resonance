@@ -398,7 +398,7 @@ fn support_shortcuts_select_the_lowest_hp_percentage_when_casting_starts() -> Re
     let buff = crate::SpellBenefit::Stat {
         condition: AttackUp,
         percent: 10,
-        duration: 600,
+        duration: Some(600),
     };
     let heal = crate::SpellBenefit::Hp(30);
     for (benefit, approach_control) in [

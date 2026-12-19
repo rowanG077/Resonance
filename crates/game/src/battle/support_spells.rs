@@ -26,7 +26,7 @@ pub fn prepare(
     let buff = |condition| SpellBenefit::Stat {
         condition,
         percent: 10,
-        duration: 1800,
+        duration: Some(1800),
     };
     let distance_healing = |percent| SpellBenefit::HpByDistance {
         percent,
