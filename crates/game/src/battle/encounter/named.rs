@@ -157,7 +157,7 @@ impl Assets {
         } else {
             resonance_content::preparation::ui(snapshot, &diagnostics, cancelled)?;
         }
-        let rules = match common {
+        let mut rules = match common {
             Some(common) => common.rules.clone(),
             None => resonance_content::battle_rules::capture(snapshot, cancelled)?,
         };
@@ -300,11 +300,13 @@ impl Assets {
             available_equipment.insert(item.clone(), (kind, definition.allowed_characters.clone()));
             weapons.insert(item, weapon);
         }
+        let mut authored_cutins = BTreeMap::new();
+        let mut combat_party = party.clone();
         let mut party_actors = Vec::new();
         let mut victory_owners = Vec::new();
         for (owner, position) in party.formation.iter().zip(positions) {
             let member = party.member(owner).context("missing battle member")?;
-            let equipment = available_equipment
+            let mut equipment: BTreeMap<_, _> = available_equipment
                 .iter()
                 .filter_map(|(item, (kind, allowed))| {
                     (member.equipment[EquipmentSlot::Weapon.index()].as_ref() == Some(item)
@@ -313,13 +315,67 @@ impl Assets {
                     .then_some((item.clone(), *kind))
                 })
                 .collect();
-            let body = common.and_then(|common| common.body(owner, &member.costume));
-            let (selection, source) = match &body {
-                Some(body) => {
+            let index = party.member_index(owner).map_err(anyhow::Error::msg)?;
+            let combat_member = &mut combat_party.members[index];
+            let form = member.battle_form();
+            let body = common
+                .filter(|_| form.is_none())
+                .and_then(|common| common.body(owner, &member.costume));
+            let mut form_weapon = None;
+            let mut form_unison = None;
+            let mut event_body = None;
+            let (selection, source) = match (form, &body) {
+                (Some(form), _) => {
+                    if !event_scenes.is_empty() {
+                        let native = super::super::common::BodyInputs::capture(
+                            snapshot,
+                            owner,
+                            &member.costume,
+                            &diagnostics,
+                            cancelled,
+                        )?;
+                        event_body = Some(Box::new((
+                            native.source,
+                            rules.party.member(owner)?.profile.body.clone(),
+                        )));
+                    }
+                    equipment.clear();
+                    form_unison = Some(super::super::form::apply(
+                        snapshot,
+                        &mut rules,
+                        owner,
+                        combat_member,
+                        form,
+                    )?);
+                    form_weapon = form
+                        .weapon
+                        .as_ref()
+                        .map(|key| {
+                            battle_model::document::capture_equipment(
+                                snapshot,
+                                key,
+                                &diagnostics,
+                                cancelled,
+                            )
+                        })
+                        .transpose()?;
+                    for (key, cutin) in &form.cutins {
+                        let handle = u16::try_from(rules.techniques.entries().resolve(key)?)?;
+                        cutin.capture(snapshot)?;
+                        authored_cutins.insert(handle, cutin.portrait.clone());
+                    }
+                    battle_model::document::capture_party(
+                        snapshot,
+                        &form.model,
+                        &diagnostics,
+                        cancelled,
+                    )?
+                }
+                (None, Some(body)) => {
                     common.unwrap().adopt_body(snapshot, body, cancelled)?;
                     (body.selection.clone(), body.source.clone())
                 }
-                None => {
+                (None, None) => {
                     let captured = super::super::common::BodyInputs::capture(
                         snapshot,
                         owner,
@@ -330,6 +386,9 @@ impl Assets {
                     (captured.selection, captured.source)
                 }
             };
+            combat_member
+                .disabled_techniques
+                .retain(|id| combat_member.techniques.contains(id));
             if enemies.settings.celebrate {
                 victory_owners.push((owner.clone(), member.costume.clone(), selection));
             }
@@ -351,6 +410,9 @@ impl Assets {
                 position,
                 source,
                 equipment,
+                form_weapon,
+                form_unison,
+                event_body,
                 motions: body
                     .as_ref()
                     .map(|body| body.motions.clone())
@@ -449,12 +511,36 @@ impl Assets {
         if setup.defeat == resonance_events::battle::DefeatPolicy::GameOver {
             resonance_content::game_over::document::capture(snapshot, &diagnostics, cancelled)?;
         }
-        let ui = match common {
+        let mut ui = match common {
             Some(common) => common.ui.clone(),
             None => {
                 resonance_content::battle_ui::document::capture(snapshot, &diagnostics, cancelled)?
             }
         };
+        for input in &party_actors {
+            let Some(form) = party.member(&input.character).and_then(|m| m.battle_form()) else {
+                continue;
+            };
+            let Some(index) = snapshot
+                .library()
+                .catalogue::<resonance_content::characters::Entry>()?
+                .get(&input.character)?
+                .native_role
+                .map(|role| role.index())
+            else {
+                continue;
+            };
+            if let Some(image) = &form.portrait {
+                resonance_content::battle_ui::document::capture_portrait(snapshot, image)?;
+                ui.portraits[index] = Some(image.clone());
+            }
+            if let Some(image) = &form.notice_portrait {
+                ui.notices.faces[index] =
+                    resonance_content::battle_ui::document::capture_notice_portrait(
+                        snapshot, image, index,
+                    )?;
+            }
+        }
         let common_effects = match common {
             Some(common) => common.banks.get(effects::COMMON).cloned(),
             None => effect(snapshot, effects::COMMON, &diagnostics, cancelled)?,
@@ -676,7 +762,7 @@ impl Assets {
             victory,
             game_over,
             enemies,
-            party: party.clone(),
+            party: combat_party,
             party_profiles: rules.party,
             defense_system: rules.defense,
             party_actors,
@@ -688,6 +774,7 @@ impl Assets {
             common_effects,
             technique_effects,
             authored_effects,
+            authored_cutins,
             stage_effects,
             enemy_effects,
             presentation_effects,

@@ -46,7 +46,7 @@ impl Drawing<'_> {
             let y = 72. + index as f32 * 54.;
             if index == page.state.character {
                 selected = match page.state.focus {
-                    Focus::Loadout => page.party.members[member].unison_arte.as_ref(),
+                    Focus::Loadout => page.party.members[member].active_unison_arte(),
                     Focus::List => {
                         choices = page.arte_keys(member).collect();
                         choices.get(page.state.row).copied()
@@ -80,8 +80,7 @@ impl Drawing<'_> {
             )?;
             if page.state.focus == Focus::Loadout {
                 let name = page.party.members[member]
-                    .unison_arte
-                    .as_ref()
+                    .active_unison_arte()
                     .map(|id| page.data.technique_text(id).map(|t| t.name.as_str()))
                     .transpose()?
                     .unwrap_or("-");
@@ -90,6 +89,7 @@ impl Drawing<'_> {
         }
         self.framed([16., 312., 604., 116.], true)?;
         let map = &page.party.settings.preferences.keymap;
+        let editable = page.editable_member().is_some();
         for (action, label, x, right) in [
             (
                 A::Confirm,
@@ -104,7 +104,9 @@ impl Drawing<'_> {
             (A::Alternate, "Clear", 254., 420.),
             (A::Cancel, "Back", 474., 608.),
         ] {
-            if action != A::Alternate || page.state.focus == Focus::Loadout {
+            if action == A::Cancel
+                || editable && (action != A::Alternate || page.state.focus == Focus::Loadout)
+            {
                 self.input_hint(map, action, label, [x, 326.], right)?;
             }
         }
@@ -120,7 +122,11 @@ impl Drawing<'_> {
             }
         } else {
             self.text_size(
-                "Select one Unison arte for this character.",
+                if editable {
+                    "Select one Unison arte for this character."
+                } else {
+                    "Remove the Narikiri Doll to assign a Unison arte."
+                },
                 [28., 364.],
                 [16., 20.],
                 WHITE,

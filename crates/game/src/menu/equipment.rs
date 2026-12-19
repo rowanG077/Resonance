@@ -1,26 +1,41 @@
 use super::*;
 use anyhow::{Context, ensure};
+use resonance_content::session::{NARIKIRI_KIND, NARIKIRI_SLOT, SessionData};
 use symphonia_constants::EquipmentSlot;
 use symphonia_constants::ServiceCue;
 
 pub const VISIBLE_EQUIPMENT: usize = 9;
 /// Display order; saved parties store the arm slot after both accessories.
-pub const SLOTS: [usize; 6] = [
+pub const SLOTS: [usize; 7] = [
     EquipmentSlot::Weapon.index(),
     EquipmentSlot::Body.index(),
     EquipmentSlot::Head.index(),
     EquipmentSlot::Arm.index(),
     EquipmentSlot::Accessory1.index(),
     EquipmentSlot::Accessory2.index(),
+    NARIKIRI_SLOT,
 ];
-pub const LABELS: [&str; 6] = [
+pub const LABELS: [&str; 7] = [
     "weapon",
     "body",
     "head",
     "arm",
     "accessory_1",
     "accessory_2",
+    "narikiri_doll",
 ];
+
+pub fn has_battle_forms(session: &SessionData) -> bool {
+    session
+        .items
+        .values()
+        .any(|item| item.equipment_kind == Some(NARIKIRI_KIND))
+}
+
+pub fn has_distinct_thrust(item: &menu_data::Item) -> bool {
+    let [slash, thrust, ..] = item.equipment_stats;
+    thrust != 0 && thrust != slash
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub enum Focus {
@@ -43,6 +58,9 @@ pub struct Equipment {
     pub scroll: i8,
     pub by_parameter: bool,
     pub statistics: bool,
+    /// The model and action bank are fixed when an encounter is prepared.
+    #[serde(skip)]
+    pub lock_battle_forms: bool,
     pub description_previous: Option<u16>,
     pub description_fade: u8,
     pub description_opacity: u8,
@@ -58,6 +76,7 @@ impl Default for Equipment {
             scroll: 0,
             by_parameter: false,
             statistics: false,
+            lock_battle_forms: false,
             description_previous: None,
             description_fade: 0,
             description_opacity: 255,
@@ -65,6 +84,15 @@ impl Default for Equipment {
     }
 }
 impl Equipment {
+    /// The field menu can change forms. A prepared encounter keeps its original form.
+    pub fn slots(&self, session: &SessionData) -> &'static [usize] {
+        if !self.lock_battle_forms && has_battle_forms(session) {
+            &SLOTS
+        } else {
+            &SLOTS[..6]
+        }
+    }
+
     pub fn opening() -> Self {
         Self {
             transition: super::Transition::opening(),
@@ -109,8 +137,8 @@ impl Equipment {
     ) -> Option<u16> {
         let member = selected_member(party, character).ok()?;
         match self.focus {
-            Focus::Slots => party.members[member].equipment[SLOTS[self.slot]]
-                .as_ref()
+            Focus::Slots => party.members[member]
+                .equipped(*self.slots(session).get(self.slot)?)
                 .and_then(|key| data.item_ui_handle(key).ok()),
             Focus::List => equipment_items_for(party, session, data, member, self)
                 .get(self.row)
@@ -137,11 +165,9 @@ impl Equipment {
         let old_character = *member;
         let old_member = selected_member(party, *member)?;
         let old_equipment = party.members[old_member].equipment.clone();
-        let old_item = party
-            .members
-            .get(old_member)
-            .and_then(|row| row.equipment.get(SLOTS[self.slot]).cloned())
-            .context("equipment page member is absent")?;
+        let slots = self.slots(session);
+        let slot = *slots.get(self.slot).context("equipment slot unavailable")?;
+        let old_item = party.members[old_member].equipped(slot).cloned();
 
         let transition = self.transition.advance();
         if self.transition.page_closing {
@@ -227,7 +253,7 @@ impl Equipment {
                     }
                 } else if action == Some(MenuAction::Confirm) || up || down {
                     self.focus = Focus::Slots;
-                    self.slot = if up { SLOTS.len() - 1 } else { 0 };
+                    self.slot = if up { slots.len() - 1 } else { 0 };
                     self.reset_list();
                     cue = Some(if action == Some(MenuAction::Confirm) {
                         ServiceCue::Confirm
@@ -259,7 +285,7 @@ impl Equipment {
                         {
                             cue = Some(ServiceCue::Error);
                         } else {
-                            party.equip_slot(session, old_member, SLOTS[self.slot], None)?;
+                            party.equip_slot(session, old_member, slot, None)?;
                             self.reset_list();
                             cue = Some(ServiceCue::Navigate);
                         }
@@ -273,7 +299,7 @@ impl Equipment {
                             cue = Some(ServiceCue::Confirm);
                         }
                     } else if up || down {
-                        if up && self.slot == 0 || down && self.slot == SLOTS.len() - 1 {
+                        if up && self.slot == 0 || down && self.slot == slots.len() - 1 {
                             self.focus = Focus::Character;
                         } else if up {
                             self.slot -= 1;
@@ -290,7 +316,7 @@ impl Equipment {
                             party.equip_slot(
                                 session,
                                 old_member,
-                                SLOTS[self.slot],
+                                slot,
                                 Some(
                                     data.item_ui_key(id)
                                         .context("selected equipment is unavailable")?,
@@ -332,7 +358,8 @@ impl Equipment {
                 }
             }
         }
-        let changed = old_equipment != party.members[old_member].equipment;
+        let changed = old_equipment != party.members[old_member].equipment
+            || old_item.as_ref() != party.members[old_member].equipped(slot);
         Ok(Visit {
             cue,
             changed,
@@ -404,7 +431,6 @@ impl<'a> Page<'a> {
         item: u16,
     ) -> anyhow::Result<resonance_events::party::Stats> {
         let index = self.member_index()?;
-        let member = &self.party.members[index];
         let item = if item == 0 {
             None
         } else {
@@ -414,7 +440,7 @@ impl<'a> Page<'a> {
                     .context("selected equipment is unavailable")?,
             )
         };
-        let preview = member.with_equipment(slot, item);
+        let preview = self.party.preview_loadout(index, slot, item);
         match self.battle {
             Some(battle) => {
                 let loadout = self.stats.battle_loadout(
@@ -458,15 +484,18 @@ pub fn equipment_items_for(
     member: usize,
     state: &Equipment,
 ) -> Vec<u16> {
+    let Some(&slot) = state.slots(session).get(state.slot) else {
+        return Vec::new();
+    };
     let mut items: Vec<_> = party
         .items
         .keys()
+        .chain(party.transferable_dolls().map(|(key, _)| key))
         .filter(|id| {
-            session.items.get(*id).is_some_and(|item| {
-                SLOTS
-                    .get(state.slot)
-                    .is_some_and(|&slot| item.fits_slot(&party.members[member].character, slot))
-            })
+            session
+                .items
+                .get(*id)
+                .is_some_and(|item| item.fits_slot(&party.members[member].character, slot))
         })
         .filter_map(|id| data.item_ui_handle(id).ok())
         .collect();
@@ -500,13 +529,13 @@ impl Menu {
     }
 
     pub fn equipment_item(&self) -> Option<u16> {
-        match self.equipment.focus {
-            Focus::Slots => self.member().equipment[SLOTS[self.equipment.slot]]
-                .as_ref()
-                .and_then(|key| self.resources.as_ref()?.data.item_ui_handle(key).ok()),
-            Focus::List => self.equipment_items().get(self.equipment.row).copied(),
-            _ => None,
-        }
+        let resources = self.resources.as_ref()?;
+        self.equipment.selected_item(
+            self.party(),
+            &resources.session,
+            &resources.data,
+            self.character,
+        )
     }
 
     pub(super) fn step_equipment(&mut self, input: Input) -> Option<ServiceCue> {

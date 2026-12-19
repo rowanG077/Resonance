@@ -150,10 +150,70 @@ fn selection_uses_explicit_target_while_gameplay_is_held() -> Result<()> {
     let actors = actors();
     let mut camera = camera(&actors, false);
     let before = camera.pose;
+    let mut aerial = before.focus;
+    aerial[1] += 150.;
+    camera.request_distance(2200., 1, Some(ActionId(0)), Some(aerial));
     camera.step(&actors, ActorId(1), false, Update::Held)?;
     assert_eq!(camera.pose, before);
     camera.step(&actors, ActorId(1), false, Update::Selecting(ActorId(2)))?;
     assert!(camera.pose.focus[0] < before.focus[0]);
+    assert_eq!(camera.pose.focus[1], before.focus[1]);
+    // Selection suspends the shot. Spend its one tick on resuming combat,
+    // then ease back to ordinary leader and target tracking.
+    camera.step(&actors, ActorId(1), false, Update::Tracking)?;
+    let raised = camera.pose.focus[1];
+    assert!(raised > before.focus[1]);
+    camera.step(&actors, ActorId(1), false, Update::Tracking)?;
+    assert!(camera.pose.focus[1] < raised);
+    Ok(())
+}
+
+#[test]
+fn interrupted_attack_releases_form_and_fixed_focus_shots() -> Result<()> {
+    let raised_focus = Some([0., 270., 0.]);
+    for (battle_form, focus_offset, expected_radius) in [
+        (false, None, 2200.), // Native distance cues can span a combo link.
+        (true, None, FIXED_ZOOM_RADIUS),
+        (false, raised_focus, FIXED_ZOOM_RADIUS),
+        (true, raised_focus, FIXED_ZOOM_RADIUS),
+    ] {
+        let mut prepared = crate::tests::prepared(actors(), 100);
+        prepared.resources.actor_setup[0].battle_form = battle_form;
+        let action = std::sync::Arc::make_mut(&mut prepared.resources.actions.entries[0]);
+        crate::tests::attack_mut(action).events.push((
+            0,
+            crate::AttackEvent::CameraDistance {
+                distance: 2200.,
+                duration: 100,
+                focus_offset,
+            },
+        ));
+        let mut battle = prepared.with_camera(definition(false))?.finish()?;
+        let start = battle.step(
+            crate::ActionRequest {
+                actor: ActorId(0),
+                target: ActorId(1),
+                action: crate::ActionKey(0),
+            }
+            .into(),
+        )?;
+        // The camera samples the attack before this update's interruption.
+        let interrupted = battle.step(crate::BattleInput {
+            interrupt: vec![start.actions[0].0],
+            ..Default::default()
+        })?;
+        assert_eq!(battle.camera.as_ref().unwrap().pending_radius, 2200.);
+        let next = battle.step(Default::default())?;
+        assert_eq!(
+            battle.camera.as_ref().unwrap().pending_radius,
+            expected_radius
+        );
+        if focus_offset.is_some() {
+            let raised = interrupted.camera.unwrap().focus[1];
+            assert!(raised > FOCUS_HEIGHT);
+            assert!(next.camera.unwrap().focus[1] < raised);
+        }
+    }
     Ok(())
 }
 

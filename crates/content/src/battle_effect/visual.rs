@@ -110,6 +110,9 @@ pub enum ParticleShape {
     },
     Disc {
         segments: u8,
+        /// Preserve the rim's hue while fading to transparent at its radius.
+        #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
+        fade_edge: bool,
     },
     Shell {
         segments: u8,

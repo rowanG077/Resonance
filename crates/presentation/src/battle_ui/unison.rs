@@ -244,14 +244,26 @@ impl Artwork {
                     }
                 }
             }
+            let right_edge = self.resolution.ui_rect()[2] - 16.;
             for (index, row) in self.unison.rows.iter().enumerate() {
+                // Leave the two-character close-up clear once the individual
+                // actions finish. Keep the paired faces with the final row.
+                let y = if unison.combination.is_some() {
+                    if unison.phase != UnisonPhase::CombinationPose
+                        || !matches!(row.key, RowKey::Combined(..))
+                    {
+                        continue;
+                    }
+                    320.
+                } else {
+                    104. + index as f32 * 32.
+                };
                 let width = row
                     .name
                     .chars()
                     .map(|ch| advance(&self.font, ch))
                     .sum::<f32>();
-                let x = (684. - (f32::from(row.age) + time.feedback) * 24.).max(624. - width);
-                let y = 104. + index as f32 * 32.;
+                let x = right_edge + (60. - (f32::from(row.age) + time.feedback) * 24.).max(-width);
                 label(&mut batches[TEXT], &self.font, &row.name, [x, y])?;
                 let left = row_faces(
                     &mut batches,

@@ -24,6 +24,9 @@ pub(crate) struct Inactive {
 }
 
 impl Inactive {
+    pub(in crate::party) fn return_doll(&mut self, key: ItemKey) {
+        self.items.insert(key, 1);
+    }
     pub(crate) fn is_empty(&self) -> bool {
         self.members.is_empty()
             && self.formation.is_empty()
@@ -303,13 +306,14 @@ impl Inactive {
                 .zip(&mut saved.assist_shortcuts)
             {
                 selection(slot, old, |s| {
-                    data.characters
-                        .get(&s.character)
-                        .is_some_and(|owner| owner.allowed_techniques.contains(&s.technique))
+                    data.characters.get(&s.character).is_some_and(|owner| {
+                        owner.allowed_techniques.contains(&s.technique)
+                            || techniques::is_form_arte(data, &s.technique)
+                    })
                 });
             }
             saved.arte_bindings.retain(|(_, binding)| {
-                !member.techniques.contains(&binding.technique)
+                !member.can_bind_arte(data, &binding.technique)
                     || (!member
                         .arte_bindings
                         .iter()
@@ -323,7 +327,13 @@ impl Inactive {
             park(
                 &mut member.arte_bindings,
                 &mut saved.arte_bindings,
-                |binding| saved.techniques.contains(&binding.technique),
+                |binding| {
+                    saved.techniques.contains(&binding.technique)
+                        || data
+                            .rules
+                            .as_ref()
+                            .is_some_and(|rules| !rules.techniques.contains_key(&binding.technique))
+                },
             );
         }
         self.loadouts
@@ -409,7 +419,13 @@ impl Loadout {
         reconcile(
             &mut member.disabled_techniques,
             &mut self.disabled_techniques,
-            available,
+            |key| {
+                available(key)
+                    && data
+                        .rules
+                        .as_ref()
+                        .is_none_or(|rules| rules.techniques.contains_key(key))
+            },
         );
         selection(&mut member.unison_arte, &mut self.unison_arte, available);
         for (slot, old) in member.shortcuts.iter_mut().zip(&mut self.shortcuts) {

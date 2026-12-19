@@ -59,7 +59,8 @@ pub struct Ordinary {
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
 #[serde(rename_all = "snake_case")]
-pub enum Event {
+#[derive(symphonia_script::TryMap)]
+pub enum Event<Voice = crate::battle_voice::Sound, Effect = crate::battle_voice::Sound> {
     Pose {
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         start: f32,
@@ -72,11 +73,29 @@ pub enum Event {
         repeat: bool,
     },
     Expression([u8; 4]),
+    /// Apply these layers only for the matching take of a solo line.
+    VoiceExpression {
+        voice: Voice,
+        layers: [u8; 4],
+    },
+    /// Request the selected solo line here instead of on the opening tick.
+    Voice,
+    /// Play a positional effect without replacing the solo line.
+    Sound(Effect),
     /// Resume the actor's ordinary idle after a completed celebration.
     Idle {
         #[serde(default, skip_serializing_if = "crate::defaults::is_default")]
         blend: u8,
     },
+}
+
+impl Event {
+    pub fn sound(&self) -> Option<crate::battle_voice::Sound> {
+        match *self {
+            Self::Sound(sound) => Some(sound),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, symphonia_script::AssetSchema)]

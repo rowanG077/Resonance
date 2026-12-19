@@ -494,6 +494,7 @@ fn attack(
                         Event::CameraDistance {
                             distance: f32::from(distance),
                             duration,
+                            focus_offset: None,
                         },
                         10,
                     )

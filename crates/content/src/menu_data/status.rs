@@ -89,6 +89,31 @@ impl TpDiscount {
             Self::Half => cost / 2,
         }
     }
+
+    /// Martial skills modify the base before equipment discounts. Special
+    /// Guard falls back to the catalogue cost if its percentage rounds to zero.
+    pub fn martial_cost(
+        self,
+        raw: u16,
+        guard_max_tp: Option<u16>,
+        technical: bool,
+        skill_boost: bool,
+    ) -> u32 {
+        let adjusted = |base: u16| {
+            let mut cost = u32::from(base);
+            if technical {
+                cost -= cost / 8;
+            }
+            if skill_boost {
+                cost += cost / 4;
+            }
+            self.apply(cost)
+        };
+        guard_max_tp
+            .map(|max_tp| adjusted(max_tp / 10))
+            .filter(|&cost| cost != 0)
+            .unwrap_or_else(|| adjusted(raw))
+    }
 }
 
 #[derive(
@@ -100,11 +125,152 @@ pub enum EquipmentRescue {
     Consumable,
 }
 
+/// The doll starts with one gem of each level, in ascending slot order.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FormExSkills {
+    pub name: String,
+    pub initial: [crate::ex_skills::Key; 4],
+    pub board: CharacterExSkills,
+}
+
+/// A battle-only replacement. The wearer retains their field identity and progression.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BattleForm {
+    pub model: crate::battle_model::document::PartyKey,
+    pub profile: crate::battle_rules::ProfileKey,
+    #[serde(default)]
+    pub weapon: Option<crate::battle_model::document::EquipmentKey>,
+    pub shortcuts: [Option<crate::arte::document::Key>; 4],
+    #[serde(default)]
+    pub unison: std::collections::BTreeMap<crate::battle_scene::document::Key, FormTrack>,
+    #[serde(default)]
+    pub cutins: std::collections::BTreeMap<crate::arte::document::Key, FormCutin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub portrait: Option<crate::font::UiTexture>,
+    /// Center the small action portrait within a 40 × 32 tile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice_portrait: Option<crate::font::UiTexture>,
+    pub artes: Vec<crate::arte::document::Key>,
+    /// Eligible U. Attack assignments, in menu order. The first is the default.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unison_artes: Vec<crate::arte::document::Key>,
+    pub guard: crate::arte::document::Key,
+    pub normal_combo_limit: u8,
+    pub ex_skills: FormExSkills,
+    #[serde(default)]
+    pub overlimit_links: Vec<OverlimitLink>,
+}
+
+impl BattleForm {
+    pub(super) fn validate(&self, artes: &crate::arte::document::Prepared) -> Result<()> {
+        ensure!(self.normal_combo_limit > 0, "empty normal combo");
+        ensure!(
+            !self.ex_skills.name.is_empty()
+                && self
+                    .ex_skills
+                    .initial
+                    .iter()
+                    .zip(&self.ex_skills.board.levels)
+                    .all(|(skill, level)| level.contains(skill)),
+            "invalid initial EX skills"
+        );
+        let known = self.artes.iter().collect::<BTreeSet<_>>();
+        ensure!(known.len() == self.artes.len(), "duplicate form arte");
+        let entries = artes.catalogue.entries();
+        let unrestricted = |rules: &crate::arte::Definition| {
+            !rules.capabilities.requires_overlimit && rules.capabilities.hp_below_percent.is_none()
+        };
+        for id in &self.artes {
+            let variant = entries.get(id)?;
+            ensure!(
+                variant.menu.elemental == variant.menu.elemental_base.is_some(),
+                "inconsistent elemental metadata for {id}"
+            );
+            let Some(base_id) = &variant.menu.elemental_base else {
+                continue;
+            };
+            let base = entries.get(base_id)?;
+            ensure!(
+                known.contains(base_id)
+                    && !base.menu.elemental
+                    && variant.rules.element.is_some()
+                    && base.rules.tp_cost == variant.rules.tp_cost
+                    && base.rules.capabilities.target == variant.rules.capabilities.target
+                    && unrestricted(&variant.rules),
+                "invalid substitution {base_id} -> {id}"
+            );
+        }
+        for id in std::iter::once(&self.guard)
+            .chain(self.shortcuts.iter().flatten())
+            .chain(self.unison_artes.first())
+        {
+            ensure!(
+                known.contains(id) && !artes.menu[id].elemental,
+                "invalid starting arte {id}"
+            );
+        }
+        for id in &self.unison_artes {
+            ensure!(
+                known.contains(id)
+                    && artes.menu[id].unison_usable
+                    && unrestricted(&entries.get(id)?.rules),
+                "invalid Unison arte {id}"
+            );
+        }
+        for link in &self.overlimit_links {
+            let target = &entries.get(&link.finisher)?.rules.capabilities;
+            ensure!(
+                known.contains(&link.finisher)
+                    && target.requires_overlimit
+                    && target.offensive
+                    && !link.after.is_empty()
+                    && link.after.iter().all(|id| known.contains(id)),
+                "invalid Over Limit link to {}",
+                link.finisher
+            );
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FormCutin {
+    pub at: u16,
+    pub duration: u16,
+    pub portrait: crate::font::UiTexture,
+}
+
+pub type FormEvent =
+    crate::battle_normal::Event<crate::battle_action::ActionHit, u16, u16, crate::sound::Key>;
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FormTrack {
+    pub role: u8,
+    pub phase: u8,
+    pub events: Vec<(u16, FormEvent)>,
+    #[serde(default)]
+    pub release_bone: Option<String>,
+}
+
+/// In priority order, test the eligible finishers at an arte's chain window.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema)]
+#[serde(deny_unknown_fields)]
+pub struct OverlimitLink {
+    pub after: Vec<crate::arte::document::Key>,
+    pub finisher: crate::arte::document::Key,
+    pub hold_attack: bool,
+}
+
 #[derive(
     Debug, Clone, Default, PartialEq, Serialize, Deserialize, symphonia_script::AssetSchema,
 )]
 #[serde(default, deny_unknown_fields)]
 pub struct EquipmentProperties {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub battle_form: Option<BattleForm>,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
     pub combo_damage: ComboDamage,
     #[serde(skip_serializing_if = "crate::defaults::is_default")]
@@ -214,5 +380,12 @@ impl StatusData {
             "invalid equipment effects"
         );
         Ok(())
+    }
+}
+impl FormCutin {
+    pub fn capture(&self, snapshot: &mut crate::library::Snapshot) -> Result<()> {
+        crate::ui_art::prepare_image(&self.portrait, |path| {
+            snapshot.read(path, crate::preparation::ASSET_LIMIT)
+        })
     }
 }

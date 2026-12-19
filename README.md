@@ -217,3 +217,7 @@ points, with colors indicating better, worse or equal growth.
 Lloyd arte through editable action, animation, effect, learning and menu assets.
 The importer installs it as an ordinary mod in `local/mods/000100-ghost-wolf`.
 The source repository includes the Blender file for animation editing.
+
+Mods can add [Narikiri Dolls](docs/editable-content.md#narikiri-dolls-and-battle-forms)
+that change a character's battle model, artes and EX skills. The doll keeps its
+progress when another party member equips it.

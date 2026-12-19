@@ -4,6 +4,7 @@ mod common;
 #[cfg(any(test, feature = "test-support"))]
 #[path = "../../../resonance-events/tests/common/formation.rs"]
 pub mod fixtures;
+mod form;
 pub use common::{
     Body as CommonBody, Common, Equipment as CommonEquipment, ModelKind as CommonModelKind,
 };
@@ -32,6 +33,11 @@ use std::sync::Arc;
 pub struct Prepared {
     pub core: resonance_battle::Battle,
     pub lifecycle: super::lifecycle::Lifecycle,
+    /// Native bodies for scripted scenes when the combat form uses a different rig.
+    pub event_bodies: std::collections::BTreeMap<
+        resonance_content::characters::Key,
+        (f32, Arc<resonance_battle::ModelDefinition>),
+    >,
     pub models: Vec<RenderModel>,
     pub accessories: Vec<ModelAccessory>,
     pub effects: Vec<RenderEffect>,

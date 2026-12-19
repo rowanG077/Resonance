@@ -347,6 +347,60 @@ fn recovery_uses_equipment_and_ex_skill_vital_bonuses() -> anyhow::Result<()> {
 }
 
 #[test]
+fn doll_progress_follows_the_item_through_save_and_transfer() -> anyhow::Result<()> {
+    use resonance_content::session::{NARIKIRI_KIND, NARIKIRI_SLOT};
+
+    let mut data = super::super::tests::data();
+    let mut menu = super::super::tests::technique_menu();
+    let doll = key::<ItemEntry>(3);
+    let base = key::<ArteEntry>(0);
+    let variant = key::<ArteEntry>(1);
+    data.items.get_mut(&doll).unwrap().equipment_kind = Some(NARIKIRI_KIND);
+    data.initial.items.insert(doll.clone(), 1);
+    data.initial.formation.push(key(1));
+    menu.techniques.get_mut(&variant).unwrap().elemental = true;
+    let board = &menu.ex_skills.characters[&key(0)];
+    menu.items.insert(
+        doll.clone(),
+        serde_json::from_value(json!({
+            "category": symphonia_constants::ItemCategory::Doll.raw(),
+            "battle_usable": false, "equipment_stats": [0,0,0,0,0,0,0], "price": 0,
+            "properties": {"battle_form": {
+                "model": "battle/party/test", "profile": "battle/profiles/test",
+                "artes": [base, variant], "guard": base, "normal_combo_limit": 3,
+                "shortcuts": [base, null, null, null],
+                "ex_skills": {
+                    "name": "Test", "board": board,
+                    "initial": board.levels.each_ref().map(|level| &level[0])
+                }
+            }}
+        }))?,
+    );
+    data.rules = Some(std::sync::Arc::new(menu));
+    let mut party = Party::new(&data, Default::default())?;
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, Some(&doll))?);
+    assert!(!party.members[0].active_arte(&variant));
+    let progress = party.members[0].doll_progress.as_mut().unwrap();
+    progress.learned.insert(variant.clone());
+    progress.uses.insert(base.clone(), 42);
+    progress.shortcuts[0] = Some(variant.clone());
+    progress.skills[0] = Some(key(32));
+    assert!(party.equip_slot(&data, 0, NARIKIRI_SLOT, None)?);
+    assert!(!party.members[0].active_arte(&variant));
+    assert!(party.members[0].technique_uses.is_empty());
+
+    let mut party = load(serde_json::to_value(SavedProgress::new(party))?, &data)?;
+    assert!(party.equip_slot(&data, 1, NARIKIRI_SLOT, Some(&doll))?);
+    let wearer = &party.members[1];
+    assert!(wearer.active_arte(&variant));
+    assert_eq!(wearer.active_shortcuts()[0], Some(variant));
+    assert_eq!(wearer.active_skills()[0], Some(key(32)));
+    assert_eq!(wearer.doll_progress.as_ref().unwrap().uses[&base], 42);
+    assert!(wearer.techniques.is_empty());
+    party.validate(&data)
+}
+
+#[test]
 fn valid_saves_are_unchanged_and_structural_errors_still_fail() -> anyhow::Result<()> {
     let data = super::super::tests::data();
     let original = saved(&data);

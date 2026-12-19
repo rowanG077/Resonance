@@ -88,6 +88,23 @@ impl CompanionDefinition {
 }
 
 impl Battle {
+    /// An enchantment can change a companion's choice before the action starts.
+    /// A defensive buff cannot replace a requested heal.
+    pub(crate) fn autonomous_technique(
+        &self,
+        actor: ActorId,
+        row: crate::PreparedTechnique,
+    ) -> Option<crate::PreparedTechnique> {
+        let effective = self.selection_technique(actor, row);
+        if effective.action != row.action
+            && (!self.technique_enabled(actor, effective.action)
+                || row.capabilities.healing && !effective.capabilities.healing)
+        {
+            return None;
+        }
+        Some(effective)
+    }
+
     /// Raw saved choices, including Default values.
     pub fn companion_choices(&self, actor: ActorId) -> Option<[u8; 3]> {
         self.companion_policy(actor).map(|policy| policy.raw)
@@ -172,11 +189,10 @@ impl Battle {
             OpeningAction::Formation => self.maintain_companion_formation(owner),
             OpeningAction::Action { opponent, request } => {
                 self.runtime[owner.index()].support_target = request.target;
-                let range = self
-                    .prepared
-                    .technique(owner, request.action)
-                    .map(|row| row.ai_range)
-                    .unwrap_or_else(|| self.selection_range(owner, request.action));
+                let range = match self.prepared.technique(owner, request.action) {
+                    Some(row) => self.selection_technique(owner, *row).ai_range,
+                    None => self.selection_range(owner, request.action),
+                };
                 let definition = self.prepared.actor_setup[owner.index()]
                     .control
                     .as_ref()

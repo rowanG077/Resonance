@@ -9,6 +9,7 @@ impl Drawing<'_> {
         let ex = &data.ex_skills;
         let captions = data.ex_skill_text()?;
         let member = menu.member();
+        let board = member.ex_board(ex).context("missing EX skill board")?;
         let gems = menu.ex_gems();
         let choices = menu.ex_choices();
         let gem_list = matches!(
@@ -29,8 +30,19 @@ impl Drawing<'_> {
         self.offset = [left, 0.];
         self.frame([16., 60., 246., 140.])?;
         self.frame([16., 210., 246., 116.])?;
-        self.portrait(member, [208., 16.])?;
-        self.technique([280., 16.], member.technique_balance)?;
+        let name = if let (Some(key), Some(form)) = (&member.narikiri_doll, member.battle_form()) {
+            self.catalogue_sprite(
+                Sprite::ItemImages,
+                usize::from(data.item_ui_handle(key)?),
+                [200., 16., 264., 80.],
+                [1.; 4],
+            )?;
+            form.ex_skills.name.as_str()
+        } else {
+            self.portrait(member, [208., 16.])?;
+            menu.character_name(menu.member_index())
+        };
+        self.technique([280., 16.], member.active_balance())?;
         self.opacity = if state.focus == Focus::Character {
             opacity
         } else {
@@ -38,12 +50,7 @@ impl Drawing<'_> {
         };
         self.highlight([32., 64., 144., 24.], 255);
         self.opacity = opacity;
-        self.text(
-            menu.character_name(menu.member_index()),
-            [32., 64.],
-            24.,
-            WHITE,
-        )?;
+        self.text(name, [32., 64.], 24., WHITE)?;
         let slot_x = if gem_list { 32. } else { 112. };
         let slot_y = 92. + state.slot as f32 * 26.;
         if !matches!(state.focus, Focus::Character | Focus::Compounds) {
@@ -62,7 +69,7 @@ impl Drawing<'_> {
         let compounds = preview.active_compound_ex(ex);
         for slot in 0..4 {
             let y = 92. + slot as f32 * 26.;
-            let level = member.ex_gems[slot];
+            let level = member.active_gems()[slot];
             let label = match level {
                 0 => menu_label(&captions.labels, "gem_empty")?.to_owned(),
                 5 => menu_label(&captions.labels, "gem_max")?.to_owned(),
@@ -71,7 +78,7 @@ impl Drawing<'_> {
                 }
             };
             self.text(&label, [32., y], 20., GOLD)?;
-            let Some(id) = member.ex_skills[slot].as_ref() else {
+            let Some(id) = member.active_skills()[slot].as_ref() else {
                 self.quad(
                     FONT,
                     [112., y + 10., 252., y + 13.],
@@ -82,11 +89,9 @@ impl Drawing<'_> {
                 continue;
             };
             let enabled = state.focus != Focus::Compounds
-                || compounds.get(state.compound).is_some_and(|compound| {
-                    ex.characters[&member.character].compounds[compound]
-                        .required
-                        .contains(id)
-                });
+                || compounds
+                    .get(state.compound)
+                    .is_some_and(|compound| board.compounds[compound].required.contains(id));
             self.text(
                 &captions
                     .skills
@@ -147,7 +152,7 @@ impl Drawing<'_> {
                     [48., 218. + row as f32 * 25. - rows.offset],
                     20.,
                     if member
-                        .ex_skills
+                        .active_skills()
                         .iter()
                         .flatten()
                         .any(|selected| selected == id)
@@ -189,7 +194,7 @@ impl Drawing<'_> {
                         .name,
                     [278., y],
                     16.,
-                    if member.recent_compound_ex_skills.contains(i) {
+                    if member.recent_compounds().contains(i) {
                         4
                     } else {
                         WHITE
@@ -226,12 +231,13 @@ impl Drawing<'_> {
             self.frame([420., 60., 200., 266.])?;
             let current = self.stats.member(data, member);
             let preview = self.stats.member(data, &preview);
-            let thrust = self
-                .library
-                .catalogue::<resonance_content::characters::Entry>()?
-                .get(&member.character)?
-                .native_role
-                == Some(resonance_content::overworld::PartyCharacter::Lloyd);
+            let thrust = member.battle_form().is_some()
+                || self
+                    .library
+                    .catalogue::<resonance_content::characters::Entry>()?
+                    .get(&member.character)?
+                    .native_role
+                    == Some(resonance_content::overworld::PartyCharacter::Lloyd);
             for (row, (key, a, b)) in [
                 ("hp", current.hp, preview.hp),
                 ("tp", current.tp, preview.tp),

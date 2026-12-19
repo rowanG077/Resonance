@@ -19,7 +19,19 @@ mod family;
 mod host;
 pub(crate) use host::{HostMember, prepare_host};
 
+/// A form reuses the scene's placement, hit windows and effects. The
+/// performance is supplied by the form because the original rig is absent.
+pub(crate) type FormTracks = std::collections::BTreeMap<battle_scene::document::Key, FormTrack>;
+
+pub(crate) struct FormTrack {
+    pub role: u8,
+    pub phase: u8,
+    pub events: Vec<(u16, resonance_content::battle_normal::Event)>,
+    pub release_bone: Option<String>,
+}
+
 pub(crate) struct Participant<'a> {
+    pub track: Option<&'a FormTrack>,
     pub actor: ActorId,
     pub character: Character,
     pub owner: &'a characters::Key,

@@ -32,6 +32,16 @@ pub struct PreparedTechnique {
     pub element: Option<crate::Element>,
 }
 
+impl PreparedTechnique {
+    pub(crate) fn meets_activation_requirements(&self, owner: &crate::Actor) -> bool {
+        (!self.capabilities.requires_overlimit || owner.overlimit.is_active())
+            && self
+                .capabilities
+                .hp_below_percent
+                .is_none_or(|limit| owner.hp_percent() < i16::from(limit))
+    }
+}
+
 pub type AssistShortcuts = [Option<(ActorId, crate::ActionKey)>; 2];
 
 impl crate::prepare::BattleResources {
@@ -164,6 +174,43 @@ impl Battle {
         Some(*row)
     }
 
+    /// Project the next use without spending TP, incrementing counts or rolling luck.
+    fn elemental_variant(
+        &self,
+        actor: ActorId,
+        base: TechniqueId,
+    ) -> Option<(PreparedTechnique, u16, crate::Element)> {
+        use resonance_content::arte::elemental;
+        let uses = self
+            .technique_uses(actor, base)
+            .unwrap_or(0)
+            .saturating_add(1);
+        if uses < elemental::ACTIVATION_USES {
+            return None;
+        }
+        let element = crate::damage::resolve_element(
+            crate::HitElement::Inherited,
+            &self.actors[actor.index()],
+        )?;
+        let variant = *self.prepared.elemental_variants.get(&(base, element))?;
+        Some((*self.prepared_technique(actor, variant)?, uses, element))
+    }
+
+    /// A form's deterministic substitution sets reach and combo identity.
+    /// The command still names the requested arte for admission and payment.
+    pub(crate) fn selection_technique(
+        &self,
+        actor: ActorId,
+        row: PreparedTechnique,
+    ) -> PreparedTechnique {
+        if self.prepared.actor_setup[actor.index()].battle_form
+            && let Some((variant, ..)) = self.elemental_variant(actor, row.catalogue)
+        {
+            return variant;
+        }
+        row
+    }
+
     /// Elemental weapon bonuses select a complete arte before its use is counted.
     pub(crate) fn elemental_action(
         &mut self,
@@ -174,37 +221,24 @@ impl Battle {
         crate::ActionKey,
         Option<std::sync::Arc<crate::ActionDefinition>>,
     ) {
-        use resonance_content::arte::elemental;
-        let Some(base) = self.technique_catalogue_for_action(actor, action) else {
-            return (action, None);
-        };
-        let uses = self
-            .technique_uses(actor, base)
-            .unwrap_or(0)
-            .saturating_add(1);
-        let owner = &self.actors[actor.index()];
-        let element = crate::damage::resolve_element(crate::HitElement::Inherited, owner);
-        let Some(variant) = element
-            .and_then(|element| self.prepared.elemental_variants.get(&(base, element)))
-            .copied()
-            .filter(|_| uses >= elemental::ACTIVATION_USES)
-        else {
-            return (action, None);
-        };
-        let Some(replacement) = self
-            .prepared_technique(actor, variant)
-            .map(|row| row.action)
+        let Some((variant, uses, element)) = self
+            .technique_catalogue_for_action(actor, action)
+            .and_then(|base| self.elemental_variant(actor, base))
         else {
             return (action, None);
         };
         // Pow Hammer's lucky Toss Hammer takes precedence over its ice variant.
         // Select its existing inline track here so the luck roll happens once.
-        if element == Some(crate::Element::Ice)
+        if element == crate::Element::Ice
             && let crate::ActionExecution::Attack(attack) = &self.prepared.actions[action].execution
             && let Some((0, crate::AttackEvent::ChooseHammer(variants))) = attack.events.first()
         {
-            let choice =
-                crate::attack::hammer_choice(uses, owner.equipment.luck, element, &mut self.random);
+            let choice = crate::attack::hammer_choice(
+                uses,
+                self.actors[actor.index()].equipment.luck,
+                Some(element),
+                &mut self.random,
+            );
             if choice != crate::attack::HammerVariant::Ice {
                 if let Some(text) = choice.notice() {
                     cues.push(crate::Cue::EffectNotice {
@@ -219,7 +253,7 @@ impl Battle {
                 );
             }
         }
-        (replacement, None)
+        (variant.action, None)
     }
 
     pub fn prepared_techniques(&self, actor: ActorId) -> &[PreparedTechnique] {
@@ -371,6 +405,11 @@ impl Battle {
         let Some(binding) = self.learned_technique(actor, action) else {
             return Ok(false);
         };
+        // A finisher can expire while waiting. Keep ordinary TP and status retries.
+        if !binding.meets_activation_requirements(&self.actors[index]) {
+            self.clear_technique_command(actor);
+            return Ok(false);
+        }
         let Some(target) = self.resolve_queued_target(actor, pending)? else {
             return Ok(false);
         };
@@ -381,7 +420,8 @@ impl Battle {
         if self.prepared.special_guard(actor) == Some(action) {
             return self.start_special_guard(actor, action, cues);
         }
-        let Ok(candidate) = self.action_candidate(actor, action, binding.player_range) else {
+        let range = self.selection_technique(actor, binding).player_range;
+        let Ok(candidate) = self.action_candidate(actor, action, range) else {
             return Ok(false);
         };
         if binding.capabilities.target != TechniqueTarget::Enemy {

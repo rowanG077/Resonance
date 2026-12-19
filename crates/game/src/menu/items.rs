@@ -493,7 +493,7 @@ impl Menu {
                         if party.members[target].knocked_out() {
                             return Some(ServiceCue::Error);
                         }
-                        let equipped = party.members[target].equipment[slot].as_ref() == Some(&key);
+                        let equipped = party.members[target].equipped(slot) == Some(&key);
                         party
                             .equip_slot(&resources.session, target, slot, Some(&key))
                             .map(|changed| (changed || equipped).then_some(ServiceCue::Confirm))

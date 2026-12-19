@@ -1,7 +1,35 @@
-//! Native voice level, panning, and send to the shared reverb bus.
+//! Voice level, panning, reverb send and battle output headroom.
 use super::*;
 
 const VOICE_REVERB_SEND: f32 = 0.08;
+
+/// Link both channels so a loud, panned impact cannot pull the stereo image
+/// to one side. No lookahead, so the transport and voice clocks stay aligned.
+#[derive(Default)]
+pub(super) struct PeakLimiter {
+    reduction: f32,
+}
+
+impl PeakLimiter {
+    pub(super) fn process(&mut self, frame: &mut [f32; 2]) {
+        // Leave about 1 dB for peaks reconstructed by device resampling.
+        const KNEE: f32 = 0.80;
+        const CEILING: f32 = 0.89;
+        let peak = frame[0].abs().max(frame[1].abs());
+        // Recover smoothly after the transient, with a 15 ms time constant.
+        self.reduction *= 1. - 1. / (0.015 * RATE as f32);
+        if peak > KNEE {
+            let excess = peak - KNEE;
+            let target = KNEE + excess / (1. + excess / (CEILING - KNEE));
+            self.reduction = self.reduction.max(1. - target / peak);
+        }
+        if self.reduction < f32::EPSILON {
+            self.reduction = 0.;
+        } else {
+            *frame = frame.map(|value| value * (1. - self.reduction));
+        }
+    }
+}
 
 pub(super) fn for_voice(level: f32, pan: u8, channels: usize) -> [[f32; 2]; 3] {
     let pan = ((f32::from(pan) - 64.) / 63.).clamp(-1., 1.);
@@ -34,6 +62,24 @@ pub(super) fn add(buses: &mut BusFrame, pcm: [f32; 2], gains: [[f32; 2]; 3]) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_reduction_preserves_stereo_balance_and_recovers_after_a_burst() {
+        let mut limiter = PeakLimiter::default();
+        let mut frame = [0.7, -0.5];
+        limiter.process(&mut frame);
+        assert_eq!(frame, [0.7, -0.5]);
+        let mut burst = [0.9, -1.8];
+        limiter.process(&mut burst);
+        assert!((0.80..0.89).contains(&-burst[1]));
+        assert_eq!(burst[0] * 2., -burst[1]);
+        limiter.process(&mut frame);
+        assert!(frame[0] < 0.7);
+        for _ in 0..RATE {
+            limiter.process(&mut [0.; 2]);
+        }
+        assert_eq!(limiter.reduction, 0.);
+    }
 
     #[test]
     fn level_pan_and_reverb_are_bounded_and_stereo_keeps_its_center_level() {

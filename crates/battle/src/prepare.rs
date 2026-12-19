@@ -77,9 +77,18 @@ pub struct ActionDefinition {
     pub tp_cost: u16,
 }
 
+#[derive(Debug, Clone)]
+pub struct OverlimitLink {
+    pub after: Vec<crate::TechniqueId>,
+    pub finisher: crate::TechniqueId,
+    pub hold_attack: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ActorSetup {
     pub techniques: Vec<crate::PreparedTechnique>,
+    /// A transformed actor uses the form's motions and explicit contact windows.
+    pub battle_form: bool,
     /// Colette's acquired wings change backstep motion and recovery independently of flight.
     pub floating_backstep: bool,
     /// Attached components can fight and receive hits without being selectable opponents.
@@ -106,6 +115,7 @@ pub struct ActorSetup {
     pub resists_cyclone: bool,
     pub assist_shortcuts: crate::AssistShortcuts,
     pub special_guard: Option<ActionKey>,
+    pub overlimit_links: Vec<OverlimitLink>,
     pub spell_charge: Option<crate::SpellChargeDefinition>,
     pub cast_replacement: Option<crate::CastReplacement>,
     pub aerial_spells: bool,

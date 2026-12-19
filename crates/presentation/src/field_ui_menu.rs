@@ -153,6 +153,17 @@ fn menu_label<'a>(labels: &'a BTreeMap<String, String>, key: &str) -> Result<&'a
         .with_context(|| format!("menu label {key:?} was not prepared"))
 }
 
+/// Lloyd and doll wearers can use both attack stats. Show both sides of a doll preview.
+fn show_thrust(
+    lloyd: bool,
+    member: &resonance_events::party::Member,
+    preview_slot: Option<usize>,
+) -> bool {
+    lloyd
+        || member.narikiri_doll.is_some()
+        || preview_slot == Some(resonance_content::session::NARIKIRI_SLOT)
+}
+
 /// Once the retained content has faded out, the current content follows its page.
 fn crossfade_opacity(blend: u8, page: u8) -> u8 {
     if blend == 255 { page } else { blend }
@@ -2989,8 +3000,9 @@ impl Drawing<'_> {
                 .library
                 .catalogue::<resonance_content::characters::Entry>()?;
             let character_index = characters.resolve(id)?;
-            let dual_weapon = characters.get(id)?.native_role
-                == Some(resonance_content::overworld::PartyCharacter::Lloyd);
+            let dual_weapon = member.battle_form().is_some()
+                || characters.get(id)?.native_role
+                    == Some(resonance_content::overworld::PartyCharacter::Lloyd);
             let [max_hp, max_tp] = match preview_vitals {
                 Some(vitals) => *vitals.get(id).context("missing saved member vitals")?,
                 None => member.maximum_vitals(),
@@ -3070,7 +3082,7 @@ impl Drawing<'_> {
             } else {
                 self.text(name, [x + 80., y], 24., WHITE)?;
                 if let Some(data) = statistics {
-                    let technique_type = if member.technique_balance > 0 {
+                    let technique_type = if member.active_balance() > 0 {
                         &data.status_text()?.strike_type
                     } else {
                         &data.status_text()?.technical_type
@@ -3155,7 +3167,7 @@ impl Drawing<'_> {
                     max_tp,
                     Full,
                 )?;
-                self.technique([x + 88., y + 26.], member.technique_balance)?;
+                self.technique([x + 88., y + 26.], member.active_balance())?;
             }
         }
         Ok(())

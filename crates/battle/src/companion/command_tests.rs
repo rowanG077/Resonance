@@ -290,6 +290,32 @@ fn late_explicit_commands_preserve_combo_eligibility_checks() -> Result<()> {
 }
 
 #[test]
+fn queued_finisher_releases_the_companion_if_its_requirements_expire() -> Result<()> {
+    let owner = ActorId(2);
+    for (remaining, hp, eligible) in [(0, 49, false), (100, 50, false), (100, 49, true)] {
+        let mut prepared = prepared_combo_arte(false)?;
+        let technique = &mut prepared.resources.actor_setup[2].techniques[0];
+        technique.capabilities.family = Some(crate::ArteFamily::Finisher);
+        technique.capabilities.requires_overlimit = true;
+        technique.capabilities.hp_below_percent = Some(50);
+        let action = technique.action;
+        let mut battle = prepared.finish()?;
+        battle.actors[2].hp = 49;
+        battle.actors[2].overlimit = crate::OverLimit::active(100)?;
+        assert!(battle.queue_technique_target(owner, action, ActorId(3))?);
+
+        battle.actors[2].hp = hp;
+        battle.actors[2].overlimit = crate::OverLimit::active(remaining)?;
+        assert_eq!(
+            battle.request_queued_technique(owner, &mut Vec::new())?,
+            eligible
+        );
+        assert_eq!(battle.pending_technique(owner), eligible.then_some(action));
+    }
+    Ok(())
+}
+
+#[test]
 fn pending_command_blocks_autonomous_choice_when_unaffordable() -> Result<()> {
     let mut prepared = prepared_with_spell(crate::TechniqueCapabilities {
         spell: true,

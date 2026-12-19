@@ -170,9 +170,14 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
         Event::Braking(value) => AttackEvent::Braking(*value),
         Event::Gravity(value) => AttackEvent::Gravity(*value),
         Event::AnimationRate(value) => AttackEvent::AnimationRate(*value),
-        Event::CameraDistance { distance, duration } => AttackEvent::CameraDistance {
+        Event::CameraDistance {
+            distance,
+            duration,
+            focus_offset,
+        } => AttackEvent::CameraDistance {
             distance: *distance,
             duration: *duration,
+            focus_offset: *focus_offset,
         },
         Event::Turn(value) => AttackEvent::Turn(*value),
         Event::TraverseTarget {
@@ -185,6 +190,11 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
             max_distance: *max_distance,
         },
         Event::ReactionArmor(duration) => AttackEvent::ReactionArmor(*duration),
+        Event::HealSelf(percent) => AttackEvent::HealSelf(*percent),
+        Event::DefenseUp(amount) => AttackEvent::StatUp {
+            condition: resonance_battle::conditions::Condition::DefenseUp,
+            amount: *amount,
+        },
         Event::SecondaryWind { enabled, duration } => AttackEvent::SecondaryWind {
             enabled: *enabled,
             duration: *duration,
@@ -214,6 +224,7 @@ pub(super) fn movement_event<H, E, S, V, P, F, M>(
         | Event::Throw { .. }
         | Event::Sound(_)
         | Event::Voice(_)
+        | Event::VoiceChoice { .. }
         | Event::Effect(_) => {
             anyhow::bail!("attack event requires actor resources")
         }

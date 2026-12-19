@@ -484,6 +484,7 @@ fn simple_particle(bytes: &[u8], uv: &[u8]) -> Result<Declaration> {
                         },
                     },
                     11 => ParticleShape::Disc {
+                        fade_edge: false,
                         segments: if flags & 0x1000000 != 0 { 8 } else { 16 },
                     },
                     12 => ParticleShape::Shell {

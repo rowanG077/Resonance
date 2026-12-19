@@ -495,7 +495,9 @@ impl Candidate {
             loadout.equipment_attributes(&party.members[member], &live.conditions, false)?;
         let current = &party.members[member].equipment;
         let previous = &self.party.members[member].equipment;
-        let equipment = if previous[0] != current[0] || previous[5] != current[5] {
+        let equipment = if party.members[member].battle_form().is_none()
+            && (previous[0] != current[0] || previous[5] != current[5])
+        {
             let handle = |key: &ItemKey| self.menus.item_ui_handle(key);
             Some([
                 current[0].as_ref().map(handle).transpose()?,
@@ -526,7 +528,10 @@ impl Candidate {
             .collect();
         let count = party.formation.len();
         Ok((
-            crate::menu::equipment::Equipment::opening(),
+            crate::menu::equipment::Equipment {
+                lock_battle_forms: true,
+                ..crate::menu::equipment::Equipment::opening()
+            },
             remembered.min(count - 1),
         ))
     }
@@ -740,13 +745,8 @@ impl Candidate {
         for (_, character) in &setup.actors {
             let index = party.member_index(character).map_err(anyhow::Error::msg)?;
             let member = &mut party.members[index];
-            if let Some(rules) = menus.ex_skills.characters.get(character) {
-                for (key, _) in rules.equipped_compounds(&member.ex_skills) {
-                    if member.compound_ex_skills.insert(key.clone()) {
-                        member.recent_compound_ex_skills.insert(key.clone());
-                        new_ex_skills.insert(character.clone());
-                    }
-                }
+            if member.discover_compounds(&menus.ex_skills) {
+                new_ex_skills.insert(character.clone());
             }
         }
         let menu_actors = setup.actors.clone();
@@ -1172,11 +1172,13 @@ impl Candidate {
             if self.native_role(&selection.character)? != Some(Character::Colette)
                 || self.setup.colette_state != ColetteState::Sealed
             {
-                self.performance = Some(super::victory::Playing::start(
+                self.performance = Some(super::victory::Playing::start_with_voice(
                     battle,
                     selection.actor,
                     performance,
+                    selection.voice,
                 )?);
+                return Ok(());
             }
         }
         if let Some(voice) = selection.voice {
@@ -1418,7 +1420,11 @@ impl Candidate {
                 let rank = affinity.iter().position(|id| id == character).unwrap_or(8);
                 Ok(Participant {
                     character: character.clone(),
-                    native_role: self.native_role(character)?,
+                    native_role: self.native_role(character)?.filter(|_| {
+                        self.party
+                            .member(character)
+                            .is_some_and(|m| m.battle_form().is_none())
+                    }),
                     available: actor.available(),
                     dead: actor.availability == ActorAvailability::Dead,
                     hp_percent: actor.hp_percent() as u8,
@@ -1469,7 +1475,11 @@ impl Candidate {
         self.selection = Some(match choice {
             victory_selection::Selection::Solo(requested_pose) => {
                 let (actor, character) = self.leader(battle)?;
-                let role = self.native_role(&character)?;
+                let role = self.native_role(&character)?.filter(|_| {
+                    self.party
+                        .member(&character)
+                        .is_some_and(|m| m.battle_form().is_none())
+                });
                 let can_speak =
                     role != Some(Character::Colette) || self.setup.colette_state.can_speak();
                 let voice = self
