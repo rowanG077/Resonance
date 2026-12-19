@@ -1,8 +1,9 @@
 # GameCube arte duration audit
 
-**Dolphin confirmed that Keenness and Permaguard last through the battle
-unless explicitly removed.** Resonance now keeps both +15% bonuses active
-and preserves the 1,800-update timers on the four +10% spells.
+**In Dolphin, Keenness and Permaguard kept their +15% bonuses through
+at least three counter reloads.** In Resonance each bonus now lasts until
+the battle ends or the effect is removed. The four +10% spells retain
+their 1,800-update timers.
 The [gameplay checks and fixes](dolphin.md) also cover Sheena's seals,
 Acid Rain, Retribution, refreshes and Fire Ball's spell slot.
 
@@ -30,7 +31,7 @@ over an existing effect and spell slot timing are separate findings below.
 “Battle” means there is no natural timeout during the battle. A cure, opposing
 effect, consumption or other explicit removal can still matter. Values are
 counter loads before recipient modifiers. The simulation runs at
-[60,000/1,001 Hz](../../README.md). Paused or skipped visits make wall time
+[60,000/1,001 Hz](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/README.md?plain=1#L88-L94). Paused or skipped visits make wall time
 unreliable. Read the effect columns for buff lifetime. The chant, scene,
 attack, projectile and recovery have their own clocks.
 
@@ -46,8 +47,8 @@ attack, projectile and recovery have their own clocks.
 | Permaguard | 112 / 250 | `0x73ad8` | DEF +15% | 1 | Battle | 1,800 |
 
 All six GC calls pass zero for the duration override. They differ in a
-separate argument. [Stored recovery](../../crates/game/src/battle/stored_recovery.rs#L23)
-assigns 1,800 to all four stored buffs. [Resident support](../../crates/game/src/battle/support_spells.rs#L27)
+separate argument. [Stored recovery](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/stored_recovery.rs#L23-L53)
+assigns 1,800 to all four stored buffs. [Resident support](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/support_spells.rs#L26-L57)
 does the same for Sharpness and Barrier. Keenness and Permaguard both have
 190 base chant ticks (70 + 120), 120 recovery ticks, and respective active
 scenes of 165 and 195 ticks. Those inputs agree.
@@ -67,14 +68,14 @@ below refer to section 1 of `US_r_Top2Btl.rel` unless another section is given.
    visit at zero, `0x22824–0x228e8` checks intrinsic and persistent flags and
    reloads 360 without removing the effect. Otherwise the expiry table
    (section 5, `0xa60`, indexed by bit minus 3) handles timed conditions.
-3. [Conditions::apply_stat_condition](../../crates/battle/src/conditions.rs#L426)
+3. [Conditions::apply_stat_condition](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/conditions.rs#L426-L484)
    converts zero to 1,800 and always stores a finite lifetime. The
-   [summon path](../../crates/battle/src/summon.rs#L355) already supports untimed
+   [summon path](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/summon.rs#L355-L392) already supports untimed
    effects. Changing the two spell durations to zero alone would leave this bug.
 
 **A later timed cast can shorten an existing permanent effect.** On GC a plain
 refresh leaves the persistence bit set. Resonance can retain the higher
-magnitude while replacing the timer in [set_effect](../../crates/battle/src/conditions.rs#L329).
+magnitude while replacing the timer in [set_effect](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/conditions.rs#L329-L339).
 Examples include Efreet followed by Sharpness, Gnome followed by Barrier, or
 Origin followed by either. The same overwrite applies to Volt followed by
 Restore and Shadow followed by Anti-Magic. The reverse order ends with the
@@ -82,29 +83,30 @@ persistent blessing.
 
 Opposing ATK or DEF effects are different. GC cancels the existing effect,
 clears its persistence and returns without installing the incoming one
-(`0x20944–0x20b58`). Preserve that behavior. The separate cure routine at
-`0x1da3c` masks active flags. Whether stale persistence survives every cure,
-KO and reapplication sequence needs a live trace.
+(`0x20944–0x20b58`). The separate cure routine at `0x1da3c` masks active
+flags. The [Dolphin runs](dolphin.md) tracked persistence through DEF
+cancellation and a knockout. Reapplication after a cure or revival remains
+untested in Dolphin.
 
 ### Enemy applications
 
 * **Acid Rain** occurs on Samael 56/5, Kilia 186/4, Pronyma 222/9 and 223/12,
   and Meredy 233/6. These are enemy IDs and zero-based action rows. GC applies
   it at scene age 120 with persistence set at `0x76624`. The
-  [recipe](../../crates/game/src/battle/stored_recovery.rs#L180) passes zero into
-  [DefenseDown](../../crates/battle/src/release.rs#L364). An existing
-  [test](../../crates/battle/src/release.rs#L1685) explicitly expects 1,800.
+  [recipe](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/stored_recovery.rs#L185-L204) passes zero into
+  [DefenseDown](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/release.rs#L364-L382). An existing
+  [test](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/release.rs#L1754-L1758) explicitly expects 1,800.
   Compare the flag as well as damage. The signed minimum at `0x2141c` can
   retain zero or an existing negative amount despite the positive 15 argument.
 * **Retribution** dispels, then selects one of curse, paralysis or severe poison
   and one of ATK down, DEF down or weak. GC sets persistence on both calls
   (`0x8d914`, `0x8d954`, masks in section 4 at `0x8f98`). The
-  [importer](../../crates/importer/src/battle_enemy_rules.rs#L1460) records the
-  groups. The [battle event](../../crates/battle/src/attack.rs#L1806) applies
+  [importer](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/importer/src/battle_enemy_rules.rs#L1460-L1469) records the
+  groups. The [battle event](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/attack.rs#L1806-L1833) applies
   ordinary hit defaults. Both stat amounts are zero, so check the flags.
   Curse, weak and severe poison already stay active until cleared.
 * **Severe poison from Retribution** has a second difference. GC rearms a
-  persistent cycle at 360. [Resonance](../../crates/battle/src/conditions.rs#L646)
+  persistent cycle at 360. [Resonance](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/conditions.rs#L646-L661)
   uses 300 for this direct application on an otherwise ordinary target.
   Both pulse every 30 decrements. The rearm visit causes a cadence difference
   after the first 300. This is a periodic damage issue, independent of expiry.
@@ -114,19 +116,19 @@ KO and reapplication sequence needs a live trace.
 
 GC's Prolong helper (`0x7f738`, caster EX 35) adds half the base duration.
 For Force Seal, `0x87018–0x87040` passes 900 through that helper. The
-[Force Seal event](../../crates/game/src/battle/martial/advanced_seals.rs#L31)
-calls [apply_recovery_down](../../crates/battle/src/seals.rs#L33) without caster
+[Force Seal event](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/martial/advanced_seals.rs#L31-L37)
+calls [apply_recovery_down](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/seals.rs#L33-L54) without caster
 duration information. For S. Seal Fire, Water, Wind, Light and T. Seal Earth,
 Ice, Lightning, Darkness, GC passes 1,200 through the same helper at
-`0x7d96c` and `0x7dacc`. [Enchant seals](../../crates/game/src/battle/enchant_seals.rs#L43)
-use the [fixed Quartz duration](../../crates/battle/src/conditions.rs#L545).
+`0x7d96c` and `0x7dacc`. [Enchant seals](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/enchant_seals.rs#L43-L46)
+use the [fixed Quartz duration](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/conditions.rs#L558).
 All nine base durations agree with Prolong off.
 
 Recipient EX 118 (Item Master) independently adds a quarter, rounded down.
 With both modifiers the expected counters are **1,687** for a 900-tick seal
 and **2,250** for a 1,200-tick enchantment. The ordinary, Pinion and Absolute
 forms of Power, Serpent and Mirage Seal (126–134) already implement the
-[caster extension](../../crates/battle/src/seals.rs#L147). Their base durations
+[caster extension](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/seals.rs#L147-L159). Their base durations
 are 900, or 1,350 with Prolong. The shared enemy Power Seal is 225/5.
 
 ## Other results
@@ -141,7 +143,7 @@ are 900, or 1,350 with Prolong. The shared enemy Power Seal is 225/5.
 | Dreaded Wave, Gravity Well | Heavy lasts 600 on a successful roll. |
 | Ordinary enemy hits | Paralysis and heavy 600, accuracy down 1,800. Poison, curse, weak, petrification and reduced item effectiveness have no natural expiry. |
 | Enemy commands | Four self-buff rows use 1,800. Stun has a separate 180 or 90 base clock before struggle and airborne handling. The Flare Bottle and Hourglass commands use 1,200 and 300 respectively. |
-| Special guards | The nine bindings share the Guardian track. [Special guard](../../crates/battle/src/state.rs#L3692) is action state, cleared on exit or interruption. |
+| Special guards | The nine bindings share the Guardian track. [Special guard](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/state.rs#L3692-L3717) is action state, cleared on exit or interruption. |
 | Reaction armor | Rising Phoenix loads 30 at tick 46 on the ground or tick 0 in the air. The respective clear commands are at 76 and 33. All four command values and 38 enemy armor commands agree. |
 
 ### Spell slot follow-up
@@ -149,25 +151,26 @@ are 900, or 1,350 with Prolong. The shared enemy Power Seal is 225/5.
 **Fire Ball** has a confirmed difference in the programmed lifetime. GC loads
 90 from the resident parameter (`0x858`, `0x37fa8`), launches at callback
 ages 2, 10 and 18 (`0x60b3c`), and checks retirement at `0x37e70`.
-[Resonance](../../crates/game/src/battle/fire_ball.rs#L26) launches at release
+[Resonance](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/fire_ball.rs#L28-L46) launches at release
 ticks 4, 12 and 20 and retires the volley at 20. Projectiles fly independently.
 The two clocks start at different points. The possible impact is an earlier
-[free spell slot](../../crates/battle/src/casting.rs#L852), especially for a
+[free spell slot](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/battle/src/casting.rs#L852), especially for a
 fast second cast. This needs a live comparison before changing recast behavior.
 It touches Genis, Zelos and Kratos, nine direct enemy rows (one excluded)
 and Samael's secondary release at 56/1.
 
-[Aqua Edge, Wind Blade and Icicle](../../crates/game/src/battle/resident_spells.rs)
+[Aqua Edge and Icicle](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/resident_spells.rs#L49-L68)
+and [Wind Blade](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/resident_spells.rs#L125-L129)
 add one release tick to their resident parameters. Compare the first callback
 and retirement visits before calling this a one-frame error. Purgatory Seal
 has a zero resident member pointer. Its GC initializer at `0x886cc` performs
-the revival directly and Resonance uses a one-tick release. The exact slot
-boundary remains unresolved.
+the revival directly and Resonance uses a one-tick release. The subsequent
+[slot measurements](dolphin.md#resident-spells) resolved these boundaries.
 
 ## Evidence and coverage
 
 The links below contain every reviewed binding, including the exclusions in
-the [oracle inventory](../../tools/oracle/battle-artes.md). An empty finding
+the [oracle inventory](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/tools/oracle/battle-artes.md?plain=1#L3-L12). An empty finding
 means no discrepancy identified in the checked fields. It does not certify
 every frame or conditional branch.
 
@@ -181,7 +184,7 @@ every frame or conditional branch.
 
 **Clock conventions.** Party `GC_clock` and `Res_clock` are the raw and
 prepared action ends for martial artes, or the active scene limits for spells.
-For martial comparisons, apply [pose holds and preceding contact delays](../../crates/content/src/battle_martial.rs#L98)
+For martial comparisons, apply [pose holds and preceding contact delays](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/content/src/battle_martial.rs#L98-L115)
 and the inclusive end adjustment first. Guardian's raw 60 becomes 67 after
 the opening eight-tick blend and end adjustment. `catalogue_recovery` is
 the literal DOL field. The martial action uses its own `recovery`.
@@ -200,9 +203,9 @@ shots through a separate callback. The enemy row field supplies a cast override
 for spells or an action end for attacks. `GC_deadline` includes script
 extensions, and `Res_end` includes pose holds. Waits can delay the observed end.
 
-Nine martial tracks defer pose conversion to [runtime](../../crates/game/src/battle/martial/authored.rs#L70).
+Nine martial tracks defer pose conversion to [runtime](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/martial/authored.rs#L70-L116).
 Their contacts and chain fields use the native clock. The prepared end uses
-the default motion or special schedule. [Falcon's Crest](../../crates/game/src/battle/martial/sword.rs#L159)
+the default motion or special schedule. [Falcon's Crest](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/crates/game/src/battle/martial/sword.rs#L159-L196)
 has a 300-tick source track and a 365-tick schedule including the cut-in.
 Item Thief and Item Rover switch from 176 to 136 on success. These branch
 limits still need frame traces, as do landing-dependent exits.
@@ -216,7 +219,7 @@ limits still need frame traces, as do landing-dependent exits.
   Checked all three fields and the nine party and 251 enemy base cast values.
 * I decoded `BTLusual.dat` members 7–10, `BTLmagic.dat` and `BTLenemy.dat`.
   All decompressed enemy package hashes and 68-byte row hashes matched
-  [the manifest](../../tools/oracle/cases/enemy-artes.json). For spells, follow
+  [the manifest](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/tools/oracle/cases/enemy-artes.json#L49-L66). For spells, follow
   section 5 at `0x1238 + 4 × (selector − 200)` through the REL relocations.
   The stored initializer passes its active limit to `0x37b10` in `r6`.
 * For martial actions, the 28-byte variants start at member offset 16.
@@ -230,16 +233,16 @@ limits still need frame traces, as do landing-dependent exits.
   including the serialized defaults of 20, 30 and 0. No mismatches surfaced
   in those fields. Actual collision, repeated damage and early despawn depend
   on the live battlefield.
-* This is a static audit using the current importer and runtime source and
+* This static audit used the importer and runtime at `1db52da53` and
   the existing `local/symphonia-v118` data for row comparisons. I reviewed the
   timing conversions through the format 144 migration. No fresh full cook or
   synchronized Dolphin replay was performed. The 883 battle library tests and
   42 offline arte oracle tests passed. They do not prove long-term expiry.
 
-The [oracle's stopping rule](../../tools/oracle/arte_equivalence.py#L3508)
+The [oracle's stopping rule](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/tools/oracle/arte_equivalence.py#L3508-L3515)
 waits for the actor to return, the spell slots to clear and the observable
 effects to retire. It also waits for time stop when requested. An ordinary
-buff can still be active at that point. The [support observations](../../tools/oracle/support_outcomes.py#L257)
+buff can still be active at that point. The [support observations](https://github.com/rowanG077/Resonance/blob/1db52da531a66683f02a51b5be2f759e7a090a0b/tools/oracle/support_outcomes.py#L256-L307)
 can establish a successful application while missing a timeout 1,800 updates
 later. A duration check needs to keep observing the recipient through expiry.
 

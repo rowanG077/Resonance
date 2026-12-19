@@ -6,9 +6,9 @@ reloaded 360 and kept the bonus. It did the same at 2,672 and 3,033. The
 comparison spells lost their bonuses on the first update after zero.
 
 These runs cover every fresh condition discrepancy identified in the
-[original audit](README.md), selected refreshes, and the flagged resident
-spell boundaries. The full catalogue comparison remains a static audit.
-The [43 condition checks](dolphin.csv) and [16 slot checks](dolphin-slots.csv)
+[original audit](README.md), selected refreshes, all 17 resident spell
+selectors and Purgatory Seal. The full catalogue comparison remains a static audit.
+The [43 condition checks](dolphin.csv) and [43 slot checks](dolphin-slots.csv)
 include the recording name and SHA-256 of each underlying trace.
 
 ## Raine
@@ -37,10 +37,11 @@ paid 24 TP for Restore and 28 TP for Anti-Magic in separate runs. The
 respective physical and magical barriers reloaded 900, then 360 after zero.
 Refreshing an existing effect in Resonance now preserves its persistence.
 
-**Cancellation.** In a separate Kilia fight, Acid Rain applied DEF down at
-271. Permaguard spent 40 TP and cancelled it at 510. Neither stat flag nor
-persistence bit remained. A subsequent Barrier applied +10% at 1,126 and
-expired at 2,927. Removal ends the old lifetime. A new cast starts its own.
+**Opposing DEF effects.** In a separate Kilia fight (`cancel/first`), Acid
+Rain applied DEF down at tick 271. Permaguard spent 40 TP and cancelled it
+at 510. The active and persistence masks were then clear for both DEF up
+and DEF down. In `cancel/second`, Barrier applied +10% DEF at 1,126 and
+expired at 2,927.
 
 ## Sheena
 
@@ -74,20 +75,46 @@ The [recovery pulse](../../crates/battle/src/release.rs) now preserves that
 flag. Its signed magnitude rule and opposition checks are unchanged.
 The flag alone does not establish a 15% reduction in damage calculations.
 
-**Retribution.** Mithos 239/5 applied both selected effects at tick 134.
-The runs included all six possible conditions. Paralysis reached zero at
-734 and reloaded 360 at 735. ATK down and DEF down reached zero at 1,934
-and reloaded at 1,935. The [opponent affliction event](../../crates/battle/src/attack.rs)
-now applies persistent ailments. Ordinary contact ailments retain their
-timed defaults.
+**Retribution.** In `em239-1` and `roll1`, Mithos 239/5 applied both
+selected effects at tick 134. Together the runs included all six possible
+conditions. Paralysis reached zero at 734 and reloaded 360 at 735. ATK down
+and DEF down reached zero at 1,934 and reloaded at 1,935. In Resonance the
+[opponent affliction event](../../crates/battle/src/attack.rs) now applies
+persistent ailments. Ordinary hits retain their usual timers.
 
-Severe poison started its 360-count cycle at 135. The recipient lost
-600 of 30,000 HP at 165, then every 30 decrements through 495. The
-counter rearmed at 496 and damage resumed at 526. Retribution now uses
-this cycle. Ordinary hit poison still rearms at 300. Curing the ailment
-removes the special cycle.
+In `roll1`, severe poison started its 360-count cycle at 135. The recipient
+lost 600 of 30,000 HP at 165, then every 30 decrements through 495. The
+counter rearmed at 496 and damage resumed at 526.
+
+**Knockout.** In `roll3`, party slot 1 received severe poison and DEF down
+at tick 143. At 1,950 the recipient reached zero HP and both active flags
+cleared. The persistence mask stayed at `0x40002` through the final sample
+at 2,406. The recipient never revived. The Dolphin runs leave open whether
+an ailment reapplied after a cure or revival inherits the old persistence.
+
+In Resonance, Retribution's severe poison now rearms at 360. Curing the
+poison or knocking out the recipient clears that cycle. If an ordinary
+hit then poisons an otherwise unaffected recipient, the cycle starts at 300.
 
 ## Resident spells
+
+All 17 resident selectors occupied the caster's slot from age zero through
+the listed limit. The slot cleared on the next update. The [shared release
+calculation](../../crates/game/src/battle/resident_spells.rs) now includes
+that first visit. Purgatory Seal has no resident parameter and revives its
+target immediately. Its slot remained occupied for just the release visit.
+
+| Spell | Last occupied age | First free age | Prior Resonance duration |
+|---|---:|---:|---:|
+| Fire Ball | 90 | 91 | 20 |
+| Stone Blast, Lightning, First Aid | 90 | 91 | 90 |
+| Healer, Chi Healer, Grand Healer | 90 | 91 | 90 |
+| All eight elemental seals, with and without Prolong | 90 | 91 | 90 |
+| Recover, Dispel, Sharpness, Barrier | 120 | 121 | 120 |
+| Charge | 160 | 161 | 160 |
+| Aqua Edge | 150 | 151 | 151 |
+| Wind Blade, Icicle | 90 | 91 | 91 |
+| Purgatory Seal | 0 | 1 | 1 |
 
 **Fire Ball** occupied its slot through age 90 and released it at age 91.
 This held for Genis, Zelos, Kratos, eight active enemy spell rows and
@@ -103,12 +130,9 @@ caster recovery and chant length are unchanged. These observations measure
 slot occupancy directly. They do not measure the earliest possible second
 player command.
 
-| Control | Occupied at | First free at | Existing release duration |
-|---|---:|---:|---:|
-| Aqua Edge | 432 | 583 | 151 |
-| Wind Blade | 432 | 523 | 91 |
-| Icicle | 432 | 523 | 91 |
-| Purgatory Seal | 481 | 482 | 1 |
+**Charge** spent 24 TP at tick 389 and restored 15 TP to Raine at 565.
+The net change of 9 TP reflects both events. The slot was occupied from
+424 through 584 and cleared at 585.
 
 ## Capture method and limits
 
@@ -139,15 +163,17 @@ player command.
   For condition bit `b`, read the actor counter at `+0x1a58 + 2*b`, the
   persistence mask at `+0x1a50/+0x1a54` and the active mask through the
   condition pointer at `+4`, offsets `+0x10/+0x14`. The CSV records the
-  relevant high or low word. Check the active flag at zero and on the
-  next visit. For slots, follow the active bits and age at `+0x16e0`
-  (primary) or `+0x17d8` (secondary).
+  relevant high or low word. For elemental seals, read the Quartz counter
+  (bit 32, `+0x1a98`) and track the Enchanted flag (bit 37, high word
+  `0x20`). Check the active flag at zero and on the next visit.
+  For slots, read the word at `+0x16e0` (primary) or `+0x17d8` (secondary).
+  A nonzero `word & 0x00c00000` means occupied. The low 16 bits give the age.
 * The local traces and capture receipts are in
   `local/battle-capture-work/expiry/`. A recording name identifies a
   directory there or its `live/` child. Keenness uses `observations.json`
   and the other recordings use `trace.jsonl`. The copied checkpoints are
-  archived locally in `snapshots.tar.zst`. Only measured summaries are
-  included here. The game disc and saves remain local.
+  archived locally in `snapshots.tar.zst` and `slot-review/snapshots.tar.zst`.
+  Only measured summaries are included here. The game disc and saves remain local.
 
 ## Resonance regression checks
 
@@ -156,5 +182,7 @@ checks the four stored buff definitions. The [battle tests](../../crates/battle/
 advance both persistent stats beyond 1,800 updates, refresh them with a
 weaker timed spell, and verify cancellation and a fresh timed application.
 The [condition tests](../../crates/battle/src/conditions/tests.rs) cover
-barrier refreshes and the combined seal modifiers. These are independent
-runtime checks. No frame-by-frame replay of the entire catalogue was run.
+barrier refreshes and the combined seal modifiers. The [affliction test](../../crates/battle/src/attack.rs)
+checks that paralysis and ATK down survive their usual timeouts and that
+curing severe poison resets its cycle. No frame-by-frame replay of the
+entire catalogue was run.

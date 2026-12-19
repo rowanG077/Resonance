@@ -45,6 +45,6 @@ pub(super) fn prepare(
             targets: RecoveryTargets::Target,
             effect: Some((effect, tint)),
         }],
-        ..PreparedSpell::new(SpellOrigin::Caster, 90)
+        ..super::resident_spells::release(SpellOrigin::Caster, 90)?
     })
 }
