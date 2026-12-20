@@ -1,8 +1,8 @@
 {
   "motions": {
-    "rest": { "file": "meshes/monsters/golem-0058/animations/motion-0.glb" },
-    "spin": { "file": "meshes/monsters/golem-0058/animations/motion-32.glb" },
-    "wind": { "file": "meshes/monsters/golem-0058/animations/motion-31.glb" }
+    "rest": { "file": "meshes/monsters/golem-0058/animations/body-0.glb" },
+    "spin": { "file": "meshes/monsters/golem-0058/animations/body-32.glb" },
+    "wind": { "file": "meshes/monsters/golem-0058/animations/body-31.glb" }
   },
   "execution": {
     "kind": "martial",
@@ -12,11 +12,11 @@
       [0, {"reaction_armor": 68}],
       [0, {"pose": {"clip": "wind", "rate": 0.43, "blend": 6}}],
       [0, {"effect": "battle/effects/martel-chamber/gather"}],
-      [0, {"sound": "audio/sounds/martel-chamber/rush"}],
+      [0, {"sound": { "cue": "audio/sounds/martel-chamber/rush", "priority": 1 }}],
       [20, {"pose": {"clip": "spin", "rate": 0.05, "blend": 4}}],
       [25, {"pass_through": true}],
       [25, {"traverse_target": {"duration": 42, "clearance": 132, "max_distance": 755}}],
-      [25, {"sound": "audio/sounds/effects/cue-0063"}],
+      [25, {"sound": { "cue": "audio/sounds/effects/btl/effect-060", "priority": 1 }}],
       [25, {"effect": "battle/effects/martel-chamber/wake"}],
       [25, {"contact": {
         "groups": [0, 1], "shape": {"kind": "cylinder"}, "radius": 80, "height": 95, "duration": 43,

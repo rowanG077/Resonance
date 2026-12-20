@@ -134,7 +134,7 @@ pub task condense() {
     }
     memory::i32[0x0820] = 1;
     // The block puzzle in the adjoining temple room uses this same cue.
-    native::play_sound_simple("audio/sounds/effects/cue-0319", 0);
+    native::play_sound_simple("audio/sounds/effects/d01/effect-029", 0);
     call orb;
     native::set_actor_position(82, 576, 4720, 1120);
     native::yield_command(scenario::WaitCondition::Ticks, 24);
@@ -179,7 +179,7 @@ pub task pick_up() {
     native::clear_event_bit(OrbWaiting);
     native::despawn_actor(82);
     result = native::change_item_count(Orb, 1);
-    native::play_sound_simple(effects::EffectId::TreasureReward, 0);
+    native::play_sound_simple("audio/sounds/effects/treasure-reward", 0);
     native::configure_dialogue(scenario::DialogueSlot::Main, scenario::DialogueFlag::Green,
         scenario::DialogueAnchor::ScreenGrid, scenario::DialogueGrid::BottomCenter, 0, 0, u16(empty), u16(received));
     call wait_line;

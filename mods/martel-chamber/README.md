@@ -72,7 +72,7 @@ from the temple hall in your imported library. The arena generator also
 writes the crystal clusters and loose shards used by the boss.
 
 ```sh
-python3 tools/martel_chamber.py --assets local/all-assets
+python3 tools/martel_chamber.py --assets local/steam-assets
 python3 tools/martel_chamber_arena.py
 ```
 

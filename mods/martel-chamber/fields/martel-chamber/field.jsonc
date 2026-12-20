@@ -5,12 +5,17 @@
   "collision": "fields/martel-chamber/ground.glb",
   "audio": {
     "music": [
-      "audio/music/search-a-seal-sylvarant"
+      "audio/music/search-a-seal-sylvarant",
+      "audio/music/the-struggle-to-survive"
     ],
     "effects": [
-      "audio/sounds/effects/cue-0246",
-      "audio/sounds/effects/cue-0275",
-      "audio/sounds/effects/cue-0319"
+      "audio/sounds/effects/d01/effect-009",
+      "audio/sounds/effects/d01/effect-010",
+      "audio/sounds/effects/d01/effect-026",
+      "audio/sounds/effects/d01/effect-029",
+      "audio/sounds/effects/d08/effect-036",
+      "audio/sounds/effects/d10/effect-050",
+      "audio/sounds/effects/treasure-reward"
     ]
   }
 }

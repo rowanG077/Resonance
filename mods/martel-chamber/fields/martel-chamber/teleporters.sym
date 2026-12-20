@@ -43,7 +43,7 @@ pub task watch_pads() {
             if (memory::i32[0x0960] || native::measure_actor_geometry(scenario::GeometryQuery::DistanceXY, memory::i32[0x096C], scenario::ActorSelector::Controlled) <= 100) {
                 if (!native::actor_exists(memory::i32[0x096C] + 2)) {
                     if (!memory::i32[0x0960]) {
-                        native::play_sound_simple(effects::EffectId::TeleportPadActivation, 0);
+                        native::play_sound_simple("audio/sounds/effects/d01/effect-009", 0);
                     };
                     result = native::set_actor_property(memory::i32[0x096C], scenario::ActorProperty::EmitterParameter2, 60);
                     native::move_actor(memory::i32[0x096C], 0, memory::i32[0x0970], memory::i32[0x0974], -2147483648 | 45);
@@ -80,7 +80,7 @@ pub task warp() {
     result = native::set_actor_property(10002 + memory::i32[0x0824], scenario::ActorProperty::EmitterParameter2, 16);
     result = native::set_actor_property(10002 + memory::i32[0x0824], scenario::ActorProperty::EmitterParameter3, 32);
     result = native::set_actor_property(10002 + memory::i32[0x0824], scenario::ActorProperty::EmitterParameter8, 2);
-    native::play_sound_simple(effects::EffectId::TeleportDissolve, 0);
+    native::play_sound_simple("audio/sounds/effects/d01/effect-010", 0);
     for (memory::i32[0x0808] = 0; memory::i32[0x0808] < 120; memory::i32[0x0808]++) {
         if (memory::i32[0x0808] == 50) {
             result = native::set_actor_property(10000 + memory::i32[0x0824], scenario::ActorProperty::EmitterPhase, 1);
