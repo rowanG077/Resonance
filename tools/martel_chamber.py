@@ -1202,7 +1202,7 @@ if __name__ == "__main__":
     args.add_argument(
         "--assets",
         type=Path,
-        default=Path("local/all-assets"),
+        default=Path("local/steam-assets"),
         help="imported game library",
     )
     options = args.parse_args()

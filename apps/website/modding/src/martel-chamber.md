@@ -56,7 +56,7 @@ temple floor from your imported library. If yours lives elsewhere,
 change the path after `--assets`.
 
 ```sh
-python3 tools/martel_chamber.py --assets local/all-assets --output workshop/choir
+python3 tools/martel_chamber.py --assets local/steam-assets --output workshop/choir
 ```
 
 It writes four GLBs, including the grille and orb. If you
