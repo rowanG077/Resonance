@@ -67,10 +67,11 @@ No arte or character patch is necessary yet.
    should see the picture above. Keep stepping and watch the rays narrow
    and fade. `lifetime` ends each particle even if it's still bright.
 
-`bank-0` is local to this effect. The artwork selects an existing atlas
-from the imported library. `uv` gives the left, top, width and height in
-its 512 × 512 coordinate system. The first color supplies the tint and
-opacity. With additive blending the overlapping rays brighten each other.
+`bank-0` is local to this effect. Its first image supplies the ray in a
+130 × 50 grid. The halo selects the second image with `"palettes": [1, 0]`
+and uses a 64 × 64 grid. In each grid, `uv` gives the left, top, width
+and height. The first color supplies the tint and opacity. With additive
+blending the overlapping rays brighten each other.
 
 To draw your own ray, make a transparent 128 × 32 image with a soft
 white streak along its length. [Convert it to KTX2](interface.md#replace-pixels-while-keeping-the-layout)
@@ -107,13 +108,17 @@ the burst centered. There is no height offset here. In battle the game
 will supply the actual point of impact. An offset like the flare's would
 make every hit sparkle above that point.
 
+The spark's `dual` setting takes color from the glint and alpha from a
+second, opaque image. That keeps the original brightness of the additive
+artwork as the glint fades.
+
 ## Get the rig into Blender
 
 For motion editing, use a source checkout, your imported assets, the
 project's Rust toolchain, Python 3.14 and Blender 5.2. If you use Nix,
 enter `nix develop .#art`. Run the following from the repository root.
 The helper uses Cargo to run the project's texture decoder. Its first
-run can take a while. If your library is outside `local/all-assets`, add
+run can take a while. If your library is outside `local/steam-assets`, add
 `--assets "/path/to/library"` to both `prepare` and `export`.
 
 ```sh
